@@ -856,6 +856,21 @@ static void gcPrecopyFree(GcPrecopy *p, sqlite3_vfs *pVfs){
 
 static void gcPrecopyRelease(GcPrecopy *p, sqlite3_vfs *pVfs){
   if( p->lock ){
+#if SQLITE_OS_WIN
+    /* Windows can't delete a file while a handle to it is open, so close
+    ** first. That's race-free there too: once another collection has the
+    ** sidecar open, the delete just fails and leaves it to that one. */
+    char *zName = p->zLockName;
+    p->zLockName = 0;
+    csFileUnlock(p->lock, 0);
+    p->lock = 0;
+    if( zName ){
+      sqlite3BeginBenignMalloc();
+      (void)sqlite3OsDelete(pVfs, zName, 0);
+      sqlite3EndBenignMalloc();
+      sqlite3_free(zName);
+    }
+#else
     if( p->zLockName ){
       sqlite3BeginBenignMalloc();
       (void)sqlite3OsDelete(pVfs, p->zLockName, 0);
@@ -863,6 +878,7 @@ static void gcPrecopyRelease(GcPrecopy *p, sqlite3_vfs *pVfs){
     }
     csFileUnlock(p->lock, &p->zLockName);
     p->lock = 0;
+#endif
   }
   gcPrecopyFree(p, pVfs);
 }
