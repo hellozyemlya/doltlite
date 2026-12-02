@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include "sqlite3.h"
 #include "lib/test_tmpdir.h"
 
@@ -52,6 +55,25 @@ static void removeDbFiles(const char *path){
   unlink(path);
   sqlite3_snprintf(sizeof(zSide), zSide, "%s-lock", path);
   unlink(zSide);
+  sqlite3_snprintf(sizeof(zSide), zSide, "%s-gc-ctmp", path);
+  unlink(zSide);
+  sqlite3_snprintf(sizeof(zSide), zSide, "%s-gc-tmp", path);
+  unlink(zSide);
+  {
+    const char *zBase = strrchr(path, '/');
+    sqlite3_snprintf(sizeof(zSide), zSide, "%.*s/.%s-gc-ctmp-lock",
+                     (int)(zBase-path), path, zBase+1);
+    unlink(zSide);
+  }
+}
+
+static long fileSize(const char *zPath){
+  struct stat st;
+  return stat(zPath, &st)==0 ? (long)st.st_size : -1;
+}
+
+static int isOk(sqlite3 *db){
+  return strcmp(queryScalarText(db, "PRAGMA integrity_check"), "ok")==0;
 }
 
 static int countLeftovers(const char *zBase){
@@ -61,7 +83,8 @@ static int countLeftovers(const char *zBase){
   size_t nBase = strlen(zBase);
   if( !d ) return -1;
   while( (e = readdir(d))!=0 ){
-    if( strncmp(e->d_name, zBase, nBase)==0 && strstr(e->d_name, "-gc-") ) n++;
+    const char *z = e->d_name[0]=='.' ? e->d_name+1 : e->d_name;
+    if( strncmp(z, zBase, nBase)==0 && strstr(z, "-gc-") ) n++;
   }
   closedir(d);
   return n;
@@ -229,11 +252,501 @@ static void test_peer_write_txn_does_not_refuse(void){
   removeDbFiles(zPath);
 }
 
+static void exitBetween(void *pArg){
+  (void)pArg;
+  _exit(9);
+}
+
+/* A collection killed between its passes leaves its copy behind; the
+** store is untouched, and the next concurrent collection reuses and
+** removes the file. */
+static void test_killed_between_passes_leftover_reused(void){
+  char zPath[512], zTmp[512];
+  sqlite3 *db = 0;
+  const char *zRes;
+  pid_t pid;
+  int status = 0;
+  sqlite3_snprintf(sizeof(zPath), zPath, "%s/gc_concurrent_kill.db",
+                   DOLTLITE_TEST_TMPDIR);
+  sqlite3_snprintf(sizeof(zTmp), zTmp, "%s-gc-ctmp", zPath);
+  removeDbFiles(zPath);
+  check("kill_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  execSql(db, "CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB)");
+  fill(db, "t", 1500, "main");
+  execSql(db, "SELECT dolt_commit('-Am','base')");
+  fill(db, "t", 500, "garbage");
+  execSql(db, "SELECT dolt_commit('-Am','garbage')");
+  execSql(db, "SELECT dolt_reset('--hard','HEAD~1')");
+  sqlite3_close(db);
+
+  pid = fork();
+  if( pid==0 ){
+    sqlite3 *child = 0;
+    sqlite3_open(zPath, &child);
+    doltliteGcBetweenPasses = exitBetween;
+    queryScalarText(child, "SELECT dolt_gc('--concurrent')");
+    _exit(0);
+  }
+  waitpid(pid, &status, 0);
+  check("kill_child_died_between", WIFEXITED(status) && WEXITSTATUS(status)==9);
+  check("kill_leftover_present", fileSize(zTmp)>0);
+
+  check("kill_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("kill_rows", queryInt(db, "SELECT count(*) FROM t")==1500);
+  check("kill_integrity", isOk(db));
+  execSql(db, "INSERT INTO t VALUES('after', x'01'); SELECT dolt_commit('-Am','after')");
+  zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+  check("kill_next_gc_ok", strstr(zRes, "chunks kept")!=0);
+  check("kill_leftover_removed", fileSize(zTmp)<0);
+  check("kill_rows_after", queryInt(db, "SELECT count(*) FROM t")==1501);
+  check("kill_integrity_after", isOk(db));
+  sqlite3_close(db);
+  check("kill_no_tmp_files", countLeftovers("gc_concurrent_kill.db")==0);
+  removeDbFiles(zPath);
+}
+
+/* A leftover larger than the new copy, full of junk, must not leak into
+** the result. */
+static void test_junk_leftover_overwritten(void){
+  char zPath[512], zTmp[512];
+  sqlite3 *db = 0;
+  const char *zRes;
+  FILE *f;
+  int i;
+  sqlite3_snprintf(sizeof(zPath), zPath, "%s/gc_concurrent_junk.db",
+                   DOLTLITE_TEST_TMPDIR);
+  sqlite3_snprintf(sizeof(zTmp), zTmp, "%s-gc-ctmp", zPath);
+  removeDbFiles(zPath);
+  check("junk_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  execSql(db, "CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB)");
+  fill(db, "t", 300, "main");
+  execSql(db, "SELECT dolt_commit('-Am','base')");
+  f = fopen(zTmp, "wb");
+  for(i=0; f && i<4*1024*1024; i++) fputc(0xA5, f);
+  if( f ) fclose(f);
+  zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+  check("junk_gc_ok", strstr(zRes, "chunks kept")!=0);
+  check("junk_leftover_removed", fileSize(zTmp)<0);
+  check("junk_file_small", fileSize(zPath)<1024*1024);
+  sqlite3_close(db);
+  check("junk_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("junk_rows", queryInt(db, "SELECT count(*) FROM t")==300);
+  check("junk_integrity", isOk(db));
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
+/* A second collection between the passes cannot take the copy's lock, so
+** it collects stop-the-world and replaces the file under the first. */
+static void test_second_gc_between_passes(void){
+  static const char *azSql[] = {
+    "SELECT dolt_gc('--concurrent')",
+    "SELECT dolt_gc()",
+  };
+  int i;
+  for(i=0; i<2; i++){
+    char zPath[512];
+    sqlite3 *db = 0;
+    Between b;
+    const char *zRes;
+    sqlite3_snprintf(sizeof(zPath), zPath, "%s/gc_concurrent_twice%d.db",
+                     DOLTLITE_TEST_TMPDIR, i);
+    removeDbFiles(zPath);
+    check("twice_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+    execSql(db, "CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB)");
+    fill(db, "t", 1000, "main");
+    execSql(db, "SELECT dolt_commit('-Am','base')");
+    execSql(db, "SELECT dolt_branch('side')");
+    fill(db, "t", 500, "junk");
+    execSql(db, "SELECT dolt_commit('-Am','junk')");
+    execSql(db, "SELECT dolt_reset('--hard','HEAD~1')");
+
+    memset(&b, 0, sizeof(b));
+    b.zPath = zPath;
+    b.zSql = azSql[i];
+    doltliteGcBetweenPasses = runBetween;
+    doltliteGcBetweenPassesArg = &b;
+    zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+    doltliteGcBetweenPasses = 0;
+    doltliteGcBetweenPassesArg = 0;
+    check("twice_inner_gc_ok", b.nCalls==1 && b.rc==SQLITE_OK);
+    check("twice_outer_gc_ok", strstr(zRes, "chunks kept")!=0);
+    check("twice_rows", queryInt(db, "SELECT count(*) FROM t")==1000);
+    check("twice_integrity", isOk(db));
+    execSql(db, "INSERT INTO t VALUES('after', x'01'); SELECT dolt_commit('-Am','after')");
+    sqlite3_close(db);
+    check("twice_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
+    check("twice_rows_reopen", queryInt(db, "SELECT count(*) FROM t")==1001);
+    check("twice_integrity_reopen", isOk(db));
+    zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+    check("twice_gc_again", strstr(zRes, "chunks kept")!=0);
+    sqlite3_close(db);
+    {
+      char zSide[512];
+      sqlite3_snprintf(sizeof(zSide), zSide, "%s/side", zPath);
+      check("twice_open_side", sqlite3_open(zSide, &db)==SQLITE_OK);
+      check("twice_side_rows", queryInt(db, "SELECT count(*) FROM t")==1000);
+      sqlite3_close(db);
+    }
+    removeDbFiles(zPath);
+  }
+}
+
+typedef struct Peer Peer;
+struct Peer {
+  int toChild;
+  int fromChild;
+  int nCalls;
+  int ok;
+};
+
+static void signalPeer(void *pArg){
+  Peer *p = (Peer*)pArg;
+  char c = 'g';
+  p->nCalls++;
+  p->ok = write(p->toChild, &c, 1)==1 && read(p->fromChild, &c, 1)==1 && c=='k';
+}
+
+/* Another process writes, branches, tags and drops between the passes. */
+static void test_other_process_between_passes(void){
+  char zPath[512];
+  sqlite3 *db = 0;
+  int toChild[2], fromChild[2];
+  Peer peer;
+  pid_t pid;
+  int status = 0;
+  const char *zRes;
+  sqlite3_snprintf(sizeof(zPath), zPath, "%s/gc_concurrent_proc.db",
+                   DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+  check("proc_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  execSql(db, "CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB)");
+  fill(db, "t", 1000, "main");
+  execSql(db, "SELECT dolt_commit('-Am','base')");
+  execSql(db, "SELECT dolt_branch('doomed')");
+  execSql(db, "SELECT dolt_tag('v1')");
+  if( pipe(toChild)!=0 || pipe(fromChild)!=0 ){
+    check("proc_pipe", 0);
+    return;
+  }
+  pid = fork();
+  if( pid==0 ){
+    sqlite3 *c = 0;
+    char ch;
+    char zBranch[600];
+    int ok = 1;
+    if( read(toChild[0], &ch, 1)!=1 ) _exit(2);
+    ok &= sqlite3_open(zPath, &c)==SQLITE_OK;
+    sqlite3_busy_timeout(c, 10000);
+    ok &= execSql(c,
+      "INSERT INTO t VALUES('proc_main', randomblob(5000));"
+      "SELECT dolt_commit('-Am','proc main');"
+      "SELECT dolt_branch('proc_branch');"
+      "SELECT dolt_tag('proc_tag');"
+      "SELECT dolt_tag('-d','v1');"
+      "SELECT dolt_branch('-D','doomed');")==SQLITE_OK;
+    sqlite3_close(c);
+    sqlite3_snprintf(sizeof(zBranch), zBranch, "%s/proc_branch", zPath);
+    ok &= sqlite3_open(zBranch, &c)==SQLITE_OK;
+    sqlite3_busy_timeout(c, 10000);
+    ok &= execSql(c,
+      "INSERT INTO t VALUES('proc_branch', randomblob(5000));"
+      "SELECT dolt_commit('-Am','proc branch');"
+      "INSERT INTO t VALUES('proc_uncommitted', randomblob(100));")==SQLITE_OK;
+    sqlite3_close(c);
+    ch = ok ? 'k' : 'x';
+    if( write(fromChild[1], &ch, 1)!=1 ) _exit(3);
+    _exit(ok ? 0 : 1);
+  }
+  memset(&peer, 0, sizeof(peer));
+  peer.toChild = toChild[1];
+  peer.fromChild = fromChild[0];
+  sqlite3_busy_timeout(db, 10000);
+  doltliteGcBetweenPasses = signalPeer;
+  doltliteGcBetweenPassesArg = &peer;
+  zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+  doltliteGcBetweenPasses = 0;
+  doltliteGcBetweenPassesArg = 0;
+  waitpid(pid, &status, 0);
+  close(toChild[0]); close(toChild[1]); close(fromChild[0]); close(fromChild[1]);
+  check("proc_child_ok", peer.nCalls==1 && peer.ok
+        && WIFEXITED(status) && WEXITSTATUS(status)==0);
+  check("proc_gc_ok", strstr(zRes, "chunks kept")!=0);
+  sqlite3_close(db);
+
+  check("proc_reopen", sqlite3_open(zPath, &db)==SQLITE_OK);
+  check("proc_main_row",
+        queryInt(db, "SELECT length(v) FROM t WHERE k='proc_main'")==5000);
+  check("proc_main_rows", queryInt(db, "SELECT count(*) FROM t")==1001);
+  check("proc_tags", queryInt(db,
+        "SELECT count(*) FROM dolt_tags WHERE tag_name='proc_tag'")==1
+        && queryInt(db, "SELECT count(*) FROM dolt_tags WHERE tag_name='v1'")==0);
+  check("proc_branches", queryInt(db,
+        "SELECT count(*) FROM dolt_branches WHERE name='doomed'")==0);
+  check("proc_integrity", isOk(db));
+  zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+  check("proc_gc_again", strstr(zRes, "chunks kept")!=0);
+  sqlite3_close(db);
+  {
+    char zBranch[600];
+    sqlite3_snprintf(sizeof(zBranch), zBranch, "%s/proc_branch", zPath);
+    check("proc_open_branch", sqlite3_open(zBranch, &db)==SQLITE_OK);
+    check("proc_branch_rows", queryInt(db, "SELECT count(*) FROM t")==1003);
+    check("proc_uncommitted_kept", queryInt(db,
+          "SELECT length(v) FROM t WHERE k='proc_uncommitted'")==100);
+    check("proc_branch_integrity", isOk(db));
+    sqlite3_close(db);
+    sqlite3_snprintf(sizeof(zBranch), zBranch, "%s/proc_tag", zPath);
+    check("proc_open_tag", sqlite3_open(zBranch, &db)==SQLITE_OK);
+    check("proc_tag_rows", queryInt(db, "SELECT count(*) FROM t")==1001);
+    sqlite3_close(db);
+  }
+  check("proc_no_tmp_files", countLeftovers("gc_concurrent_proc.db")==0);
+  removeDbFiles(zPath);
+}
+
+/* Randomized: a peer changes refs and data between the passes, then every
+** ref must read exactly as it did when the locked pass began, after the
+** concurrent collection and again after a plain one. */
+#define MODEL_BRANCHES 4
+#define MODEL_MAX_REFS 64
+
+typedef struct Model Model;
+struct Model {
+  const char *zPath;
+  unsigned int seed;
+  int nOps;
+  int nRefs;
+  char azRef[MODEL_MAX_REFS][32];
+  char *azPrint[MODEL_MAX_REFS];
+};
+
+static unsigned int modelRand(Model *m){
+  m->seed = m->seed*1103515245u + 12345u;
+  return (m->seed>>8) & 0xffffff;
+}
+
+static char *refPrint(const char *zPath, const char *zRef){
+  char zOpen[600];
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  char *zOut = 0;
+  sqlite3_snprintf(sizeof(zOpen), zOpen, "%s/%s", zPath, zRef);
+  if( sqlite3_open_v2(zOpen, &db, SQLITE_OPEN_READONLY, 0)!=SQLITE_OK ){
+    sqlite3_close(db);
+    return 0;
+  }
+  if( sqlite3_prepare_v2(db,
+      "SELECT (SELECT group_concat(k||'='||hex(v), ',') FROM"
+      "        (SELECT k, v FROM t ORDER BY k))"
+      " || '|' || (SELECT group_concat(commit_hash, ',') FROM dolt_log)"
+      " || '|' || (SELECT count(*) FROM u)",
+      -1, &pStmt, 0)==SQLITE_OK
+   && sqlite3_step(pStmt)==SQLITE_ROW ){
+    const char *z = (const char*)sqlite3_column_text(pStmt, 0);
+    zOut = sqlite3_mprintf("%s", z ? z : "");
+  }else{
+    zOut = sqlite3_mprintf("ERR %s", sqlite3_errmsg(db));
+  }
+  sqlite3_finalize(pStmt);
+  if( zOut && !isOk(db) ){
+    sqlite3_free(zOut);
+    zOut = sqlite3_mprintf("INTEGRITY");
+  }
+  sqlite3_close(db);
+  return zOut;
+}
+
+static void modelOp(Model *m){
+  char zOpen[600], zSql[512];
+  sqlite3 *db = 0;
+  int b = modelRand(m)%MODEL_BRANCHES;
+  int base = (b+1)*100000 + (int)(modelRand(m)%500);
+  int n = 1 + (int)(modelRand(m)%80);
+  char zBranch[16];
+  sqlite3_snprintf(sizeof(zBranch), zBranch, b==0 ? "main" : "b%d", b);
+  sqlite3_snprintf(sizeof(zOpen), zOpen, "%s/%s", m->zPath, zBranch);
+  if( sqlite3_open(zOpen, &db)!=SQLITE_OK ){
+    sqlite3_close(db);
+    return;
+  }
+  switch( modelRand(m)%10 ){
+    case 0: case 1:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<%d)"
+        " INSERT OR REPLACE INTO t SELECT %d+i, randomblob(1+abs(random())%%900) FROM c;"
+        "SELECT dolt_commit('-Am','ins');", n, base);
+      break;
+    case 2:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "UPDATE t SET v=randomblob(64) WHERE k BETWEEN %d AND %d;"
+        "SELECT dolt_commit('-Am','upd');", base, base+n*3);
+      break;
+    case 3:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "DELETE FROM t WHERE k BETWEEN %d AND %d;"
+        "SELECT dolt_commit('-Am','del');", base-200, base+n*5);
+      break;
+    case 4:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "SELECT dolt_reset('--hard','HEAD~%d');", 1+(int)(modelRand(m)%3));
+      break;
+    case 5:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "SELECT dolt_tag('r%u','HEAD~%d');", modelRand(m), (int)(modelRand(m)%3));
+      break;
+    case 6:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "SELECT dolt_tag('-d', (SELECT tag_name FROM dolt_tags"
+        " WHERE tag_name LIKE 'r%%' ORDER BY tag_name LIMIT 1 OFFSET %d));",
+        (int)(modelRand(m)%3));
+      break;
+    case 7:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "INSERT OR REPLACE INTO t VALUES(%d, randomblob(300));"
+        "INSERT INTO u VALUES(%d);", base, base);
+      break;
+    case 8:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "SELECT dolt_merge('%s');",
+        b==0 ? "b1" : "main");
+      break;
+    default:
+      sqlite3_snprintf(sizeof(zSql), zSql,
+        "SELECT dolt_branch('-f','b%d','%s');",
+        1+(int)(modelRand(m)%(MODEL_BRANCHES-1)),
+        modelRand(m)%2 ? "main" : "HEAD~1");
+      break;
+  }
+  if( execSql(db, zSql)==SQLITE_OK ) m->nOps++;
+  if( !sqlite3_get_autocommit(db) ) execSql(db, "ROLLBACK");
+  sqlite3_close(db);
+}
+
+static void modelCollectRefs(Model *m){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  m->nRefs = 0;
+  if( sqlite3_open(m->zPath, &db)!=SQLITE_OK ) return;
+  if( sqlite3_prepare_v2(db,
+        "SELECT name FROM dolt_branches UNION ALL SELECT tag_name FROM dolt_tags",
+        -1, &pStmt, 0)==SQLITE_OK ){
+    while( sqlite3_step(pStmt)==SQLITE_ROW && m->nRefs<MODEL_MAX_REFS ){
+      sqlite3_snprintf(32, m->azRef[m->nRefs++], "%s",
+                       (const char*)sqlite3_column_text(pStmt, 0));
+    }
+  }
+  sqlite3_finalize(pStmt);
+  sqlite3_close(db);
+}
+
+static void modelBetween(void *pArg){
+  Model *m = (Model*)pArg;
+  int i, nOps = 3 + (int)(modelRand(m)%10);
+  for(i=0; i<nOps; i++) modelOp(m);
+  modelCollectRefs(m);
+  for(i=0; i<m->nRefs; i++) m->azPrint[i] = refPrint(m->zPath, m->azRef[i]);
+}
+
+static int modelMatches(Model *m, const char *zWhen, int iter){
+  int i, bad = 0;
+  for(i=0; i<m->nRefs; i++){
+    char *z = refPrint(m->zPath, m->azRef[i]);
+    if( !z || !m->azPrint[i] || strcmp(z, m->azPrint[i])!=0 ){
+      fprintf(stderr, "model iter %d: ref %s differs %s\n",
+              iter, m->azRef[i], zWhen);
+      bad++;
+    }
+    sqlite3_free(z);
+  }
+  return bad==0;
+}
+
+static void test_randomized_changes_between_passes(void){
+  const char *zIters = getenv("GC_CONCURRENT_MODEL_ITERS");
+  int nIter = zIters ? atoi(zIters) : 40;
+  int iter, nOk = 0, nOps = 0, nRefs = 0;
+  for(iter=0; iter<nIter; iter++){
+    char zPath[512];
+    sqlite3 *db = 0;
+    Model m;
+    const char *zRes;
+    int i, ok = 1;
+    sqlite3_snprintf(sizeof(zPath), zPath, "%s/gc_concurrent_model.db",
+                     DOLTLITE_TEST_TMPDIR);
+    removeDbFiles(zPath);
+    memset(&m, 0, sizeof(m));
+    m.zPath = zPath;
+    m.seed = 0x9e3779b9u ^ (unsigned)(iter*7919);
+    if( sqlite3_open(zPath, &db)!=SQLITE_OK ){ ok = 0; goto next; }
+    execSql(db,
+      "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB);"
+      "CREATE TABLE u(k INTEGER);"
+      "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<400)"
+      " INSERT INTO t SELECT i, randomblob(200) FROM c;"
+      "SELECT dolt_commit('-Am','base');"
+      "SELECT dolt_tag('base');");
+    for(i=1; i<MODEL_BRANCHES; i++){
+      char z[64];
+      sqlite3_snprintf(sizeof(z), z, "SELECT dolt_branch('b%d')", i);
+      execSql(db, z);
+    }
+    sqlite3_close(db);
+    db = 0;
+    for(i=0; i<8; i++) modelOp(&m);
+
+    if( sqlite3_open(zPath, &db)!=SQLITE_OK ){ ok = 0; goto next; }
+    doltliteGcBetweenPasses = modelBetween;
+    doltliteGcBetweenPassesArg = &m;
+    zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+    doltliteGcBetweenPasses = 0;
+    doltliteGcBetweenPassesArg = 0;
+    if( strstr(zRes, "chunks kept")==0 ){
+      fprintf(stderr, "model iter %d: concurrent gc: %s\n", iter, zRes);
+      ok = 0;
+    }
+    sqlite3_close(db);
+    db = 0;
+    if( m.nRefs==0 ) ok = 0;
+    if( ok ) ok = modelMatches(&m, "after concurrent gc", iter);
+    if( ok && sqlite3_open(zPath, &db)==SQLITE_OK ){
+      zRes = queryScalarText(db, "SELECT dolt_gc()");
+      if( strstr(zRes, "chunks kept")==0 ){
+        fprintf(stderr, "model iter %d: plain gc: %s\n", iter, zRes);
+        ok = 0;
+      }
+      sqlite3_close(db);
+      db = 0;
+      if( ok ) ok = modelMatches(&m, "after plain gc", iter);
+    }
+    if( ok && countLeftovers("gc_concurrent_model.db")!=0 ){
+      fprintf(stderr, "model iter %d: temp file left\n", iter);
+      ok = 0;
+    }
+  next:
+    if( db ) sqlite3_close(db);
+    nOps += m.nOps;
+    nRefs += m.nRefs;
+    for(i=0; i<m.nRefs; i++) sqlite3_free(m.azPrint[i]);
+    nOk += ok;
+    removeDbFiles(zPath);
+  }
+  printf("model: %d/%d iterations, %d ops applied, %d refs compared\n",
+         nOk, nIter, nOps, nRefs);
+  check("model_all_iterations", nOk==nIter);
+  check("model_ops_applied", nOps>nIter*4);
+}
+
 int main(void){
   printf("=== Concurrent GC Tests ===\n\n");
   test_revived_commit_survives();
   test_dropped_between_kept_then_collected();
   test_peer_write_txn_does_not_refuse();
+  test_killed_between_passes_leftover_reused();
+  test_junk_leftover_overwritten();
+  test_second_gc_between_passes();
+  test_other_process_between_passes();
+  test_randomized_changes_between_passes();
   printf("\ngc_concurrent_test: %d passed, %d failed\n", nPass, nFail);
   return nFail ? 1 : 0;
 }

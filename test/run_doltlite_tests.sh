@@ -37,6 +37,7 @@ case "${DOLTLITE_SUITE_SET:-all}" in
   timing) suite_manifest=doltlite_timing_suites ;;
   sanitizer) suite_manifest=doltlite_sanitizer_suites ;;
   windows) suite_manifest=doltlite_windows_suites ;;
+  gc) suite_manifest=doltlite_gc_suites ;;
   *)
     echo "ERROR: unknown DOLTLITE_SUITE_SET: $DOLTLITE_SUITE_SET"
     exit 1

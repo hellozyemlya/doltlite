@@ -8,6 +8,7 @@ Reclaim chunks no branch, tag, commit, or working set can reach. Dolt:
 ```sql
 SELECT dolt_gc();
 -- 12 chunks removed, 45 chunks kept
+SELECT dolt_gc('--concurrent');    -- writers wait only for the final pass
 VACUUM;                            -- same thing
 VACUUM INTO '/path/compact.db';    -- compacted copy, source untouched
 ```
@@ -43,7 +44,29 @@ result is `0 chunks removed, 0 chunks kept (in-memory)`.
 An open reader in another process finishes safely while GC runs; readers
 never see a half-rewritten file.
 
+## `--concurrent`
+
+`dolt_gc('--concurrent')` marks and copies what the refs reach at one moment
+without holding the graph lock, so writers in this and other processes go on
+meanwhile. It then takes the lock, marks and copies only what changed since,
+and replaces the file. What a peer dropped between the two passes is kept
+until the next collection. On a 1.5 GB store writers waited 0.7 s instead of
+9.2 s.
+
+The copy is `<db>-gc-ctmp`, guarded by `.<db>-gc-ctmp-lock`, both removed
+when it finishes. A copy left by a crash is reused by the next concurrent
+collection. A second concurrent collection that finds the copy taken, or a
+first pass that fails or cannot account for every chunk, falls back to the
+stop-the-world collection. With a statement or transaction open on the
+connection it refuses exactly as `dolt_gc()` does. Any other option is
+`dolt_gc: unknown option`.
+
+Building with `-DDOLTLITE_GC_CONCURRENT_DEFAULT` makes `dolt_gc()` concurrent;
+`test/run_gc_concurrent_variant.sh <build-dir>` runs every suite that calls
+`dolt_gc()` against such a build.
+
 ## See also
 
 [concurrency.md](concurrency.md), [storage-format.md](storage-format.md),
-`test/doltlite_vacuum.sh`.
+`test/doltlite_vacuum.sh`, `test/doltlite_gc_concurrent.test`,
+`test/gc_concurrent_test.c`.

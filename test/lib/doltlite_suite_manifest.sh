@@ -178,6 +178,18 @@ doltlite_gc_scale.sh
 EOF
 }
 
+# Every suite that runs dolt_gc(), for a build where it collects
+# concurrently (run_gc_concurrent_variant.sh).
+doltlite_gc_suites() {
+  local dir
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  { doltlite_all_suites; doltlite_timing_suites; } | sort -u | while IFS= read -r suite; do
+    if grep -q "dolt_gc" "$dir/$suite" 2>/dev/null; then
+      echo "$suite"
+    fi
+  done
+}
+
 doltlite_coverage_suites() {
   local excluded
   excluded="$(doltlite_timing_suites)"

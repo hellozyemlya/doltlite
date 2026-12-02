@@ -201,7 +201,7 @@ static int csWasmOpenVerifiedSource(
   sqlite3_file **ppIn,
   char **pzTmp
 ){
-  static const char *const azSuffix[] = { "-gc-tmp", "-backup-tmp" };
+  static const char *const azSuffix[] = { "-gc-tmp", "-gc-ctmp", "-backup-tmp" };
   int i;
   *ppIn = 0;
   *pzTmp = 0;

@@ -1,0 +1,195 @@
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+source $testdir/malloc_common.tcl
+set testprefix doltlite-gc-concurrent
+
+proc gc_concurrent_setup {} {
+  catch {peer close}
+  reset_db
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+    WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<400)
+    INSERT INTO t SELECT x, randomblob(100) FROM c;
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_branch('side');
+    UPDATE t SET v=randomblob(100) WHERE id%3=0;
+    SELECT dolt_commit('-am', 'garbage');
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  }
+  set ::sum [db one {SELECT sum(length(v)) FROM t}]
+}
+
+proc gc_concurrent_leftovers {} {
+  glob -nocomplain test.db-gc-tmp test.db-gc-ctmp test.db-gc-ctmp-*
+}
+
+foreach {n setup} {
+  txn   {db eval BEGIN}
+  stmt  {set ::stmt [sqlite3_prepare_v2 db {SELECT id FROM t} -1 dummy]; sqlite3_step $::stmt}
+} {
+  foreach {mode arg} {plain {} conc {'--concurrent'}} {
+    gc_concurrent_setup
+    eval $setup
+    set r($mode) [list [catch {db eval "SELECT dolt_gc($arg)"} msg] $msg]
+    catch {sqlite3_finalize $::stmt}
+    catch {db eval ROLLBACK}
+  }
+  do_test refused-like-plain.$n {
+    expr {$r(plain) eq $r(conc) && [lindex $r(plain) 0]==1}
+  } 1
+}
+
+do_test reader-open-across-gc {
+  gc_concurrent_setup
+  sqlite3 peer test.db
+  set stmt [sqlite3_prepare_v2 peer {SELECT id, length(v) FROM t ORDER BY id} -1 dummy]
+  set seen 0
+  for {set i 0} {$i<100} {incr i} {
+    if {[sqlite3_step $stmt] eq "SQLITE_ROW"} {incr seen}
+  }
+  set gc [db one {SELECT dolt_gc('--concurrent')}]
+  while {[sqlite3_step $stmt] eq "SQLITE_ROW"} {incr seen}
+  sqlite3_finalize $stmt
+  set after [peer one {SELECT sum(length(v)) FROM t}]
+  peer close
+  list [string match {*chunks kept} $gc] $seen [expr {$after==$::sum}] \
+       [db one {PRAGMA integrity_check}] [gc_concurrent_leftovers]
+} {1 400 1 ok {}}
+
+do_test no-leftover-after-repeat {
+  gc_concurrent_setup
+  db eval {SELECT dolt_gc('--concurrent')}
+  db eval {SELECT dolt_gc('--concurrent')}
+  list [gc_concurrent_leftovers] [glob -nocomplain -types hidden .test.db-gc-*]
+} {{} {}}
+
+# A fault writing the copy outside the graph lock falls back to the
+# stop-the-world collection, and leaves neither the copy nor its lock.
+set ctmp_armed 0
+set ctmp_failed 0
+proc gc_ctmp_vfs {method filename args} {
+  if {$::ctmp_armed && $method eq "xWrite"
+   && [file tail $filename] eq "test.db-gc-ctmp"} {
+    set ::ctmp_armed 0
+    incr ::ctmp_failed
+    return SQLITE_IOERR
+  }
+  return SQLITE_OK
+}
+testvfs gcctmpvfs
+gcctmpvfs filter {xWrite}
+gcctmpvfs script gc_ctmp_vfs
+do_test copy-fault-falls-back {
+  catch {db close}
+  forcedelete test.db
+  sqlite3 db test.db -vfs gcctmpvfs
+  db eval {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+    WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<400)
+    INSERT INTO t SELECT x, randomblob(100) FROM c;
+    SELECT dolt_commit('-Am', 'base');
+    UPDATE t SET v=randomblob(100);
+    SELECT dolt_commit('-am', 'garbage');
+    SELECT dolt_reset('--hard', 'HEAD~1');
+  }
+  set sum [db one {SELECT sum(length(v)) FROM t}]
+  set ::ctmp_armed 1
+  set gc [db one {SELECT dolt_gc('--concurrent')}]
+  set res [list $::ctmp_failed [string match {*chunks kept} $gc] \
+         [expr {[db one {SELECT sum(length(v)) FROM t}]==$sum}] \
+         [db one {PRAGMA integrity_check}] [gc_concurrent_leftovers] \
+         [glob -nocomplain -types hidden .test.db-gc-*]]
+  db close
+  sqlite3 db test.db
+  set res
+} {1 1 1 ok {} {}}
+gcctmpvfs delete
+
+# A cherry-pick or revert left pending survives the collection: the first
+# pass must not drop the session's in-memory replay state.
+foreach kind {cherry_pick revert} {
+  reset_db
+  db eval {
+    CREATE TABLE t(id INT PRIMARY KEY,k INT UNIQUE,v TEXT);
+    INSERT INTO t VALUES(1,1,'one'),(2,2,'two');
+    SELECT dolt_commit('-Am','base');
+  }
+  if {$kind eq "cherry_pick"} {
+    db eval {
+      SELECT dolt_checkout('-b','target');
+      UPDATE t SET k=9 WHERE id=2;
+      SELECT dolt_commit('-am','target');
+      SELECT dolt_checkout('main');
+      UPDATE t SET k=9 WHERE id=1;
+    }
+  } else {
+    db eval {
+      UPDATE t SET k=3 WHERE id=2;
+      SELECT dolt_commit('-am','target');
+      SELECT dolt_branch('target');
+      UPDATE t SET k=2 WHERE id=1;
+    }
+  }
+  db eval {SELECT dolt_commit('-am','main')}
+  set before [db eval {SELECT id,k FROM t ORDER BY id}]
+  set head [db one {SELECT dolt_hashof('HEAD')}]
+  db eval BEGIN
+  catchsql "SELECT dolt_${kind}('target')"
+  db eval COMMIT
+  do_test replay-$kind.gc {
+    string match {*chunks kept} [db one {SELECT dolt_gc('--concurrent')}]
+  } 1
+  do_test replay-$kind.abort {
+    lindex [catchsql "SELECT dolt_${kind}('--abort')"] 0
+  } 0
+  do_test replay-$kind.restored {
+    list [db eval {SELECT id,k FROM t ORDER BY id}] [db one {SELECT dolt_hashof('HEAD')}] \
+         [db one {SELECT count(*) FROM dolt_constraint_violations}] \
+         [db one {PRAGMA integrity_check}]
+  } [list $before $head 0 ok]
+}
+
+proc gc_concurrent_fault_check {testrc testresult testnfail persistent} {
+  if {$testrc && !$testnfail} {error "unexpected gc failure: $testresult"}
+  if {$persistent && [gc_concurrent_leftovers] ne {}} {
+    db eval {SELECT dolt_gc('--concurrent')}
+  }
+  if {[gc_concurrent_leftovers] ne {}} {
+    error "leaked gc temp file: [gc_concurrent_leftovers]"
+  }
+  if {[db one {SELECT sum(length(v)) FROM t}] != $::sum} {
+    error "rows changed by gc fault"
+  }
+  if {[db one {PRAGMA integrity_check}] ne "ok"} {
+    error "integrity_check failed after gc fault"
+  }
+  db eval {INSERT INTO t VALUES(1000, x'01'); SELECT dolt_commit('-am', 'after')}
+  sqlite3 fresh test.db
+  set freshCount [fresh one {SELECT count(*) FROM t}]
+  set freshIc [fresh one {PRAGMA integrity_check}]
+  sqlite3 freshSide test.db/side
+  set sideCount [freshSide one {SELECT count(*) FROM t}]
+  freshSide close
+  fresh close
+  if {$freshCount!=401 || $freshIc ne "ok" || $sideCount!=400} {
+    error "post-fault state wrong: count=$freshCount ic=$freshIc side=$sideCount"
+  }
+}
+
+# A transient fault leaves no copy behind. Under a persistent one even
+# deleting it fails, as with the stop-the-world collection's file, and the
+# next concurrent collection reuses and removes it.
+foreach {name persistent faults} {
+  transient  0 {oom-transient ioerr-transient}
+  persistent 1 {oom-persistent ioerr-persistent}
+} {
+  do_faultsim_test fault-$name -faults $faults -prep {
+    gc_concurrent_setup
+  } -body {
+    db eval {SELECT dolt_gc('--concurrent')}
+  } -test "gc_concurrent_fault_check \$testrc \$testresult \$testnfail $persistent"
+}
+
+catch {peer close}
+catch {db close}
+finish_test
