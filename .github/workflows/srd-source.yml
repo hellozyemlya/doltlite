@@ -1,0 +1,66 @@
+name: srd source release
+
+# Builds the autoconf source tarball the Node binding compiles from, for a
+# tag srd-v<version> on this fork, and attaches it to that tag's release.
+# The full release.yml publishes upstream's packages and is not run here.
+
+on:
+  push:
+    tags: ['srd-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Tcl
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y tcl zlib1g-dev
+
+    - name: Build the amalgamation
+      run: |
+        ./configure
+        make sqlite3.c sqlite3.h sqlite3ext.h
+
+    - name: Package autoconf source
+      run: |
+        VERSION=${GITHUB_REF_NAME#srd-v}
+        echo "v${VERSION}" > .dolt_release_version
+        tar czf doltlite-autoconf-${VERSION}.tar.gz \
+          --transform "s,^,doltlite-autoconf-${VERSION}/," \
+          configure Makefile.in Makefile.linux-generic Makefile.msc main.mk \
+          doltlite.mk \
+          auto.def VERSION manifest manifest.tags manifest.uuid \
+          pragma.h magic.txt lempar.c \
+          sqlite3.pc.in sqlite.pc.in \
+          src/ ext/ tool/ autosetup/ autoconf/ \
+          sqlite3.c sqlite3.h sqlite3ext.h sqlite3session.h \
+          .dolt_release_version
+        prefix="doltlite-autoconf-${VERSION}"
+        for req in configure main.mk doltlite.mk auto.def sqlite3.c sqlite3.h; do
+          tar tzf doltlite-autoconf-${VERSION}.tar.gz | grep -qx "${prefix}/${req}"
+        done
+
+    - name: Check the tarball builds the CLI
+      run: |
+        VERSION=${GITHUB_REF_NAME#srd-v}
+        mkdir check && tar xzf doltlite-autoconf-${VERSION}.tar.gz -C check
+        cd check/doltlite-autoconf-${VERSION}
+        ./configure
+        make -j"$(nproc)" doltlite
+        ./doltlite :memory: "CREATE TABLE t(a); SELECT dolt_commit('-Am','x'); SELECT dolt_gc('--concurrent');"
+
+    - name: Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        VERSION=${GITHUB_REF_NAME#srd-v}
+        gh release create "$GITHUB_REF_NAME" "doltlite-autoconf-${VERSION}.tar.gz" \
+          --repo "$GITHUB_REPOSITORY" --prerelease \
+          --title "DoltLite ${VERSION} for srd" \
+          --notes "Source for the srd Node binding, built from ${GITHUB_SHA}."
