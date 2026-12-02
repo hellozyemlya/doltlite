@@ -1,7 +1,8 @@
 name: srd source release
 
-# Builds the autoconf source tarball the Node binding compiles from, for a
-# tag srd-v<version> on this fork, and attaches it to that tag's release.
+# For a tag srd-v<version> on this fork, builds what the Node binding
+# downloads: the autoconf source tarball it compiles from, and the doltlite
+# CLI for the platforms upstream ships one for, zipped as upstream does.
 # The full release.yml publishes upstream's packages and is not run here.
 
 on:
@@ -55,12 +56,104 @@ jobs:
         make -j"$(nproc)" doltlite
         ./doltlite :memory: "CREATE TABLE t(a); SELECT dolt_commit('-Am','x'); SELECT dolt_gc('--concurrent');"
 
+    - uses: actions/upload-artifact@v4
+      with:
+        name: source
+        path: doltlite-autoconf-*.tar.gz
+
+  tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x64
+            ext: ""
+          - os: macos-latest
+            target: osx-arm64
+            ext: ""
+          - os: windows-latest
+            target: win-x64
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    env:
+      OPTS: -DSQLITE_ENABLE_COLUMN_METADATA
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Stamp the engine version
+      shell: bash
+      run: printf 'v%s\n' "${GITHUB_REF_NAME#srd-v}" > .dolt_release_version
+
+    - name: Install dependencies (Linux)
+      if: runner.os == 'Linux'
+      run: bash .github/scripts/install-apt-deps.sh build-essential zlib1g-dev
+
+    - name: Configure and build (Unix)
+      if: runner.os != 'Windows'
+      run: |
+        mkdir -p build && cd build
+        ../configure
+        make -j$(nproc 2>/dev/null || sysctl -n hw.ncpu) DOLTLITE_SINGLE_FILE=1 doltlite
+
+    - name: Set up MSYS2
+      if: runner.os == 'Windows'
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: MINGW64
+        install: mingw-w64-x86_64-gcc mingw-w64-x86_64-zlib make tcl zip
+
+    - name: Configure and build (Windows)
+      if: runner.os == 'Windows'
+      shell: msys2 {0}
+      run: |
+        mkdir -p build && cd build
+        ../configure
+        make -j$(nproc) 'T.link=$(T.cc.sqlite) -static' doltlite.exe
+
+    - name: Verify CLI engine and version
+      shell: bash
+      run: |
+        result=$(build/doltlite${{ matrix.ext }} :memory: 'SELECT doltlite_engine(), dolt_version();' | tr -d '\r')
+        expected="prolly|v${GITHUB_REF_NAME#srd-v}"
+        if [[ "$result" != "$expected" ]]; then
+          printf 'Expected %s, got %s\n' "$expected" "$result" >&2
+          exit 1
+        fi
+
+    - name: Package CLI
+      shell: bash
+      run: |
+        VERSION=${GITHUB_REF_NAME#srd-v}
+        DIR="doltlite-tools-${{ matrix.target }}-${VERSION}"
+        mkdir -p "${DIR}"
+        cp build/doltlite${{ matrix.ext }} "${DIR}/"
+        strip "${DIR}/doltlite${{ matrix.ext }}" 2>/dev/null || true
+        if [[ "$RUNNER_OS" == "macOS" ]]; then codesign -s - --force "${DIR}/doltlite"; fi
+        if [[ "$RUNNER_OS" == "Windows" ]]; then 7z a "${DIR}.zip" "${DIR}"; else zip -r "${DIR}.zip" "${DIR}"; fi
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: tools-${{ matrix.target }}
+        path: doltlite-tools-*.zip
+
+  release:
+    needs: [source, tools]
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: assets
+        merge-multiple: true
+
     - name: Release
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
         VERSION=${GITHUB_REF_NAME#srd-v}
-        gh release create "$GITHUB_REF_NAME" "doltlite-autoconf-${VERSION}.tar.gz" \
-          --repo "$GITHUB_REPOSITORY" --prerelease \
+        ls -la assets
+        gh release delete "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+        gh release create "$GITHUB_REF_NAME" assets/* \
+          --repo "$GITHUB_REPOSITORY" --prerelease --verify-tag \
           --title "DoltLite ${VERSION} for srd" \
-          --notes "Source for the srd Node binding, built from ${GITHUB_SHA}."
+          --notes "Source and CLI for the srd Node binding, built from ${GITHUB_SHA}."
