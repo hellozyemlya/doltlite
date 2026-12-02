@@ -1,0 +1,69 @@
+{"bench":"env","binding":"/Users/eugenechekanskiy/Develop/main/cove/doltlite-node","version":"v0.51.17","rows":100000,"dir":"/private/tmp/claude-501/-Users-eugenechekanskiy-Develop-main-cove-store-your-random-data--claude-worktrees-doltlite-architecture-improvements-6485c5/14cac54f-4410-4bc4-a652-eeb8e17492a0/scratchpad/b/full","node":"v26.14.0","cpu":"Apple M1 Pro","cores":10}
+{"bench":"disk","step":"loaded","rows":100000,"loadMs":1184,"commitMs":3.3,"mib":208.75}
+{"bench":"disk","step":"after gc","mib":28.89,"bytesPerRow":303}
+{"bench":"disk","step":"100 branches","msEach":0.18,"keptBytes":4690}
+{"bench":"disk","step":"100 tags","msEach":0.19,"keptBytes":7580}
+{"bench":"disk","step":"branch commit, 1 scattered updates","uncommittedKeptBytes":11164,"committedKeptBytes":11272,"keptBytesPerRow":11272,"fileGrewBytes":281047,"commitMs":4.2}
+{"bench":"disk","step":"branch commit, 10 scattered updates","uncommittedKeptBytes":89355,"committedKeptBytes":89464,"keptBytesPerRow":8946,"fileGrewBytes":360124,"commitMs":4}
+{"bench":"disk","step":"branch commit, 100 scattered updates","uncommittedKeptBytes":676087,"committedKeptBytes":676197,"keptBytesPerRow":6762,"fileGrewBytes":952446,"commitMs":4.1}
+{"bench":"disk","step":"branch commit, 1000 scattered updates","uncommittedKeptBytes":4238312,"committedKeptBytes":4238423,"keptBytesPerRow":4238,"fileGrewBytes":4548504,"commitMs":6.3}
+{"bench":"disk","step":"branch commit, 10000 scattered updates","uncommittedKeptBytes":19704200,"committedKeptBytes":19704312,"keptBytesPerRow":1970,"fileGrewBytes":20175382,"commitMs":10.2}
+{"bench":"disk","step":"branch commit, 1000 inserts","committedKeptBytes":5812340,"keptBytesPerRow":5812}
+{"bench":"disk","step":"10 branches × 100 updates, committed","keptBytes":6870114}
+{"bench":"disk","step":"reset --hard a branch to main","ms":7.3}
+{"bench":"disk","step":"drop 99 branches and 100 tags, gc","gcMs":209,"result":"1946 chunks removed, 15452 chunks kept","mibBefore":65.12,"mibAfter":58.01}
+{"bench":"ram","step":"process, no connection","rssMiB":309.02}
+{"bench":"ram","step":"1 connections, one thread","openMiBEach":0,"afterScanOf6MiB":1.06}
+{"bench":"ram","step":"6 connections, one thread","openMiBEach":0,"afterScanOf6MiB":62.06}
+{"bench":"ram","step":"16 connections, one thread","openMiBEach":0.03,"afterScanOf6MiB":30.03}
+{"bench":"ram","step":"64 connections, one thread","openMiBEach":0,"afterScanOf6MiB":39.75}
+{"bench":"ram","step":"6 workers, cache 64 MiB (default)","openedMiB":7.05,"afterFullScanMiB":51.14,"perWorkerMiB":8.5}
+{"bench":"ram","step":"6 workers, cache 16 MiB","openedMiB":7.88,"afterFullScanMiB":29.2,"perWorkerMiB":4.9}
+{"bench":"ram","step":"6 workers, cache 4 MiB","openedMiB":7.41,"afterFullScanMiB":7.41,"perWorkerMiB":1.2}
+{"bench":"ram","step":"16 workers, cache 64 MiB (default)","openedMiB":34.69,"afterFullScanMiB":334.3,"perWorkerMiB":20.9}
+{"bench":"ram","step":"16 workers, cache 4 MiB","openedMiB":23.36,"afterFullScanMiB":61.34,"perWorkerMiB":3.8}
+{"bench":"ram","step":"open many connections","opened":2000,"error":null,"msPerOpen":0.338,"fdsOnFile":4000,"fdsEach":2,"rssMiB":652.11}
+{"bench":"conc","load":"1 × point readers","point":{"workers":1,"opsPerSec":214741,"busy":0,"errors":0,"p50ms":0.004,"p99ms":0.009,"maxMs":1.6}}
+{"bench":"conc","load":"2 × point readers","point":{"workers":2,"opsPerSec":365416,"busy":0,"errors":0,"p50ms":0.005,"p99ms":0.013,"maxMs":2.5}}
+{"bench":"conc","load":"4 × point readers","point":{"workers":4,"opsPerSec":578696,"busy":0,"errors":0,"p50ms":0.005,"p99ms":0.027,"maxMs":4.2}}
+{"bench":"conc","load":"8 × point readers","point":{"workers":8,"opsPerSec":494595,"busy":0,"errors":0,"p50ms":0.011,"p99ms":0.071,"maxMs":5.4}}
+{"bench":"conc","load":"16 × point readers","point":{"workers":16,"opsPerSec":462704,"busy":0,"errors":0,"p50ms":0.013,"p99ms":0.281,"maxMs":20}}
+{"bench":"conc","load":"1 × range readers","range":{"workers":1,"opsPerSec":27024,"busy":0,"errors":0,"p50ms":0.035,"p99ms":0.067,"maxMs":1.2}}
+{"bench":"conc","load":"2 × range readers","range":{"workers":2,"opsPerSec":53914,"busy":0,"errors":0,"p50ms":0.036,"p99ms":0.056,"maxMs":2.4}}
+{"bench":"conc","load":"4 × range readers","range":{"workers":4,"opsPerSec":102917,"busy":0,"errors":0,"p50ms":0.037,"p99ms":0.072,"maxMs":3.1}}
+{"bench":"conc","load":"8 × range readers","range":{"workers":8,"opsPerSec":177031,"busy":0,"errors":0,"p50ms":0.038,"p99ms":0.158,"maxMs":36.2}}
+{"bench":"conc","load":"16 × range readers","range":{"workers":16,"opsPerSec":185385,"busy":0,"errors":0,"p50ms":0.039,"p99ms":1.119,"maxMs":53}}
+{"bench":"conc","load":"1 × agg readers","agg":{"workers":1,"opsPerSec":41,"busy":0,"errors":0,"p50ms":23.707,"p99ms":31.357,"maxMs":115.6}}
+{"bench":"conc","load":"2 × agg readers","agg":{"workers":2,"opsPerSec":78,"busy":0,"errors":0,"p50ms":24.975,"p99ms":64.476,"maxMs":67.8}}
+{"bench":"conc","load":"4 × agg readers","agg":{"workers":4,"opsPerSec":151,"busy":0,"errors":0,"p50ms":25.718,"p99ms":33.999,"maxMs":99.9}}
+{"bench":"conc","load":"8 × agg readers","agg":{"workers":8,"opsPerSec":258,"busy":0,"errors":0,"p50ms":28.899,"p99ms":205.35,"maxMs":205.3}}
+{"bench":"conc","load":"16 × agg readers","agg":{"workers":16,"opsPerSec":219,"busy":0,"errors":0,"p50ms":62.476,"p99ms":400.79,"maxMs":400.8}}
+{"bench":"conc","load":"1 × insert writers, busy handler","insert":{"workers":1,"opsPerSec":5067,"busy":0,"errors":0,"p50ms":0.121,"p99ms":1.909,"maxMs":33.5}}
+{"bench":"conc","load":"2 × insert writers, busy handler","insert":{"workers":2,"opsPerSec":5114,"busy":0,"errors":0,"p50ms":0.151,"p99ms":1.546,"maxMs":2455.8}}
+{"bench":"conc","load":"2 × insert writers, in-process writer queue (srd)","insert":{"workers":2,"opsPerSec":1327,"busy":0,"errors":0,"p50ms":0.227,"p99ms":23.883,"maxMs":79.2}}
+{"bench":"conc","load":"4 × insert writers, busy handler","insert":{"workers":4,"opsPerSec":5081,"busy":0,"errors":0,"p50ms":762.634,"p99ms":3050.102,"maxMs":3050.1}}
+{"bench":"conc","load":"4 × insert writers, in-process writer queue (srd)","insert":{"workers":4,"opsPerSec":1155,"busy":0,"errors":0,"p50ms":0.256,"p99ms":60.952,"maxMs":226.5}}
+{"bench":"conc","load":"8 × insert writers, busy handler","insert":{"workers":8,"opsPerSec":4367,"busy":0,"errors":0,"p50ms":406.431,"p99ms":3250.322,"maxMs":3250.3}}
+{"bench":"conc","load":"8 × insert writers, in-process writer queue (srd)","insert":{"workers":8,"opsPerSec":1604,"busy":0,"errors":0,"p50ms":0.243,"p99ms":124.434,"maxMs":325}}
+{"bench":"conc","load":"1 × update writers, busy handler","update":{"workers":1,"opsPerSec":1715,"busy":0,"errors":0,"p50ms":0.464,"p99ms":2.997,"maxMs":97.9}}
+{"bench":"conc","load":"2 × update writers, busy handler","update":{"workers":2,"opsPerSec":1618,"busy":0,"errors":0,"p50ms":1526.025,"p99ms":3051.584,"maxMs":3051.6}}
+{"bench":"conc","load":"2 × update writers, in-process writer queue (srd)","update":{"workers":2,"opsPerSec":224,"busy":0,"errors":0,"p50ms":8.101,"p99ms":28.195,"maxMs":65.7}}
+{"bench":"conc","load":"4 × update writers, busy handler","update":{"workers":4,"opsPerSec":1215,"busy":0,"errors":0,"p50ms":1606.825,"p99ms":3267.266,"maxMs":3267.3}}
+{"bench":"conc","load":"4 × update writers, in-process writer queue (srd)","update":{"workers":4,"opsPerSec":319,"busy":0,"errors":0,"p50ms":1.153,"p99ms":87.282,"maxMs":319.9}}
+{"bench":"conc","load":"8 × update writers, busy handler","update":{"workers":8,"opsPerSec":1254,"busy":0,"errors":0,"p50ms":1187.171,"p99ms":3270.967,"maxMs":3271}}
+{"bench":"conc","load":"8 × update writers, in-process writer queue (srd)","update":{"workers":8,"opsPerSec":540,"busy":0,"errors":0,"p50ms":0.832,"p99ms":486.41,"maxMs":486.4}}
+{"bench":"conc","load":"8 point readers + 1 update writer","point":{"workers":8,"opsPerSec":86415,"busy":0,"errors":0,"p50ms":0.019,"p99ms":1.815,"maxMs":160.6},"update":{"workers":1,"opsPerSec":490,"busy":0,"errors":0,"p50ms":0.779,"p99ms":12.863,"maxMs":285.8}}
+{"bench":"conc","load":"4 range + 4 agg readers + 2 insert writers (srd queue)","range":{"workers":4,"opsPerSec":39250,"busy":0,"errors":0,"p50ms":0.043,"p99ms":1.604,"maxMs":69.2},"agg":{"workers":4,"opsPerSec":23,"busy":0,"errors":0,"p50ms":144.94,"p99ms":739.875,"maxMs":739.9},"insert":{"workers":2,"opsPerSec":269,"busy":0,"errors":0,"p50ms":2.196,"p99ms":48.863,"maxMs":72.6}}
+{"bench":"conc","load":"4 update writers, each on its own branch (srd queue)","update":{"workers":4,"opsPerSec":283,"busy":0,"errors":0,"p50ms":3.718,"p99ms":87.503,"maxMs":117.6}}
+{"bench":"ops","op":"dolt_commit after 1 update","n":20,"p50ms":0.447,"maxMs":2.09}
+{"bench":"ops","op":"dolt_commit after 100 updates","n":10,"p50ms":3.311,"maxMs":3.93}
+{"bench":"ops","op":"checkpoint: commit + tag","n":20,"p50ms":0.438,"maxMs":1.26}
+{"bench":"ops","op":"dolt_branch","n":20,"p50ms":0.107,"maxMs":0.73}
+{"bench":"ops","op":"open a connection on a branch","n":20,"p50ms":1.832,"maxMs":4.16}
+{"bench":"ops","op":"open a tag detached, first read","n":20,"p50ms":1.741,"maxMs":2.74}
+{"bench":"ops","op":"ATTACH a branch, read, DETACH","n":20,"p50ms":0.146,"maxMs":0.27}
+{"bench":"ops","op":"dolt_at_e_item(tag) point read","n":20,"p50ms":0.177,"maxMs":1.82}
+{"bench":"ops","op":"dolt_diff_e_item between tags (summary count)","n":10,"p50ms":0.514,"maxMs":1}
+{"bench":"ops","op":"reset --hard a branch to main","n":10,"p50ms":1.469,"maxMs":3.86}
+{"bench":"ops","op":"dolt_branch -D","n":20,"p50ms":0.105,"maxMs":1.19}
+{"bench":"ops","op":"dolt_gc on an idle store","plainMs":170,"concurrentMs":113}

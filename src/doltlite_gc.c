@@ -814,6 +814,208 @@ static int gcCopyChunk(
   return rc;
 }
 
+/* The concurrent collection copies what its first pass marked to a new
+** file before it takes the graph lock, so the locked pass appends only
+** what changed since. aOff holds each copied chunk's offset, by its
+** position in pre's index. */
+typedef struct GcPrecopy GcPrecopy;
+struct GcPrecopy {
+  GcMarks pre;
+  char *zTmp;
+  sqlite3_file *pFile;
+  GcSlots aOff;
+  i64 iEnd;
+  Bitvec *pCopied;
+  GcSlots aNewOff;
+};
+
+static void gcPrecopyFree(GcPrecopy *p, sqlite3_vfs *pVfs){
+  if( p->pFile ){
+    sqlite3OsCloseFree(p->pFile);
+    p->pFile = 0;
+    if( p->zTmp ){
+      sqlite3BeginBenignMalloc();
+      sqlite3OsDelete(pVfs, p->zTmp, 0);
+      sqlite3EndBenignMalloc();
+    }
+  }
+  sqlite3_free(p->zTmp);
+  gcSlotsFree(&p->aOff);
+  gcSlotsFree(&p->aNewOff);
+  sqlite3BitvecDestroy(p->pCopied);
+  gcMarksFree(&p->pre);
+  memset(p, 0, sizeof(*p));
+}
+
+static int gcCopyChunk(ChunkStore*, GcMarks*, int, GcFileWriter*, GcSlots*,
+                       i64*);
+
+static int gcPrecopyWrite(ChunkStore *cs, GcPrecopy *p){
+  sqlite3_vfs *pVfs = chunkFileGetVfs(&cs->file);
+  GcFileWriter w;
+  i64 iPos = CHUNK_MANIFEST_SIZE;
+  u64 nonce;
+  char *zRaw;
+  int k;
+  int rc;
+  memset(&w, 0, sizeof(w));
+  sqlite3_randomness(sizeof(nonce), &nonce);
+  zRaw = sqlite3_mprintf("%s-gc-ctmp-%016llx",
+                         chunkFileGetFilename(&cs->file), nonce);
+  if( !zRaw ) return SQLITE_NOMEM;
+  rc = chunkStoreDupFilenameDoubleNul(zRaw, &p->zTmp);
+  sqlite3_free(zRaw);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = sqlite3OsOpenMalloc(pVfs, p->zTmp, &p->pFile,
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB, 0);
+  if( rc==SQLITE_OK ){
+    rc = sqlite3OsDoltliteModeOf(p->pFile, chunkFileGetFilename(&cs->file), 0);
+  }
+  if( rc==SQLITE_OK ) rc = gcSlotsInit(&p->aOff, pVfs, p->pre.nEntries);
+  if( rc==SQLITE_OK ){
+    w.pFile = p->pFile;
+    w.aBuf = sqlite3MallocZero(GC_WRITER_BUF);
+    if( !w.aBuf ) rc = SQLITE_NOMEM;
+  }
+  if( rc==SQLITE_OK ){
+    w.nBuf = CHUNK_MANIFEST_SIZE;
+  }
+  for(k=0; rc==SQLITE_OK && k<p->pre.nOrder; k++){
+    i64 i;
+    rc = gcSlotsGet(&p->pre.order, k, &i);
+    if( rc==SQLITE_OK ) rc = gcCopyChunk(cs, &p->pre, (int)i, &w, &p->aOff, &iPos);
+  }
+  if( rc==SQLITE_OK ) rc = gcWriterFlush(&w);
+  sqlite3_free(w.aBuf);
+  p->iEnd = iPos;
+  return rc;
+}
+
+/* Merges the index snapshots, both in hash order: a chunk pre marked is
+** marked here, and where it was copied ahead its offset is kept. */
+static int gcMarksSeedPrecopy(GcMarks *p, GcPrecopy *pc, sqlite3_vfs *pVfs){
+  int i = 0, j = 0;
+  int rc;
+  pc->pCopied = sqlite3BitvecCreate((u32)MAX(p->nEntries,1));
+  if( !pc->pCopied ) return SQLITE_NOMEM;
+  rc = gcSlotsInit(&pc->aNewOff, pVfs, p->nEntries);
+  while( rc==SQLITE_OK && i<p->nEntries && j<pc->pre.nEntries ){
+    ChunkIndexEntry a, b;
+    int cmp;
+    rc = csIndexSpoolGet(p->pIndex, i, &a);
+    if( rc==SQLITE_OK ) rc = csIndexSpoolGet(pc->pre.pIndex, j, &b);
+    if( rc!=SQLITE_OK ) break;
+    cmp = prollyHashCompare(&a.hash, &b.hash);
+    if( cmp<0 ){ i++; continue; }
+    if( cmp>0 ){ j++; continue; }
+    if( gcMarksTest(&pc->pre, j) && !gcMarksTest(p, i) ){
+      i64 iOff;
+      rc = sqlite3BitvecSet(p->pBits, (u32)i+1);
+      if( rc==SQLITE_OK ) rc = gcSlotsPut(&p->order, p->nOrder++, i);
+      if( rc==SQLITE_OK ) rc = gcSlotsGet(&pc->aOff, j, &iOff);
+      if( rc==SQLITE_OK ) rc = gcSlotsPut(&pc->aNewOff, i, iOff);
+      if( rc==SQLITE_OK ) rc = sqlite3BitvecSet(pc->pCopied, (u32)i+1);
+    }
+    i++;
+    j++;
+  }
+  return rc;
+}
+
+/* Finishes the file gcPrecopyWrite began: what the locked pass marked
+** beyond it, the index, and the manifest, written last at the front. */
+static int gcPrecopyFinish(
+  ChunkStore *cs,
+  GcMarks *marked,
+  GcPrecopy *pc,
+  i64 *pFinalSize,
+  ChunkIndexEntry **ppNewIndex,
+  int *pnNewIndex,
+  i64 *pnNewData
+){
+  GcFileWriter w, iw;
+  i64 iPos = pc->iEnd;
+  i64 indexSize, finalSize, nDataBytes;
+  ChunkIndexEntry *aNewIndex = 0;
+  ChunkStore manifestCs;
+  u8 manifest[CHUNK_MANIFEST_SIZE];
+  int kept = 0, nNew = 0, k, i;
+  int rc = SQLITE_OK;
+
+  memset(&w, 0, sizeof(w));
+  memset(&iw, 0, sizeof(iw));
+  w.pFile = pc->pFile;
+  w.iOff = pc->iEnd;
+  w.aBuf = sqlite3_malloc(GC_WRITER_BUF*2);
+  if( !w.aBuf ) return SQLITE_NOMEM;
+  for(k=0; rc==SQLITE_OK && k<marked->nOrder; k++){
+    i64 iSpool;
+    rc = gcSlotsGet(&marked->order, k, &iSpool);
+    if( rc==SQLITE_OK && !sqlite3BitvecTest(pc->pCopied, (u32)iSpool+1) ){
+      rc = gcCopyChunk(cs, marked, (int)iSpool, &w, &pc->aNewOff, &iPos);
+    }
+  }
+  if( rc==SQLITE_OK ) rc = gcWriterFlush(&w);
+  for(i=0; i<marked->nEntries; i++) kept += gcMarksTest(marked, i);
+  nDataBytes = iPos - CHUNK_MANIFEST_SIZE;
+  indexSize = (i64)kept * CHUNK_INDEX_ENTRY_SIZE;
+  finalSize = iPos + indexSize;
+  if( rc==SQLITE_OK && kept<=8192 ){
+    aNewIndex = sqlite3_malloc64((sqlite3_uint64)MAX(kept,1)*sizeof(*aNewIndex));
+    if( !aNewIndex ) rc = SQLITE_NOMEM;
+  }
+  iw.pFile = pc->pFile;
+  iw.iOff = iPos;
+  iw.aBuf = w.aBuf + GC_WRITER_BUF;
+  for(i=0; rc==SQLITE_OK && i<marked->nEntries; i++){
+    ChunkIndexEntry e;
+    i64 iOff = 0;
+    u8 aEntry[CHUNK_INDEX_ENTRY_SIZE];
+    if( !gcMarksTest(marked, i) ) continue;
+    rc = csIndexSpoolGet(marked->pIndex, i, &e);
+    if( rc==SQLITE_OK ) rc = gcSlotsGet(&pc->aNewOff, i, &iOff);
+    if( rc!=SQLITE_OK ) break;
+    e.offset = iOff;
+    if( aNewIndex ) aNewIndex[nNew] = e;
+    nNew++;
+    memcpy(aEntry, e.hash.data, PROLLY_HASH_SIZE);
+    CS_WRITE_I64(aEntry+PROLLY_HASH_SIZE, e.offset);
+    CS_WRITE_U32(aEntry+PROLLY_HASH_SIZE+8, e.size);
+    rc = gcWriterAppend(&iw, aEntry, sizeof(aEntry));
+  }
+  if( rc==SQLITE_OK && nNew!=kept ) rc = SQLITE_CORRUPT;
+  if( rc==SQLITE_OK ) rc = gcWriterFlush(&iw);
+  sqlite3_free(w.aBuf);
+  if( rc==SQLITE_OK ){
+    manifestCs = *cs;
+    chunkIndexSetMetadata(&manifestCs.index, kept,
+                          CHUNK_MANIFEST_SIZE + nDataBytes, indexSize);
+    walStateSetOffset(&manifestCs.wal, finalSize);
+    csSerializeManifest(&manifestCs, manifest);
+    csManifestSeal(manifest, 0);
+    GC_CRASH_CHECK();
+    rc = sqlite3OsWrite(pc->pFile, manifest, CHUNK_MANIFEST_SIZE, 0);
+  }
+  if( rc==SQLITE_OK ){
+    GC_CRASH_CHECK();
+    rc = sqlite3OsTruncate(pc->pFile, finalSize);
+  }
+  if( rc==SQLITE_OK ){
+    GC_CRASH_CHECK();
+    rc = sqlite3OsSync(pc->pFile,
+        cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_free(aNewIndex);
+    return rc;
+  }
+  *pFinalSize = finalSize;
+  *ppNewIndex = aNewIndex;
+  *pnNewIndex = nNew;
+  *pnNewData = nDataBytes;
+  return SQLITE_OK;
+}
+
 static int gcWriteCompactedTo(
   ChunkStore *cs,
   GcMarks *marked,
@@ -1071,6 +1273,7 @@ static int gcWriteCompactedTo(
 static int gcRewriteFile(
   ChunkStore *cs,
   GcMarks *marked,
+  GcPrecopy *pc,
   ChunkIndexEntry **ppNewIndex,
   int *pnNewIndex,
   i64 *pnNewData,
@@ -1088,18 +1291,28 @@ static int gcRewriteFile(
   *pnNewIndex = 0;
   *pnNewData = 0;
 
-  zRaw = sqlite3_mprintf("%s-gc-tmp", chunkFileGetFilename(&cs->file));
-  if( !zRaw ) return SQLITE_NOMEM;
-  /* SQLITE_OPEN_MAIN_DB: the name needs the VFS's double-nul terminator. */
-  rc = chunkStoreDupFilenameDoubleNul(zRaw, &zTmp);
-  sqlite3_free(zRaw);
-  if( rc!=SQLITE_OK ) return rc;
+  if( pc ){
+    rc = gcPrecopyFinish(cs, marked, pc, &finalSize, ppNewIndex, pnNewIndex,
+                         pnNewData);
+    if( rc!=SQLITE_OK ) return rc;
+    zTmp = pc->zTmp;
+    pTmpFile = pc->pFile;
+    pc->zTmp = 0;
+    pc->pFile = 0;
+  }else{
+    zRaw = sqlite3_mprintf("%s-gc-tmp", chunkFileGetFilename(&cs->file));
+    if( !zRaw ) return SQLITE_NOMEM;
+    /* SQLITE_OPEN_MAIN_DB: the name needs the VFS's double-nul terminator. */
+    rc = chunkStoreDupFilenameDoubleNul(zRaw, &zTmp);
+    sqlite3_free(zRaw);
+    if( rc!=SQLITE_OK ) return rc;
 
-  rc = gcWriteCompactedTo(cs, marked, 0, zTmp, 1, 0, &pTmpFile, &finalSize,
-                          ppNewIndex, pnNewIndex, pnNewData);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(zTmp);
-    return rc;
+    rc = gcWriteCompactedTo(cs, marked, 0, zTmp, 1, 0, &pTmpFile, &finalSize,
+                            ppNewIndex, pnNewIndex, pnNewData);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(zTmp);
+      return rc;
+    }
   }
 
   {
@@ -1190,6 +1403,7 @@ static int gcRewriteFile(
 static int gcSweep(
   ChunkStore *cs,
   GcMarks *marked,
+  GcPrecopy *pc,
   int *pKept,
   int *pRemoved
 ){
@@ -1214,7 +1428,7 @@ static int gcSweep(
 
   if( chunkFileGetFilename(&cs->file)
    && strcmp(chunkFileGetFilename(&cs->file), ":memory:")!=0 ){
-    rc = gcRewriteFile(cs, marked, &aNewIndex, &nNewIndex, &nNewData,
+    rc = gcRewriteFile(cs, marked, pc, &aNewIndex, &nNewIndex, &nNewData,
                        &replaced);
   }else{
     rc = gcBuildCompactedIndex(cs, marked, 0, &nNewData, &aNewIndex,
@@ -1286,7 +1500,8 @@ static int gcRun(
   int nPhaseBuf,
   int bRequireExclusive,
   int bForceRefresh,
-  int bBusyRetry
+  int bBusyRetry,
+  GcPrecopy *pc
 ){
   GcMarks marked;
   GcMarkTrace markTrace;
@@ -1351,6 +1566,10 @@ static int gcRun(
   }
 
   rc = gcMarksInit(&marked, cs);
+  if( rc==SQLITE_OK && pc ){
+    rc = gcMarksSeedPrecopy(&marked, pc, chunkFileGetVfs(&cs->file));
+    if( rc!=SQLITE_OK ) gcMarksFree(&marked);
+  }
   if( rc!=SQLITE_OK ){
     chunkStoreUnlock(cs);
     *pzPhase = "gc mark phase failed";
@@ -1370,13 +1589,48 @@ static int gcRun(
     return rc;
   }
 
-  rc = gcSweep(cs, &marked, pnKept, pnRemoved);
+  rc = gcSweep(cs, &marked, pc && !marked.keepAll ? pc : 0, pnKept, pnRemoved);
   gcMarksFree(&marked);
 #ifdef DOLTLITE_PROLLY_CHECK
   if( rc==SQLITE_OK ) gcVerifySessionResolvable(db, cs);
 #endif
   chunkStoreUnlock(cs);
   if( rc!=SQLITE_OK ) *pzPhase = "gc sweep phase failed";
+  return rc;
+}
+
+/* The concurrent collection's first pass: marks what the refs reach at
+** one moment, holding the graph lock only to take that moment. Writers go
+** on meanwhile; what they add is marked by the pass under the lock, which
+** stops at every chunk this one marked. Reads here go through this
+** connection's own index of the file as it was, and a peer's sweep that
+** replaces the file leaves this connection's handle on the old one. */
+/* Runs between the concurrent collection's passes, with no graph lock
+** held, so a test can write against the first pass's marks. */
+void (*doltliteGcBetweenPasses)(void*) = 0;
+void *doltliteGcBetweenPassesArg = 0;
+
+static int gcPremark(sqlite3 *db, ChunkStore *cs, GcPrecopy *pc){
+  GcMarkTrace trace;
+  int bRefreshed = 0;
+  int rc;
+  memset(pc, 0, sizeof(*pc));
+  rc = gcLockAndRefresh(db, cs, 1, &bRefreshed);
+  if( rc!=SQLITE_OK ) return rc;
+  if( chunkStoreWriteRefused(cs) ){
+    chunkStoreUnlock(cs);
+    return SQLITE_READONLY;
+  }
+  rc = chunkStoreForceRefresh(cs);
+  if( rc==SQLITE_OK ){
+    doltliteInvalidateStoreWorkingState(db, cs);
+    rc = gcMarksInit(&pc->pre, cs);
+  }
+  chunkStoreUnlock(cs);
+  if( rc==SQLITE_OK ) rc = gcMarkReachable(db, cs, &pc->pre, &trace);
+  if( rc==SQLITE_OK && pc->pre.keepAll ) rc = SQLITE_NOTFOUND;
+  if( rc==SQLITE_OK ) rc = gcPrecopyWrite(cs, pc);
+  if( rc!=SQLITE_OK ) gcPrecopyFree(pc, chunkFileGetVfs(&cs->file));
   return rc;
 }
 
@@ -1393,8 +1647,19 @@ static void doltliteGcFunc(
   char zPhaseBuf[256];
   char result[128];
 
-  (void)argc;
-  (void)argv;
+  int bConcurrent = 0;
+  GcPrecopy pre;
+  int bPre = 0;
+
+  if( argc>0 ){
+    const char *z = argc==1 ? (const char*)sqlite3_value_text(argv[0]) : 0;
+    if( z && sqlite3_stricmp(z, "--concurrent")==0 ){
+      bConcurrent = 1;
+    }else{
+      sqlite3_result_error(context, "dolt_gc: unknown option", -1);
+      return;
+    }
+  }
 
   if( !cs ){
     if( doltliteIsStockSqliteDb(db) ){
@@ -1411,8 +1676,25 @@ static void doltliteGcFunc(
     return;
   }
 
+  if( bConcurrent ){
+    if( db->nVdbeActive>1 || !sqlite3_get_autocommit(db) || cs->lockDepth>0 ){
+      sqlite3_result_error(context, "gc requires exclusive access", -1);
+      sqlite3_result_error_code(context, SQLITE_BUSY);
+      return;
+    }
+    rc = gcPremark(db, cs, &pre);
+    if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
+      sqlite3_result_error_nomem(context);
+      return;
+    }
+    bPre = rc==SQLITE_OK;
+    if( bPre && doltliteGcBetweenPasses ){
+      doltliteGcBetweenPasses(doltliteGcBetweenPassesArg);
+    }
+  }
   rc = gcRun(db, cs, &nKept, &nRemoved, &zPhase, zPhaseBuf,
-             sizeof(zPhaseBuf), 1, 1, 1);
+             sizeof(zPhaseBuf), 1, 1, 1, bPre ? &pre : 0);
+  if( bPre ) gcPrecopyFree(&pre, chunkFileGetVfs(&cs->file));
   /* The sweep's refresh adopted a peer tip and spent the change signal. */
   doltliteNoteSessionMissedDiskTip(db);
   if( rc!=SQLITE_OK ){
@@ -1455,7 +1737,7 @@ static int doltliteGcCompactStoreWithPhase(
     return SQLITE_OK;
   }
 
-  return gcRun(db, cs, &nKept, &nRemoved, pzPhase, 0, 0, 0, 0, bBusyRetry);
+  return gcRun(db, cs, &nKept, &nRemoved, pzPhase, 0, 0, 0, 0, bBusyRetry, 0);
 }
 
 int doltliteGcCompactStore(sqlite3 *db, ChunkStore *cs){
@@ -1887,8 +2169,7 @@ int doltliteGcCompactDbWithPhase(sqlite3 *db, int iDb, const char **pzPhase){
 }
 
 int doltliteGcRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_gc", 0,
-                                 doltliteGcFunc);
+  return doltliteCreateCommandFunc(db, "dolt_gc", -1, doltliteGcFunc);
 }
 
 #endif

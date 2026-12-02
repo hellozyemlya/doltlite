@@ -1793,4 +1793,28 @@ do_execsql_test nonlocal-fk-strict-parent {
   SELECT id FROM dolt_constraint_violations_c ORDER BY id;
 } {1 3}
 
+nl_reset
+db eval {
+  SELECT dolt_checkout('main');
+  CREATE TABLE shared(k TEXT PRIMARY KEY);
+  INSERT INTO dolt_ignore VALUES('shared',1);
+  INSERT INTO dolt_nonlocal_tables VALUES('shared','main',NULL,'immediate');
+  INSERT INTO shared VALUES('a');
+  SELECT dolt_commit('-Am','rule');
+  SELECT dolt_tag('v2');
+  INSERT INTO shared VALUES('b');
+}
+do_test nonlocal-detached-tag-follows-rule {
+  nl_disk v2 {SELECT k FROM shared ORDER BY k}
+} {a b}
+do_test nonlocal-detached-hash-follows-rule {
+  nl_disk [db one {SELECT dolt_hashof('v2')}] {SELECT k FROM shared ORDER BY k}
+} {a b}
+do_test nonlocal-detached-rule-read-only {
+  sqlite3 observer [file normalize test.db]/v2
+  set r [catchsql {INSERT INTO shared VALUES('c')} observer]
+  observer close
+  lappend r [db eval {SELECT k FROM shared ORDER BY k}]
+} {1 {attempt to write a readonly database} {a b}}
+
 finish_test

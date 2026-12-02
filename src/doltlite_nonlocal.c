@@ -129,12 +129,18 @@ static const NonlocalRule *nonlocalMatch(DoltliteNonlocal *p, const char *zName)
   return pMatch;
 }
 
+/* A detached connection has no branch of its own, so every branch a rule
+** names is another one. */
+static const char *nonlocalSessionBranch(sqlite3 *db){
+  return doltliteIsDetached(db) ? "" : doltliteGetSessionBranch(db);
+}
+
 static int nonlocalLoadRules(sqlite3 *db, DoltliteNonlocal *p){
   DoltliteAuthShield shield;
   sqlite3_stmt *pStmt = 0;
   int rc;
   nonlocalRulesClear(p);
-  p->zBranch = sqlite3_mprintf("%s", doltliteGetSessionBranch(db));
+  p->zBranch = sqlite3_mprintf("%s", nonlocalSessionBranch(db));
   if( !p->zBranch ) return SQLITE_NOMEM;
   doltliteAuthShieldEnter(db, &shield);
   rc = sqlite3_prepare_v2(db,
@@ -538,7 +544,7 @@ static int nonlocalSync(sqlite3 *db){
   bRuleChanged = !p->bLoaded || bPending
               || prollyHashCompare(&p->stamp, &stamp)!=0
               || !p->zBranch
-              || strcmp(p->zBranch, doltliteGetSessionBranch(db))!=0;
+              || strcmp(p->zBranch, nonlocalSessionBranch(db))!=0;
   bReload = bRuleChanged || p->bStale;
   if( !bReload
    && (p->nRule==0 || prollyHashCompare(&p->refsSeen, pRefs)==0) ){
