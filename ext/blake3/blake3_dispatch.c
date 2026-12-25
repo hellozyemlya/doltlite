@@ -342,9 +342,215 @@ size_t blake3_simd_degree(void) {
 #endif
 #endif
 #if BLAKE3_USE_NEON == 1
-  return 4;
+  return 8;
 #endif
   return 1;
+}
+
+bool blake3_hash_chunks_with_tail(const uint8_t *const *full_chunks,
+                                  size_t num_full, const uint8_t *tail,
+                                  size_t tail_len, const uint32_t key[8],
+                                  uint64_t counter, uint8_t flags,
+                                  uint8_t *out) {
+  MAYBE_UNUSED(full_chunks);
+  MAYBE_UNUSED(num_full);
+  MAYBE_UNUSED(tail);
+  MAYBE_UNUSED(tail_len);
+  MAYBE_UNUSED(key);
+  MAYBE_UNUSED(counter);
+  MAYBE_UNUSED(flags);
+  MAYBE_UNUSED(out);
+#if defined(IS_X86)
+  const enum cpu_feature features = get_cpu_features();
+  MAYBE_UNUSED(features);
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    if (num_full <= 15 &&
+        (num_full >= 2 ||
+         (num_full == 1 && tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN))) {
+      blake3_hash_chunks_tail_avx512(full_chunks, num_full, tail, tail_len, key,
+                                     counter, flags, out);
+      return true;
+    }
+    return false;
+  }
+#endif
+#if !defined(BLAKE3_NO_SSE41)
+  if ((features & SSE41) && num_full <= 3 &&
+      (num_full >= 2 ||
+       (num_full == 1 && tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN))) {
+    blake3_hash_chunks_tail_sse41(full_chunks, num_full, tail, tail_len, key,
+                                  counter, flags, out);
+    return true;
+  }
+#endif
+#if !defined(BLAKE3_NO_AVX2)
+  if ((features & AVX2) && num_full >= 2 && num_full <= 7) {
+    blake3_hash_chunks_tail_avx2(full_chunks, num_full, tail, tail_len, key,
+                                 counter, flags, out);
+    return true;
+  }
+#endif
+#endif
+#if BLAKE3_USE_NEON == 1
+  if (num_full <= 3 &&
+      (num_full >= 2 ||
+       (num_full == 1 && tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN))) {
+    blake3_hash_chunks_tail_neon(full_chunks, num_full, tail, tail_len, key,
+                                 counter, flags, out);
+    return true;
+  }
+  if (num_full >= 4 && num_full <= 7 &&
+      (num_full >= 5 || tail_len >= BLAKE3_SINGLE_FULL_TAIL_MIN)) {
+    blake3_hash_chunks_tail8_neon(full_chunks, num_full, tail, tail_len, key,
+                                  counter, flags, out);
+    return true;
+  }
+#endif
+  return false;
+}
+
+size_t blake3_hash_tails_simd(const blake3_tail *a, size_t n) {
+  MAYBE_UNUSED(a);
+  MAYBE_UNUSED(n);
+#if defined(IS_X86)
+  const enum cpu_feature features = get_cpu_features();
+  MAYBE_UNUSED(features);
+  size_t i = 0;
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    return blake3_hash_tails_avx512(a, n);
+  }
+#endif
+#if !defined(BLAKE3_NO_AVX2)
+  if (features & AVX2) {
+#if !defined(BLAKE3_NO_SSE41)
+    const size_t min_avx2 = (features & SSE41) ? 5 : 2;
+#else
+    const size_t min_avx2 = 2;
+#endif
+    while (n - i >= min_avx2) {
+      size_t batch = (n - i < 8) ? (n - i) : 8;
+      blake3_hash_tails8_avx2(&a[i], batch);
+      i += batch;
+    }
+  }
+#endif
+#if !defined(BLAKE3_NO_SSE41)
+  if (features & SSE41) {
+    while (n - i >= 2) {
+      size_t batch = (n - i < 4) ? (n - i) : 4;
+      blake3_hash_tails4_sse41(&a[i], batch);
+      i += batch;
+    }
+  }
+#endif
+  return i;
+#elif BLAKE3_USE_NEON == 1
+  size_t i = 0;
+  while (n - i >= 5) {
+    size_t batch = (n - i < 8) ? (n - i) : 8;
+    blake3_hash_tails8_neon(&a[i], batch);
+    i += batch;
+  }
+  while (n - i >= 2) {
+    size_t batch = (n - i < 4) ? (n - i) : 4;
+    blake3_hash_tails4_neon(&a[i], batch);
+    i += batch;
+  }
+  return i;
+#else
+  return 0;
+#endif
+}
+
+size_t blake3_hash_full_chunks_width(void) {
+#if defined(IS_X86)
+  const enum cpu_feature features = get_cpu_features();
+  MAYBE_UNUSED(features);
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    return 16;
+  }
+#endif
+#if !defined(BLAKE3_NO_AVX2)
+  if (features & AVX2) {
+    return 8;
+  }
+#endif
+#if !defined(BLAKE3_NO_SSE41)
+  if (features & SSE41) {
+    return 4;
+  }
+#endif
+#endif
+#if BLAKE3_USE_NEON == 1
+  return 8;
+#else
+  return 0;
+#endif
+}
+
+void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
+                                  const uint32_t *counters, size_t n,
+                                  uint8_t *const *outs) {
+  MAYBE_UNUSED(inputs);
+  MAYBE_UNUSED(counters);
+  MAYBE_UNUSED(n);
+  MAYBE_UNUSED(outs);
+#if defined(IS_X86)
+  const enum cpu_feature features = get_cpu_features();
+  MAYBE_UNUSED(features);
+#if !defined(BLAKE3_NO_AVX512)
+  if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
+    while (n > 0) {
+      size_t batch = (n < 16) ? n : 16;
+      blake3_hash_full_chunks_avx512(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
+    return;
+  }
+#endif
+#if !defined(BLAKE3_NO_SSE41)
+  if ((features & SSE41) && n <= 4) {
+    blake3_hash_full_chunks_sse41(inputs, counters, n, outs);
+    return;
+  }
+#endif
+#if !defined(BLAKE3_NO_AVX2)
+  if (features & AVX2) {
+    while (n > 0) {
+      size_t batch = (n < 8) ? n : 8;
+      blake3_hash_full_chunks_avx2(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
+    return;
+  }
+#endif
+#if !defined(BLAKE3_NO_SSE41)
+  if (features & SSE41) {
+    while (n > 0) {
+      size_t batch = (n < 4) ? n : 4;
+      blake3_hash_full_chunks_sse41(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
+    return;
+  }
+#endif
+#endif
+#if BLAKE3_USE_NEON == 1
+  blake3_hash_full_chunks_neon(inputs, counters, n, outs);
+  return;
+#endif
 }
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop

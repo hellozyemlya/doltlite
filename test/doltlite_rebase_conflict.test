@@ -505,4 +505,324 @@ do_test rebase-6084-nested-savepoint-success {
        [db one {PRAGMA integrity_check}]
 } {0 1 0 feat {100 200} {1 1 2 90 3 30 4 40} ok}
 
+# Issue #6222: dolt_rebase('--continue') must validate foreign key parent
+# tables via doltliteCommitValidateForeignKeyParents() before committing
+# resolved conflicts (including squash/fixup) or edit-pause staged changes,
+# leaving the rebase paused with the error reported so the user can fix it.
+
+# 1. Conflict pause resolution drops FK parent table p while child c remains.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT, FOREIGN KEY(pid) REFERENCES p(id));
+  INSERT INTO t VALUES(1, 0);
+  INSERT INTO p VALUES(1);
+  INSERT INTO c VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'init');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 1 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  INSERT INTO t VALUES(2, 2);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 99 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', 'main');
+}
+do_test rebase-6222-conflict-pause-fk-parent-check {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  set head_before [db one {SELECT dolt_hashof('HEAD')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--theirs', 't');
+    PRAGMA foreign_keys = OFF;
+    DROP TABLE p;
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  set branch_mid [db one {SELECT active_branch()}]
+  set plan_cnt [db one {SELECT count(*) FROM dolt_rebase}]
+  set head_mid [db one {SELECT dolt_hashof('HEAD')}]
+  # Fix the schema by dropping child table c as well, then continue.
+  execsql {
+    DROP TABLE c;
+    SELECT dolt_add('.');
+  }
+  set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] \
+       [string match {*foreign key on table `c` requires the referenced table `p`*} [lindex $r2 1]] \
+       $branch_mid $plan_cnt \
+       [expr {$head_before eq $head_mid}] \
+       [lindex $r3 0] [string match {*Successfully rebased*} [lindex $r3 1]] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {1 1 1 dolt_rebase_feat 2 1 0 1 feat {1 1 2 2} ok}
+
+# 2. Conflict pause on a squash step also validates FK parents before amending.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  CREATE TABLE p(id INTEGER PRIMARY KEY);
+  CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT, FOREIGN KEY(pid) REFERENCES p(id));
+  INSERT INTO t VALUES(1, 0);
+  INSERT INTO p VALUES(1);
+  INSERT INTO c VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'init');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES(2, 2);
+  SELECT dolt_commit('-am', 'f1');
+  UPDATE t SET v = 1 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 99 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', 'main');
+  UPDATE dolt_rebase SET action = 'squash' WHERE commit_message = 'f2';
+}
+do_test rebase-6222-conflict-squash-fk-parent-check {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  set head_before [db one {SELECT dolt_hashof('HEAD')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--theirs', 't');
+    PRAGMA foreign_keys = OFF;
+    DROP TABLE p;
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  set branch_mid [db one {SELECT active_branch()}]
+  set head_mid [db one {SELECT dolt_hashof('HEAD')}]
+  execsql {
+    DROP TABLE c;
+    SELECT dolt_add('.');
+  }
+  set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] \
+       [string match {*foreign key on table `c` requires the referenced table `p`*} [lindex $r2 1]] \
+       $branch_mid \
+       [expr {$head_before eq $head_mid}] \
+       [lindex $r3 0] [string match {*Successfully rebased*} [lindex $r3 1]] \
+       [db one {SELECT active_branch()}] \
+       [db one {PRAGMA integrity_check}]
+} {1 1 1 dolt_rebase_feat 1 0 1 feat ok}
+
+# 3. Edit-pause staged changes (both autocommit and BEGIN) validate FK parents.
+foreach mode {autocommit begin} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INT, FOREIGN KEY(pid) REFERENCES p(id));
+    INSERT INTO t VALUES(1, 0);
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'init');
+    SELECT dolt_checkout('-b', 'feat');
+    INSERT INTO t VALUES(2, 2);
+    SELECT dolt_commit('-am', 'f1');
+    INSERT INTO t VALUES(3, 3);
+    SELECT dolt_commit('-am', 'f2');
+    SELECT dolt_checkout('main');
+    INSERT INTO t VALUES(10, 10);
+    SELECT dolt_commit('-am', 'main');
+    SELECT dolt_checkout('feat');
+  }
+  if {$mode eq "begin"} {
+    execsql {BEGIN}
+  }
+  execsql {
+    SELECT dolt_rebase('-i', 'main');
+    UPDATE dolt_rebase SET action = 'edit' WHERE commit_message = 'f1';
+  }
+  do_test rebase-6222-edit-pause-fk-parent-check-$mode {
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    set head_before [db one {SELECT dolt_hashof('HEAD')}]
+    execsql {
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE p;
+      SELECT dolt_add('.');
+    }
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    set branch_mid [db one {SELECT active_branch()}]
+    set plan_cnt [db one {SELECT count(*) FROM dolt_rebase}]
+    set head_mid [db one {SELECT dolt_hashof('HEAD')}]
+    execsql {
+      DROP TABLE c;
+      SELECT dolt_add('.');
+    }
+    set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+    if {$mode eq "begin"} {
+      execsql {COMMIT}
+    }
+    list [lindex $r1 0] [string match {*edit action paused*} [lindex $r1 1]] \
+         [lindex $r2 0] \
+         [string match {*foreign key on table `c` requires the referenced table `p`*} [lindex $r2 1]] \
+         $branch_mid $plan_cnt \
+         [expr {$head_before eq $head_mid}] \
+         [lindex $r3 0] [string match {*Successfully rebased*} [lindex $r3 1]] \
+         [db one {SELECT active_branch()}] \
+         [db eval {SELECT id FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } {0 1 1 1 dolt_rebase_feat 1 1 0 1 feat {1 2 3 10} ok}
+}
+
+# Issue #6218: dolt_rebase('--continue') after a conflict pause must respect
+# --empty=keep when the conflict is resolved with --ours (matching HEAD catalog).
+
+# 1. Linear rebase with --empty=keep resolved --ours keeps the empty commit.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main_diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+}
+do_test rebase-6218-linear-empty-keep-ours {
+  set r1 [catchsql {SELECT dolt_rebase('--empty=keep', 'main')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+       [db one {SELECT active_branch()}] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db one {SELECT dolt_hashof_db('HEAD') = dolt_hashof_db('HEAD~1')}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} {1 0 1 feat {f1 main_diverge base} 1 {1 9} ok}
+
+# 2. Interactive rebase with --empty=keep resolved --ours for pick and reword.
+foreach {act msg expected_msg} {
+  pick   ignored   f1
+  reword {f1 kept} {f1 kept}
+} {
+  reset_db
+  execsql {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+    INSERT INTO t VALUES(1, 1);
+    SELECT dolt_commit('-Am', 'base');
+    SELECT dolt_checkout('-b', 'feat');
+    UPDATE t SET v = 2 WHERE id = 1;
+    SELECT dolt_commit('-am', 'f1');
+    INSERT INTO t VALUES(2, 20);
+    SELECT dolt_commit('-am', 'f2');
+    SELECT dolt_checkout('main');
+    UPDATE t SET v = 9 WHERE id = 1;
+    SELECT dolt_commit('-am', 'main_diverge');
+    SELECT dolt_checkout('feat');
+    BEGIN;
+    SELECT dolt_rebase('-i', '--empty=keep', 'main');
+    UPDATE dolt_rebase SET action = $act, commit_message = $msg WHERE rebase_order = 1;
+  }
+  do_test rebase-6218-interactive-empty-keep-$act {
+    set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {
+      SELECT dolt_conflicts_resolve('--ours', 't');
+      SELECT dolt_add('.');
+    }
+    set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+    execsql {COMMIT}
+    list [lindex $r1 0] \
+         [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+         [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+         [db one {SELECT dolt_hashof_db('HEAD~1') = dolt_hashof_db('HEAD~2')}] \
+         [db eval {SELECT id, v FROM t ORDER BY id}] \
+         [db one {PRAGMA integrity_check}]
+  } [list 1 0 1 [list f2 $expected_msg main_diverge base] 1 {1 9 2 20} ok]
+}
+
+# 3. Interactive rebase with --empty=keep: conflict on 'edit' resolved --ours
+#    creates the empty commit AND enters edit pause; clean edit continue must
+#    NOT create an extra duplicate empty commit.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f1');
+  INSERT INTO t VALUES(2, 20);
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main_diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', '--empty=keep', 'main');
+  UPDATE dolt_rebase SET action = 'edit' WHERE rebase_order = 1;
+}
+do_test rebase-6218-interactive-empty-keep-edit-ours {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  set mid_branch [db one {SELECT active_branch()}]
+  set mid_plan [db one {SELECT count(*) FROM dolt_rebase}]
+  set r3 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*edit action paused*} [lindex $r2 1]] \
+       $mid_branch $mid_plan \
+       [lindex $r3 0] [string match {*Successfully rebased*} [lindex $r3 1]] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db one {SELECT dolt_hashof_db('HEAD~1') = dolt_hashof_db('HEAD~2')}] \
+       [db one {PRAGMA integrity_check}]
+} {1 0 1 dolt_rebase_feat 1 0 1 {f2 f1 main_diverge base} 1 ok}
+
+# 4. Interactive rebase with --empty=keep: conflict on 'squash' resolved --ours
+#    still amends the previous commit and appends the squashed commit message.
+reset_db
+execsql {
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+  INSERT INTO t VALUES(1, 1);
+  SELECT dolt_commit('-Am', 'base');
+  SELECT dolt_checkout('-b', 'feat');
+  INSERT INTO t VALUES(2, 20);
+  SELECT dolt_commit('-am', 'f1');
+  UPDATE t SET v = 2 WHERE id = 1;
+  SELECT dolt_commit('-am', 'f2');
+  SELECT dolt_checkout('main');
+  UPDATE t SET v = 9 WHERE id = 1;
+  SELECT dolt_commit('-am', 'main_diverge');
+  SELECT dolt_checkout('feat');
+  BEGIN;
+  SELECT dolt_rebase('-i', '--empty=keep', 'main');
+  UPDATE dolt_rebase SET action = 'squash' WHERE rebase_order = 2;
+}
+do_test rebase-6218-interactive-empty-keep-squash-ours {
+  set r1 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {
+    SELECT dolt_conflicts_resolve('--ours', 't');
+    SELECT dolt_add('.');
+  }
+  set r2 [catchsql {SELECT dolt_rebase('--continue')}]
+  execsql {COMMIT}
+  list [lindex $r1 0] \
+       [lindex $r2 0] [string match {*Successfully rebased*} [lindex $r2 1]] \
+       [db eval {SELECT message FROM dolt_log WHERE message NOT LIKE 'Initialize%'}] \
+       [db eval {SELECT id, v FROM t ORDER BY id}] \
+       [db one {PRAGMA integrity_check}]
+} [list 1 0 1 [list "f1\n\nf2" main_diverge base] {1 9 2 20} ok]
+
 finish_test

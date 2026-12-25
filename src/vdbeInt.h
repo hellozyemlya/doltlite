@@ -110,6 +110,7 @@ struct VdbeCursor {
   ** For CURTYPE_PSEUDO, seekResult is the register holding the record */
 #ifdef DOLTLITE_PROLLY
   u8 idxRowidCacheValid;  /* True if idxRowidCache is valid */
+  u8 sorterPinned;        /* Pseudo-cursor backed by pinned in-memory sorter */
   i64 idxRowidCache;      /* Rowid decoded from the current index entry */
   u32 *aPkSeekMap;        /* Deferred seek by primary key: PK column slots
                           ** in the pAltCursor index record */
@@ -124,6 +125,9 @@ struct VdbeCursor {
     sqlite3_vtab_cursor *pVCur; /* CURTYPE_VTAB.              Vtab cursor */
     VdbeSorter *pSorter;        /* CURTYPE_SORTER.            Sorter object */
   } uc;
+#ifdef DOLTLITE_PROLLY
+  void *pOrigCur;         /* Direct pointer to inner orig_BtCursor, or 0 */
+#endif
   KeyInfo *pKeyInfo;      /* Info about index keys needed by index cursors */
   u32 iHdrOffset;         /* Offset to next unparsed byte of the header */
   Pgno pgnoRoot;          /* Root page of the open btree cursor */
@@ -513,6 +517,9 @@ struct Vdbe {
 #if defined(DOLTLITE_PROLLY)
   bft vcInstalled:1;
   bft hasVUpdate:1;       /* True if program invokes virtual-table xUpdate */
+  bft isBeginTxn:1;       /* True if program executes BEGIN (OP_AutoCommit 0) */
+  bft hasDeferredIdxDel:1;/* True if statement has deferred OP_IdxDelete verify */
+  bft bAutoParam:1;       /* Prepared via auto-parameterized statement cache */
   int nBindTooBig;        /* Parameters rejected by SQLITE_LIMIT_LENGTH */
 #endif
   bft readOnly:1;         /* True for statements that do not write */
@@ -543,6 +550,7 @@ struct Vdbe {
   void *pWorkspaceChanges;
   void *pConflictDeletes;
   void *pViolationDeletes;
+  void *pStmtCacheSlot;
 #endif
 };
 
@@ -652,6 +660,11 @@ char *sqlite3VdbeDisplayComment(sqlite3*,const Op*,const char*);
 int sqlite3VdbeList(Vdbe*);
 #endif
 int sqlite3VdbeHalt(Vdbe*);
+#ifdef DOLTLITE_PROLLY
+int sqlite3StepLocked(sqlite3_stmt *pStmt);
+const unsigned char *sqlite3ColumnTextLocked(sqlite3_stmt *pStmt, int i);
+int sqlite3ColumnTypeLocked(sqlite3_stmt *pStmt, int i);
+#endif
 int sqlite3VdbeChangeEncoding(Mem *, int);
 int sqlite3VdbeMemTooBig(Mem*);
 int sqlite3VdbeMemCopy(Mem*, const Mem*);
@@ -779,6 +792,26 @@ int sqlite3VdbeCheckFkDeferred(Vdbe*);
 #else
   #define sqlite3VdbeMemExpandBlob(x) SQLITE_OK
   #define ExpandBlob(P) SQLITE_OK
+#endif
+#ifdef DOLTLITE_PROLLY
+int sqlite3VdbeSorterWriteSingleField(const VdbeCursor *, u32, const u8 *, int);
+/* OP_Column P5 flag: skip the sortkey-only shortcut so aType[] and aOffset[]
+** are populated from the reconstructed SQLite record header. */
+#define OPFLAG_NO_SORTKEY    0x02
+/* OP_Column P5 flag: fused OP_Column -> OP_MakeRecord(1 col) -> OP_SorterInsert
+** where both intermediate registers are dead after OP_SorterInsert. */
+#ifndef OPFLAG_SORTER_DIRECT
+#define OPFLAG_SORTER_DIRECT 0x04
+#endif
+/* OP_Column P5 flag: output register is consumed exclusively by pure built-in
+** scalar functions before cursor movement or mutation, so inline BLOB values
+** may borrow pC->aRow as MEM_Blob|MEM_Ephem without copying. */
+#ifndef OPFLAG_EPHEM_OK
+#define OPFLAG_EPHEM_OK      0x08
+#endif
+void *sqlite3BtreeOrigHeadCursor(void*);
+SQLITE_OPT_INLINE int sqlite3BtreeOrigNextFast(void*, int);
+SQLITE_OPT_INLINE const void *sqlite3BtreeOrigPayloadFetchWithSize(void*, u32*, u32*);
 #endif
 
 #endif /* !defined(SQLITE_VDBEINT_H) */

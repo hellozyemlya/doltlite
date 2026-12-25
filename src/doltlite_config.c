@@ -10,6 +10,9 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
+#include "doltlite_branch_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 
@@ -105,7 +108,23 @@ static void doltliteDefaultBranchFunc(
     return;
   }
   if( argc==0 ){
-    const char *zDef = chunkStoreGetDefaultBranch(cs);
+    Btree *pBt = db->nDb>0 ? db->aDb[0].pBt : 0;
+    const char *zDef;
+    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_NONE ){
+      int rc = sqlite3BtreeBeginTrans(pBt, 0, 0);
+      if( rc!=SQLITE_OK ){
+        doltliteCmdSourceResultErrorOrCode(ctx, cs, rc);
+        return;
+      }
+      zDef = chunkStoreGetDefaultBranch(cs);
+      sqlite3_result_text(ctx, zDef ? zDef : "main", -1, SQLITE_TRANSIENT);
+      rc = sqlite3BtreeCommit(pBt);
+      if( rc!=SQLITE_OK ){
+        doltliteCmdSourceResultErrorOrCode(ctx, cs, rc);
+      }
+      return;
+    }
+    zDef = chunkStoreGetDefaultBranch(cs);
     sqlite3_result_text(ctx, zDef ? zDef : "main", -1, SQLITE_TRANSIENT);
     return;
   }
@@ -132,13 +151,10 @@ static void doltliteDefaultBranchFunc(
       doltliteVcResultError(ctx, db, "branch name required");
       return;
     }
-    rc = doltlitePrecheckRefMutation(
+    rc = doltliteRunRefPrecheck(
         ctx, hadExplicitTxn, &bHookApproved, &bPrecheckFailed,
-        mutateDefaultBranch, (void*)zNew);
-    if( bPrecheckFailed ){
-      (void)doltliteVcSealSavepointError(db);
-      return;
-    }
+        mutateDefaultBranch, (void*)zNew, 0);
+    if( bPrecheckFailed ) return;
     if( rc==SQLITE_OK ) rc = doltliteMutateRefs(db, mutateDefaultBranch, (void*)zNew);
     if( rc==SQLITE_CONSTRAINT && doltliteSessionHasUnresolvedConflicts(db) ){
       doltliteVcResultError(ctx, db,
@@ -156,16 +172,7 @@ static void doltliteDefaultBranchFunc(
       sqlite3_result_error_code(ctx, rc);
       return;
     }
-    if( hadExplicitTxn ){
-      int (*xHook)(void*) = db->xCommitCallback;
-      if( bHookApproved ) db->xCommitCallback = 0;
-      rc = doltliteVcSealBranchStyleTxn(db);
-      db->xCommitCallback = xHook;
-    }else{
-      rc = doltliteVcSealAutocommitSavepoint(db);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteVcResultSealError(ctx, db, rc);
+    if( doltliteVcSealRefMutationTxn(ctx, hadExplicitTxn, bHookApproved)!=SQLITE_OK ){
       return;
     }
     sqlite3_result_int(ctx, 0);
@@ -262,67 +269,64 @@ static void doltliteInternalMaterializeDefaultColumnFunc(
 int doltliteMaybeSeedRepo(sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
   const char *zBranch;
-  ProllyHash emptyCatalog;
   ProllyHash seedHash;
   ProllyHash tip;
   int seeded = 0;
   int rc;
 
-  if( !cs ) return SQLITE_OK;
-  if( sqlite3_db_readonly(db, "main")==1 ) return SQLITE_OK;
-  if( refsTableBranchCount(&cs->refs)>0 ){
-    zBranch = chunkStoreGetDefaultBranch(cs);
-    if( !zBranch
-     || chunkStoreFindBranch(cs, zBranch, &tip)!=SQLITE_OK
-     || !prollyHashIsEmpty(&tip) ){
-      return SQLITE_OK;
-    }
-    rc = doltliteSeedStoreIfNeeded(db, cs, zBranch, &seedHash, &seeded);
-    if( rc==SQLITE_OK && seeded
-     && strcmp(doltliteGetSessionBranch(db), zBranch)==0 ){
-      doltliteSetSessionHead(db, &seedHash);
-    }
-    return rc;
-  }
-
-  memset(&emptyCatalog, 0, sizeof(emptyCatalog));
-
-  rc = doltliteCreateSeedCommit(db,cs,&seedHash);
-  if( rc!=SQLITE_OK ) return rc;
-
-  /* Tables created before the seed live only in the session; the working
-  ** set must carry them, not the seed's empty catalog. */
-  {
-    ProllyHash liveCatalog;
-    rc = doltliteFlushCatalogToHash(db, &liveCatalog);
+  if( !cs || sqlite3_db_readonly(db, "main")==1 ) return SQLITE_OK;
+  if( refsTableBranchCount(&cs->refs)==0 ){
+    int bNeedsSeed;
+    if( cs->notADatabase ) return SQLITE_NOTADB;
+    rc = doltliteLockAndRefreshBusy(db, cs);
     if( rc!=SQLITE_OK ) return rc;
-    return doltliteAdvanceBranch(db, &seedHash, &emptyCatalog, &liveCatalog);
+    rc = chunkStoreEnsureRefsFresh(cs);
+    bNeedsSeed = refsTableBranchCount(&cs->refs)==0;
+    if( rc==SQLITE_OK && bNeedsSeed ){
+      ProllyHash emptyCatalog = {{0}};
+      ProllyHash liveCatalog;
+      rc = doltliteCreateSeedCommit(db, cs, &seedHash);
+      if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &liveCatalog);
+      if( rc==SQLITE_OK ){
+        rc = doltliteAdvanceBranch(db, &seedHash, &emptyCatalog, &liveCatalog);
+      }
+    }else if( rc==SQLITE_OK ){
+      rc = doltliteRefreshAutocommitWorkingState(db);
+    }
+    chunkStoreUnlock(cs);
+    if( rc!=SQLITE_OK || bNeedsSeed ) return rc;
   }
-}
 
-int doltliteConfigRegister(sqlite3 *db){
-  int rc;
-  rc = doltliteCreateCommandFunc(db, "dolt_config", -1,
-                                 doltliteConfigFunc);
-  if( rc==SQLITE_OK ) rc = sqlite3_create_function(db, "dolt_version", 0,
-                                                   SQLITE_UTF8, 0,
-                                                   doltliteVersionFunc, 0, 0);
-  if( rc==SQLITE_OK ) rc = doltliteCreateCommandFunc(db, "dolt_default_branch", -1,
-                                 doltliteDefaultBranchFunc);
-  if( rc==SQLITE_OK ) rc = sqlite3_create_function(db,
-      "doltlite_internal_materialize_default_column",
-      3, DOLTLITE_COMMAND_FUNC_FLAGS, 0,
-      doltliteInternalMaterializeDefaultColumnFunc, 0, 0);
-  if( rc==SQLITE_OK ){
-    /* ALTER's codegen resolves this FuncDef directly; user SQL must not.
-    ** SQLITE_FUNC_INTERNAL is stock's mechanism for exactly that split:
-    ** name resolution reports no such function and PRAGMA function_list
-    ** hides it, same as stock's own internal helpers. */
-    FuncDef *pDef = sqlite3FindFunction(db,
-        "doltlite_internal_materialize_default_column", 3, SQLITE_UTF8, 0);
-    if( pDef ) pDef->funcFlags |= SQLITE_FUNC_INTERNAL;
+  zBranch = chunkStoreGetDefaultBranch(cs);
+  if( !zBranch
+   || chunkStoreFindBranch(cs, zBranch, &tip)!=SQLITE_OK
+   || !prollyHashIsEmpty(&tip) ){
+    return SQLITE_OK;
+  }
+  rc = doltliteSeedStoreIfNeeded(db, cs, zBranch, &seedHash, &seeded);
+  if( rc==SQLITE_OK && seeded
+   && strcmp(doltliteGetSessionBranch(db), zBranch)==0 ){
+    doltliteSetSessionHead(db, &seedHash);
   }
   return rc;
+}
+
+void doltliteConfigRegisterBuiltins(void){
+  static FuncDef aDef[4];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_config", -1,
+                                     doltliteConfigFunc);
+  doltliteRegisterBuiltinScalarFunc(&aDef[1], "dolt_version", 0,
+      SQLITE_UTF8, 0, doltliteVersionFunc);
+  doltliteRegisterBuiltinCommandFunc(&aDef[2], "dolt_default_branch", -1,
+                                     doltliteDefaultBranchFunc);
+  /* ALTER's codegen resolves this FuncDef directly; user SQL must not.
+  ** SQLITE_FUNC_INTERNAL is stock's mechanism for exactly that split:
+  ** name resolution reports no such function and PRAGMA function_list
+  ** hides it, same as stock's own internal helpers. */
+  doltliteRegisterBuiltinScalarFunc(&aDef[3],
+      "doltlite_internal_materialize_default_column", 3,
+      DOLTLITE_COMMAND_FUNC_FLAGS, SQLITE_FUNC_INTERNAL,
+      doltliteInternalMaterializeDefaultColumnFunc);
 }
 
 #endif

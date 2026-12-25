@@ -21,25 +21,26 @@ int countTreeEntries(Btree *pBtree, Pgno iTable, i64 *pCount){
   return rc;
 }
 
+int flushPendingToScratchRoot(
+  BtShared *pBt,
+  const struct TableEntry *pTE,
+  ProllyHash *pNewRoot
+){
+  return prollyMutateTableRoot(pBt, &pTE->root, pTE->flags,
+                               (ProllyMutMap*)pTE->pPending, pNewRoot);
+}
+
 /* Counts the tree as a reader sees it. Unflushed edits are applied to a
 ** scratch root, because a positioned cursor still reads the live one. */
 int countTreeEntriesLive(Btree *pBtree, Pgno iTable, i64 *pCount){
   struct TableEntry *pTE = findTable(pBtree, iTable);
   ProllyMutMap *pMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
   if( pMap && !prollyMutMapIsEmpty(pMap) ){
-    ProllyMutator mut;
-    ProllyHash live;
-    int rc;
-    memset(&mut, 0, sizeof(mut));
-    mut.pStore = pBtree->pBt->pStore;
-    mut.pCache = &pBtree->pBt->cache;
-    mut.oldRoot = pTE->root;
-    mut.pEdits = pMap;
-    mut.flags = pTE->flags;
-    rc = prollyMutateFlush(&mut);
+    ProllyHash newRoot, live;
+    int rc = flushPendingToScratchRoot(pBtree->pBt, pTE, &newRoot);
     if( rc!=SQLITE_OK ) return rc;
     live = pTE->root;
-    pTE->root = mut.newRoot;
+    pTE->root = newRoot;
     rc = countTreeEntries(pBtree, iTable, pCount);
     pTE->root = live;
     return rc;
@@ -112,70 +113,89 @@ static int prollyCursorCurrentRank(
   return SQLITE_OK;
 }
 
-static int countIntKeysUpTo(
-  Btree *pBtree,
-  const ProllyHash *pRoot,
-  u8 flags,
-  i64 intKey,
-  i64 *pCount
+static int countTreeIntRange(
+  Btree *pBtree, Pgno iTable, i64 iLower, i64 iUpper, i64 *pCount
 ){
   BtShared *pBt = pBtree->pBt;
-  ProllyCursor cur;
-  i64 nRank = 0;
-  int res = 0;
-  int rc;
-
-  if( prollyHashIsEmpty(pRoot) ){
-    *pCount = 0;
-    return SQLITE_OK;
-  }
-
-  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, pRoot, flags);
-  rc = prollyCursorSeekInt(&cur, intKey, &res);
-  if( rc!=SQLITE_OK ){ prollyCursorClose(&cur); return rc; }
-  if( cur.eState!=PROLLY_CURSOR_VALID ){
-    prollyCursorClose(&cur);
-    *pCount = 0;
-    return SQLITE_OK;
-  }
-  rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nRank);
-  if( rc==SQLITE_OK ){
-    *pCount = nRank + (res<=0 ? 1 : 0);
-  }
-  prollyCursorClose(&cur);
-  return rc;
-}
-
-static int countTreeIntRange(
-  Btree *pBtree,
-  Pgno iTable,
-  i64 iLower,
-  i64 iUpper,
-  i64 *pCount
-){
   struct TableEntry *pTE;
-  i64 nBeforeLower = 0;
-  i64 nThroughUpper = 0;
-  int rc;
+  ProllyCursor cur;
+  i64 nBeforeLower = 0, nThroughUpper = 0;
+  int resLower = 0, resUpper = 0, rc;
 
   *pCount = 0;
   if( iLower>iUpper ) return SQLITE_OK;
   pTE = findTable(pBtree, iTable);
   if( !pTE || prollyHashIsEmpty(&pTE->root) ) return SQLITE_OK;
 
-  if( iLower==SMALLEST_INT64 ){
-    nBeforeLower = 0;
-  }else{
-    rc = countIntKeysUpTo(pBtree, &pTE->root, pTE->flags,
-                          iLower-1, &nBeforeLower);
-    if( rc!=SQLITE_OK ) return rc;
+  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, &pTE->root, pTE->flags);
+  if( iLower>SMALLEST_INT64 ){
+    rc = prollyCursorSeekInt(&cur, iLower-1, &resLower);
+    if( rc!=SQLITE_OK || cur.eState!=PROLLY_CURSOR_VALID ){
+      prollyCursorClose(&cur);
+      return rc;
+    }
+    {
+      ProllyCacheEntry *pLeaf = cur.aLevel[cur.iLevel].pEntry;
+      if( pLeaf && pLeaf->node.nItems>0
+       && iUpper<=prollyNodeIntKey(&pLeaf->node, pLeaf->node.nItems - 1) ){
+        int leafRes = 0;
+        int upperIdx = prollyNodeSearchInt(&pLeaf->node, iUpper, &leafRes,
+                                           pBt->cache.pStats);
+        i64 diff = (i64)upperIdx + (leafRes==0 ? 1 : 0)
+                 - ((i64)cur.aLevel[cur.iLevel].idx + (resLower<=0 ? 1 : 0));
+        prollyCursorClose(&cur);
+        *pCount = diff>0 ? diff : 0;
+        return SQLITE_OK;
+      }
+    }
+    rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nBeforeLower);
+    if( rc!=SQLITE_OK ){ prollyCursorClose(&cur); return rc; }
+    if( resLower<=0 ) nBeforeLower++;
   }
-  rc = countIntKeysUpTo(pBtree, &pTE->root, pTE->flags,
-                        iUpper, &nThroughUpper);
+  rc = prollyCursorSeekInt(&cur, iUpper, &resUpper);
+  if( rc==SQLITE_OK && cur.eState==PROLLY_CURSOR_VALID ){
+    rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nThroughUpper);
+    if( rc==SQLITE_OK && resUpper<=0 ) nThroughUpper++;
+  }
+  prollyCursorClose(&cur);
   if( rc!=SQLITE_OK ) return rc;
-  *pCount = nThroughUpper - nBeforeLower;
-  if( *pCount<0 ) *pCount = 0;
+  *pCount = nThroughUpper > nBeforeLower ? nThroughUpper - nBeforeLower : 0;
   return SQLITE_OK;
+}
+
+int sortKeyFromUnpackedRecordBuffer(
+  BtCursor *pCur,
+  UnpackedRecord *pRec,
+  int nKeyField,
+  u8 **ppBuf,
+  int *pnAlloc,
+  int *pnOut,
+  u8 **ppScratchRec,
+  int *pnScratchRecAlloc
+){
+  int rc;
+  int nIntField = nKeyField>0 ? nKeyField : (int)pRec->nField;
+  if( unpackedRecordCanUseIntSortKey(pCur, pRec, nIntField) ){
+    return sortKeyFromUnpackedIntRecordBuffer(
+        pRec, nIntField, ppBuf, pnAlloc, pnOut);
+  }
+  rc = sortKeyFromMemPrefixCollBuffer(
+      pRec->aMem, (int)pRec->nField, nKeyField, pCur->pKeyInfo,
+      ppBuf, pnAlloc, pnOut);
+  if( rc==SQLITE_NOTFOUND ){
+    u8 *pLocalRec = 0;
+    int nLocalAlloc = 0;
+    int nSerKey = 0;
+    u8 **ppSer = ppScratchRec ? ppScratchRec : &pLocalRec;
+    int *pnSerAlloc = ppScratchRec ? pnScratchRecAlloc : &nLocalAlloc;
+    rc = serializeUnpackedRecordBuffer(pRec, ppSer, pnSerAlloc, &nSerKey);
+    if( rc==SQLITE_OK ){
+      rc = sortKeyFromRecordPrefixCollBuffer(
+          *ppSer, nSerKey, nKeyField, pCur->pKeyInfo, ppBuf, pnAlloc, pnOut);
+    }
+    sqlite3_free(pLocalRec);
+  }
+  return rc;
 }
 
 int sortKeyFromUnpackedForCount(
@@ -185,82 +205,45 @@ int sortKeyFromUnpackedForCount(
   int *pnAlloc,
   int *pnOut
 ){
-  int rc;
   int nKeyField = 0;
   if( pCur->pKeyInfo && pRec->nField < pCur->pKeyInfo->nAllField ){
     nKeyField = (int)pRec->nField;
   }
-  if( unpackedRecordCanUseIntSortKey(
-        pCur, pRec, nKeyField>0 ? nKeyField : (int)pRec->nField) ){
-    return sortKeyFromUnpackedIntRecordBuffer(
-        pRec, nKeyField>0 ? nKeyField : (int)pRec->nField,
-        ppBuf, pnAlloc, pnOut);
-  }
-  rc = sortKeyFromMemPrefixCollBuffer(
-      pRec->aMem, (int)pRec->nField, nKeyField, pCur->pKeyInfo,
-      ppBuf, pnAlloc, pnOut);
-  if( rc==SQLITE_NOTFOUND ){
-    u8 *pSerKey = 0;
-    int nSerAlloc = 0;
-    int nSerKey = 0;
-    rc = serializeUnpackedRecordBuffer(pRec, &pSerKey, &nSerAlloc, &nSerKey);
-    if( rc==SQLITE_OK ){
-      rc = sortKeyFromRecordPrefixCollBuffer(
-          pSerKey, nSerKey, nKeyField, pCur->pKeyInfo, ppBuf, pnAlloc, pnOut);
-    }
-    sqlite3_free(pSerKey);
-  }
-  return rc;
+  return sortKeyFromUnpackedRecordBuffer(
+      pCur, pRec, nKeyField, ppBuf, pnAlloc, pnOut, 0, 0);
 }
 
-/* Exclusive end after a complete first field. Exact 9-byte numerics prefix
+int prollyMemIsExact9ByteSortKeyNum(const Mem *pMem){
+  if( pMem->flags & MEM_Real ) return 1;
+  if( pMem->flags & (MEM_Int|MEM_IntReal) ){
+    i64 v = pMem->u.i;
+    double d = (double)v;
+    return d>=-9223372036854775808.0
+        && d<9223372036854775808.0
+        && ((i64)d)==v;
+  }
+  return 0;
+}
+
+/* Exclusive end after a complete field prefix. Exact 9-byte numerics prefix
 ** an 18-byte neighbor; a raw successor would count that neighbor in. */
-static int blobFieldSuccessor(const u8 *pKey, int nKey, u8 **ppOut, int *pnOut){
-  if( nKey==9 && pKey[0]==SORTKEY_NUM ){
-    u8 *pOut = sqlite3_malloc(10);
+int prollyBlobFieldSuccessor(
+  const u8 *pKey,
+  int nKey,
+  int bLastExactNum,
+  u8 **ppOut,
+  int *pnOut
+){
+  if( bLastExactNum && nKey>=9 && pKey[nKey-9]==SORTKEY_NUM ){
+    u8 *pOut = sqlite3_malloc(nKey + 1);
     if( !pOut ) return SQLITE_NOMEM;
-    memcpy(pOut, pKey, 9);
-    pOut[9] = 0x80;
+    memcpy(pOut, pKey, (size_t)nKey);
+    pOut[nKey] = 0x80;
     *ppOut = pOut;
-    *pnOut = 10;
+    *pnOut = nKey + 1;
     return SQLITE_OK;
   }
   return sortKeyPrefixSuccessor(pKey, nKey, ppOut, pnOut);
-}
-
-static int countBlobKeysBefore(
-  Btree *pBtree,
-  const ProllyHash *pRoot,
-  u8 flags,
-  const u8 *pKey,
-  int nKey,
-  i64 *pCount
-){
-  BtShared *pBt = pBtree->pBt;
-  ProllyCursor cur;
-  i64 nRank = 0;
-  int res = 0;
-  int rc;
-
-  if( prollyHashIsEmpty(pRoot) ){
-    *pCount = 0;
-    return SQLITE_OK;
-  }
-
-  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, pRoot, flags);
-  rc = prollyCursorSeekBlob(&cur, pKey, nKey, &res);
-  if( rc!=SQLITE_OK ){ prollyCursorClose(&cur); return rc; }
-  if( cur.eState!=PROLLY_CURSOR_VALID ){
-    prollyCursorClose(&cur);
-    *pCount = 0;
-    return SQLITE_OK;
-  }
-  rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nRank);
-  if( rc==SQLITE_OK ){
-    *pCount = nRank + (res<0 ? 1 : 0);
-  }
-  prollyCursorClose(&cur);
-  return rc;
 }
 
 static int estimateBlobRank(
@@ -356,7 +339,13 @@ int sqlite3BtreeProllyRangeRank(
     return SQLITE_OK;
   }
   rc = sortKeyFromInt64(value, key, &nKey);
-  if( rc==SQLITE_OK ) rc = blobFieldSuccessor(key, nKey, &pNext, &nNext);
+  if( rc==SQLITE_OK ){
+    if( value > -9007199254740992LL && value < 9007199254740992LL ){
+      rc = sortKeyPrefixSuccessor(key, nKey, &pNext, &nNext);
+    }else{
+      rc = prollyBlobFieldSuccessor(key, nKey, nKey==9, &pNext, &nNext);
+    }
+  }
   if( rc==SQLITE_OK ){
     rc = estimateBlobRank(pBtree, pTE, key, nKey, pLess, pTotal);
   }
@@ -371,56 +360,108 @@ int sqlite3BtreeProllyRangeRank(
   return rc;
 }
 
-static int countTreeBlobPrefixRange(
-  BtCursor *pCur,
-  UnpackedRecord *pLower,
-  UnpackedRecord *pUpper,
-  i64 *pCount
+static int encodeCountBoundLocal(
+  BtCursor *pCur, UnpackedRecord *pRec, int bFastEnc,
+  u8 *aLocal, int nLocal, u8 **ppKey, int *pnAlloc, int *pnKey
 ){
+  if( bFastEnc && pRec->nField>0 && (int)pRec->nField<=pCur->pKeyInfo->nAllField
+   && sortKeyFromMemBinaryAscLocal(pRec->aMem, (int)pRec->nField,
+          pCur->pKeyInfo->enc, aLocal, nLocal, pnKey)==SQLITE_OK ){
+    *ppKey = aLocal;
+    return SQLITE_OK;
+  }
+  return sortKeyFromUnpackedForCount(pCur, pRec, ppKey, pnAlloc, pnKey);
+}
+
+static int countTreeBlobPrefixRange(
+  BtCursor *pCur, UnpackedRecord *pLower, UnpackedRecord *pUpper, i64 *pCount
+){
+  BtShared *pBt = pCur->pBtree->pBt;
   struct TableEntry *pTE;
-  u8 *pLowerKey = 0;
-  u8 *pUpperKey = 0;
-  u8 *pUpperNext = 0;
-  int nLowerKey = 0;
-  int nUpperKey = 0;
-  int nUpperNext = 0;
-  int nLowerAlloc = 0;
-  int nUpperAlloc = 0;
-  i64 nLower = 0;
-  i64 nUpper = 0;
-  int rc;
+  ProllyCursor cur;
+  u8 aLowerBuf[64], aUpperBuf[64] = {0}, aNextBuf[65];
+  u8 *pLowerKey = 0, *pUpperKey = 0, *pUpperNext = 0;
+  int nLowerKey = 0, nUpperKey = 0, nUpperNext = 0;
+  int nLowerAlloc = 0, nUpperAlloc = 0, bCurInit = 0;
+  int bFastEnc, resLower = 0, resUpper = 0, rc;
+  i64 nLower = 0, nUpper = 0;
 
   *pCount = 0;
   pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
   if( !pTE || prollyHashIsEmpty(&pTE->root) ) return SQLITE_OK;
 
-  rc = sortKeyFromUnpackedForCount(
-      pCur, pLower, &pLowerKey, &nLowerAlloc, &nLowerKey);
+  bFastEnc = pCur->pKeyInfo!=0
+          && (cursorKeyInfoFlags(pCur) & CUR_KI_ALL_BINARY_ASC)!=0;
+  rc = encodeCountBoundLocal(pCur, pLower, bFastEnc, aLowerBuf,
+                             (int)sizeof(aLowerBuf), &pLowerKey,
+                             &nLowerAlloc, &nLowerKey);
   if( rc!=SQLITE_OK ) goto done;
-  rc = sortKeyFromUnpackedForCount(
-      pCur, pUpper, &pUpperKey, &nUpperAlloc, &nUpperKey);
+  rc = encodeCountBoundLocal(pCur, pUpper, bFastEnc, aUpperBuf,
+                             (int)sizeof(aUpperBuf), &pUpperKey,
+                             &nUpperAlloc, &nUpperKey);
   if( rc!=SQLITE_OK ) goto done;
-  rc = blobFieldSuccessor(pUpperKey, nUpperKey, &pUpperNext, &nUpperNext);
-  if( rc!=SQLITE_OK ) goto done;
+  {
+    int bLastExactNum = pUpper->nField>0
+        && prollyMemIsExact9ByteSortKeyNum(&pUpper->aMem[pUpper->nField-1]);
+    if( bLastExactNum && nUpperKey>=9 && pUpperKey[nUpperKey-9]==SORTKEY_NUM
+     && nUpperKey + 1 <= (int)sizeof(aNextBuf) ){
+      memcpy(aNextBuf, pUpperKey, (size_t)nUpperKey);
+      aNextBuf[nUpperKey] = 0x80;
+      pUpperNext = aNextBuf; nUpperNext = nUpperKey + 1;
+    }else{
+      rc = prollyBlobFieldSuccessor(pUpperKey, nUpperKey, bLastExactNum,
+                                    &pUpperNext, &nUpperNext);
+      if( rc!=SQLITE_OK ) goto done;
+    }
+  }
 
-  rc = countBlobKeysBefore(pCur->pBtree, &pTE->root, pTE->flags,
-                           pLowerKey, nLowerKey, &nLower);
-  if( rc!=SQLITE_OK ) goto done;
+  prollyCursorInit(&cur, pBt->pStore, &pBt->cache, &pTE->root, pTE->flags);
+  bCurInit = 1;
+  rc = prollyCursorSeekBlob(&cur, pLowerKey, nLowerKey, &resLower);
+  if( rc!=SQLITE_OK || cur.eState!=PROLLY_CURSOR_VALID ) goto done;
+
   if( pUpperNext ){
-    rc = countBlobKeysBefore(pCur->pBtree, &pTE->root, pTE->flags,
-                             pUpperNext, nUpperNext, &nUpper);
+    ProllyCacheEntry *pLeaf = cur.aLevel[cur.iLevel].pEntry;
+    if( pLeaf && pLeaf->node.nItems>0
+     && prollyKeyCmpFast(pUpperNext, nUpperNext, pLowerKey, nLowerKey)>=0 ){
+      const u8 *pLast;
+      int nLast;
+      prollyBtreeNodeKeyInline(&pLeaf->node, pLeaf->node.nItems - 1, &pLast, &nLast);
+      if( prollyKeyCmpFast(pUpperNext, nUpperNext, pLast, nLast)<=0 ){
+        int leafRes = 0;
+        int upperIdx = prollyNodeSearchBlob(&pLeaf->node, pUpperNext,
+                                            nUpperNext, &leafRes,
+                                            pBt->cache.pStats);
+        i64 diff = (i64)upperIdx - (i64)cur.aLevel[cur.iLevel].idx
+                 - (resLower<0 ? 1 : 0);
+        *pCount = diff>0 ? diff : 0;
+        goto done;
+      }
+    }
+    rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nLower);
+    if( rc!=SQLITE_OK ) goto done;
+    if( resLower<0 ) nLower++;
+    rc = prollyCursorSeekBlob(&cur, pUpperNext, nUpperNext, &resUpper);
+    if( rc!=SQLITE_OK ) goto done;
+    if( cur.eState==PROLLY_CURSOR_VALID ){
+      rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nUpper);
+      if( rc!=SQLITE_OK ) goto done;
+      if( resUpper<0 ) nUpper++;
+    }
   }else{
+    rc = prollyCursorCurrentRank(pBt->pStore, &pBt->cache, &cur, &nLower);
+    if( rc!=SQLITE_OK ) goto done;
+    if( resLower<0 ) nLower++;
     rc = countTreeEntries(pCur->pBtree, pCur->pgnoRoot, &nUpper);
+    if( rc!=SQLITE_OK ) goto done;
   }
-  if( rc==SQLITE_OK ){
-    *pCount = nUpper - nLower;
-    if( *pCount<0 ) *pCount = 0;
-  }
+  *pCount = nUpper>nLower ? nUpper - nLower : 0;
 
 done:
-  sqlite3_free(pLowerKey);
-  sqlite3_free(pUpperKey);
-  sqlite3_free(pUpperNext);
+  if( bCurInit ) prollyCursorClose(&cur);
+  if( pLowerKey!=aLowerBuf ) sqlite3_free(pLowerKey);
+  if( pUpperKey!=aUpperBuf ) sqlite3_free(pUpperKey);
+  if( pUpperNext!=aNextBuf ) sqlite3_free(pUpperNext);
   return rc;
 }
 /* A read must leave a positioned sibling alone: the VDBE compares against
@@ -446,17 +487,11 @@ static int flushPendingForCount(
          && p!=pCur
          && p->pgnoRoot==pCur->pgnoRoot
          && (p->eState==CURSOR_VALID || p->eState==CURSOR_SKIPNEXT) ){
-          ProllyMutator mut;
-          memset(&mut, 0, sizeof(mut));
-          mut.pStore = pCur->pBt->pStore;
-          mut.pCache = &pCur->pBt->cache;
-          mut.oldRoot = pTE->root;
-          mut.pEdits = pMap;
-          mut.flags = pTE->flags;
-          rc = prollyMutateFlush(&mut);
+          ProllyHash newRoot;
+          rc = flushPendingToScratchRoot(pCur->pBt, pTE, &newRoot);
           if( rc!=SQLITE_OK ) return rc;
           *pLive = pTE->root;
-          pTE->root = mut.newRoot;
+          pTE->root = newRoot;
           *ppScratch = pTE;
           return SQLITE_OK;
         }
@@ -555,6 +590,10 @@ int prollyBtCursorCountIndexRange(
 
 int sqlite3BtreeCount(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){
   if( !pCur ) return SQLITE_OK;
+  if( pCur->pBtree->bHasDeferredVerify ){
+    int vrc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
+    if( vrc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, vrc);
+  }
   return btreeReadResult(pCur->pBtree,
       pCur->pCurOps->xCount(db, pCur, pnEntry));
 }
@@ -567,6 +606,10 @@ int sqlite3BtreeCountRange(
   i64 *pnEntry
 ){
   if( !pCur ) return SQLITE_OK;
+  if( pCur->pBtree->bHasDeferredVerify ){
+    int vrc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
+    if( vrc!=SQLITE_OK ) return btreeReadResult(pCur->pBtree, vrc);
+  }
   return btreeReadResult(pCur->pBtree,
       pCur->pCurOps->xCountRange(db, pCur, iLower, iUpper, pnEntry));
 }
@@ -579,6 +622,10 @@ int sqlite3BtreeCountIndexRange(
   i64 *pnEntry
 ){
   if( !pCur ) return SQLITE_OK;
+  if( pCur->pBtree->bHasDeferredVerify ){
+    int vrc = doltliteBtreeVerifyCursorIdxDeletes(pCur);
+    if( vrc!=SQLITE_OK ) return vrc;
+  }
   return pCur->pCurOps->xCountIndexRange(db, pCur, pLower, pUpper, pnEntry);
 }
 

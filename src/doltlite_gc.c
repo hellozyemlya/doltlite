@@ -16,22 +16,9 @@
 
 #include "chunk_store_int.h"
 #include "doltlite_internal.h"
-
-typedef struct GcSlots GcSlots;
-struct GcSlots {
-  i64 *a;
-  sqlite3_file *pFile;
-};
-
-typedef struct GcMarks GcMarks;
-struct GcMarks {
-  ChunkIndexSpool *pIndex;
-  Bitvec *pBits;
-  int nEntries;
-  int keepAll;
-  GcSlots order;
-  int nOrder;
-};
+#include "doltlite_gc_int.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
 
 typedef struct GcQueue GcQueue;
 typedef struct GcQueueItem GcQueueItem;
@@ -160,14 +147,14 @@ static int gcSlotsGet(GcSlots *p, int i, i64 *pV){
   return rc;
 }
 
-static void gcMarksFree(GcMarks *p){
+void doltliteGcMarksFree(GcMarks *p){
   gcSlotsFree(&p->order);
   sqlite3BitvecDestroy(p->pBits);
   csIndexSpoolFree(p->pIndex);
   memset(p, 0, sizeof(*p));
 }
 
-static int gcMarksInit(GcMarks *p, ChunkStore *cs){
+int doltliteGcMarksInit(GcMarks *p, ChunkStore *cs){
   int rc;
   memset(p, 0, sizeof(*p));
   rc = csIndexSnapshot(cs, 1, &p->pIndex);
@@ -176,12 +163,12 @@ static int gcMarksInit(GcMarks *p, ChunkStore *cs){
   if( p->nEntries>0 ){
     p->pBits = sqlite3BitvecCreate((u32)p->nEntries);
     if( !p->pBits ){
-      gcMarksFree(p);
+      doltliteGcMarksFree(p);
       return SQLITE_NOMEM;
     }
   }
   rc = gcSlotsInit(&p->order, chunkFileGetVfs(&cs->file), p->nEntries);
-  if( rc!=SQLITE_OK ) gcMarksFree(p);
+  if( rc!=SQLITE_OK ) doltliteGcMarksFree(p);
   return rc;
 }
 
@@ -587,6 +574,11 @@ static int gcMarkReachable(
   return rc==SQLITE_DONE ? SQLITE_OK : rc;
 }
 
+int doltliteGcMarkReachable(sqlite3 *db, ChunkStore *cs, GcMarks *marked){
+  GcMarkTrace trace;
+  return gcMarkReachable(db, cs, marked, &trace);
+}
+
 static void gcFormatMarkFailure(
   char *zBuf,
   int nBuf,
@@ -850,7 +842,7 @@ static void gcPrecopyFree(GcPrecopy *p, sqlite3_vfs *pVfs){
   gcSlotsFree(&p->aOff);
   gcSlotsFree(&p->aNewOff);
   sqlite3BitvecDestroy(p->pCopied);
-  gcMarksFree(&p->pre);
+  doltliteGcMarksFree(&p->pre);
   memset(p, 0, sizeof(*p));
 }
 
@@ -1068,7 +1060,121 @@ static int gcPrecopyFinish(
   return SQLITE_OK;
 }
 
-static int gcWriteCompactedTo(
+/* Close and optionally delete a temporary/destination output file.
+** On non-Unix (Windows), close before deleting because an open handle
+** blocks unlink; on Unix, unlink while still holding the handle so a
+** peer cannot race in between close and delete. */
+static void gcCloseAndDeleteTmp(
+  sqlite3_vfs *pVfs,
+  const char *zPath,
+  sqlite3_file **ppFile,
+  int bDelete
+){
+#if !SQLITE_OS_UNIX
+  if( *ppFile ){
+    sqlite3OsCloseFree(*ppFile);
+    *ppFile = 0;
+  }
+#endif
+  if( bDelete ){
+    sqlite3BeginBenignMalloc();
+    sqlite3OsDelete(pVfs, zPath, 0);
+    sqlite3EndBenignMalloc();
+  }
+#if SQLITE_OS_UNIX
+  if( *ppFile ){
+    sqlite3OsCloseFree(*ppFile);
+    *ppFile = 0;
+  }
+#endif
+}
+
+static int gcStreamCompactedChunks(
+  ChunkStore *cs,
+  GcMarks *marked,
+  sqlite3_file *pTmpFile,
+  const u8 *manifest,
+  int kept,
+  i64 nDataBytes,
+  i64 finalSize,
+  ChunkIndexEntry *aNewIndex,
+  int *pnNewIndex
+){
+  GcFileWriter w, indexWriter;
+  GcSlots offsets;
+  i64 iPos = CHUNK_MANIFEST_SIZE;
+  int nNewIndex = 0;
+  int i, rc;
+
+  memset(&w, 0, sizeof(w));
+  memset(&offsets, 0, sizeof(offsets));
+  w.pFile = pTmpFile;
+  w.aBuf = sqlite3_malloc(2*GC_WRITER_BUF);
+  if( !w.aBuf ) return SQLITE_NOMEM;
+
+  rc = gcWriterAppend(&w, manifest, CHUNK_MANIFEST_SIZE);
+
+  indexWriter.pFile = pTmpFile;
+  indexWriter.iOff = CHUNK_MANIFEST_SIZE+nDataBytes;
+  indexWriter.nBuf = 0;
+  indexWriter.aBuf = w.aBuf+GC_WRITER_BUF;
+  /* Data goes out in mark order, the index in hash order. Marking is FIFO
+  ** and pushes a node's children together, so siblings land adjacent and
+  ** readahead fetches them in one read; hash order scatters them. */
+  if( rc==SQLITE_OK ){
+    rc = gcSlotsInit(&offsets, chunkFileGetVfs(&cs->file), marked->nEntries);
+  }
+  for(i=0; rc==SQLITE_OK && i<marked->nOrder; i++){
+    i64 iSpool;
+    rc = gcSlotsGet(&marked->order, i, &iSpool);
+    if( rc==SQLITE_OK ){
+      rc = gcCopyChunk(cs, marked, (int)iSpool, &w, &offsets, &iPos);
+    }
+  }
+  for(i=0; rc==SQLITE_OK && marked->keepAll && i<marked->nEntries; i++){
+    if( marked->pBits && sqlite3BitvecTest(marked->pBits, (u32)i+1) ){
+      continue;
+    }
+    rc = gcCopyChunk(cs, marked, i, &w, &offsets, &iPos);
+  }
+  for(i=0; rc==SQLITE_OK && i<marked->nEntries; i++){
+    ChunkIndexEntry e;
+    i64 iOffset = 0;
+    u8 aEntry[CHUNK_INDEX_ENTRY_SIZE];
+    if( !gcMarksTest(marked, i) ) continue;
+    rc = csIndexSpoolGet(marked->pIndex, i, &e);
+    if( rc==SQLITE_OK ) rc = gcSlotsGet(&offsets, i, &iOffset);
+    if( rc!=SQLITE_OK ) break;
+    e.offset = iOffset;
+    if( aNewIndex ) aNewIndex[nNewIndex] = e;
+    nNewIndex++;
+    memcpy(aEntry, e.hash.data, PROLLY_HASH_SIZE);
+    CS_WRITE_I64(aEntry+PROLLY_HASH_SIZE, e.offset);
+    CS_WRITE_U32(aEntry+PROLLY_HASH_SIZE+8, e.size);
+    rc = gcWriterAppend(&indexWriter, aEntry, sizeof(aEntry));
+  }
+  gcSlotsFree(&offsets);
+  if( rc==SQLITE_OK
+   && (nNewIndex!=kept || iPos!=CHUNK_MANIFEST_SIZE+nDataBytes) ){
+    rc = SQLITE_CORRUPT;
+  }
+  if( rc==SQLITE_OK ) rc = gcWriterFlush(&w);
+  if( rc==SQLITE_OK ) rc = gcWriterFlush(&indexWriter);
+  if( rc==SQLITE_OK ){
+    GC_CRASH_CHECK();
+    rc = sqlite3OsTruncate(pTmpFile, finalSize);
+  }
+  if( rc==SQLITE_OK ){
+    GC_CRASH_CHECK();
+    rc = sqlite3OsSync(pTmpFile,
+        cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
+  }
+  sqlite3_free(w.aBuf);
+  if( rc==SQLITE_OK ) *pnNewIndex = nNewIndex;
+  return rc;
+}
+
+int doltliteGcWriteCompactedTo(
   ChunkStore *cs,
   GcMarks *marked,
   sqlite3_vfs *pVfs,
@@ -1088,10 +1194,14 @@ static int gcWriteCompactedTo(
   i64 finalSize;
   ChunkIndexEntry *aNewIndex = 0;
   int nNewIndex = 0;
-  i64 iPos = CHUNK_MANIFEST_SIZE;
   u8 manifest[CHUNK_MANIFEST_SIZE];
   ChunkStore manifestCs;
   sqlite3_vfs *pOutVfs;
+  sqlite3_file *pTmpFile = 0;
+  int tmpFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+               | SQLITE_OPEN_MAIN_DB;
+  int bExisted = 0;
+  int bDeleteOnFail = 1;
   int rc = SQLITE_OK;
 
   *ppFileOut = 0;
@@ -1131,195 +1241,75 @@ static int gcWriteCompactedTo(
     if( !aNewIndex ) return SQLITE_NOMEM;
   }
 
-  {
-    sqlite3_file *pTmpFile = 0;
-    int tmpFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-                 | SQLITE_OPEN_MAIN_DB;
-    int bExisted = 0;
-    GcFileWriter w, indexWriter;
-    GcSlots offsets;
+  if( bDeleteExisting ){
+    /* Best-effort stale-tmp removal; failure here must not fail GC. */
+    sqlite3BeginBenignMalloc();
+    sqlite3OsDelete(pOutVfs, zPath, 0);
+    sqlite3EndBenignMalloc();
+  }else{
+    sqlite3BeginBenignMalloc();
+    (void)sqlite3OsAccess(pOutVfs, zPath, SQLITE_ACCESS_EXISTS, &bExisted);
+    sqlite3EndBenignMalloc();
+  }
 
-    if( bDeleteExisting ){
-      /* Best-effort stale-tmp removal; failure here must not fail GC. */
-      sqlite3BeginBenignMalloc();
-      sqlite3OsDelete(pOutVfs, zPath, 0);
-      sqlite3EndBenignMalloc();
-    }else{
-      sqlite3BeginBenignMalloc();
-      (void)sqlite3OsAccess(pOutVfs, zPath, SQLITE_ACCESS_EXISTS, &bExisted);
-      sqlite3EndBenignMalloc();
-    }
+  rc = sqlite3OsOpenMalloc(pOutVfs, zPath, &pTmpFile, tmpFlags, 0);
+  if( rc==SQLITE_OK && bDeleteExisting ){
+    rc = sqlite3OsDoltliteModeOf(pTmpFile, chunkFileGetFilename(&cs->file), 0);
+  }
+  if( rc != SQLITE_OK ){
+    bDeleteOnFail = bDeleteExisting || !bExisted;
+    goto write_fail;
+  }
 
-    rc = sqlite3OsOpenMalloc(pOutVfs, zPath, &pTmpFile, tmpFlags, 0);
-    if( rc==SQLITE_OK && bDeleteExisting ){
-      rc = sqlite3OsDoltliteModeOf(pTmpFile, chunkFileGetFilename(&cs->file), 0);
-    }
-    if( rc != SQLITE_OK ){
-      if( pTmpFile ) sqlite3OsCloseFree(pTmpFile);
-      if( bDeleteExisting || !bExisted ){
-        sqlite3BeginBenignMalloc();
-        sqlite3OsDelete(pOutVfs, zPath, 0);
-        sqlite3EndBenignMalloc();
-      }
-      sqlite3_free(aNewIndex);
-      return rc;
-    }
-
-    /* The pre-open emptiness probe is advisory; only the handle we hold is
-    ** authoritative. A writer that filled the target between the probe and
-    ** this open must not be clobbered — refuse and leave their file alone. */
-    if( pbTargetNonEmpty ){
-      i64 szNow = 0;
-      rc = csFileLockOutput(pTmpFile);
-      if( rc==SQLITE_OK ) rc = sqlite3OsFileSize(pTmpFile, &szNow);
-      if( rc==SQLITE_OK && szNow>0 ){
-        *pbTargetNonEmpty = 1;
-        rc = SQLITE_ERROR;
-      }
-      if( rc!=SQLITE_OK ){
-        if( !*pbTargetNonEmpty && !bExisted ){
-#if !SQLITE_OS_UNIX
-          sqlite3OsCloseFree(pTmpFile);
-          pTmpFile = 0;
-#endif
-          sqlite3BeginBenignMalloc();
-          sqlite3OsDelete(pOutVfs, zPath, 0);
-          sqlite3EndBenignMalloc();
-        }
-        if( pTmpFile ) sqlite3OsCloseFree(pTmpFile);
-        sqlite3_free(aNewIndex);
-        return rc;
-      }
-      sqlite3OsDoltliteRequestDirSync(pTmpFile);
-    }
-
-    if( pbTargetNonEmpty && kept==0 && prollyHashIsEmpty(&cs->refs.refsHash) ){
-      /* An empty store has no chunks or refs; writing an empty manifest would
-      ** reopen with chunkIndexCount==0 and poison WAL replay state. Leave the
-      ** destination as a valid 0-byte empty database file. */
-      GC_CRASH_CHECK();
-      rc = sqlite3OsSync(pTmpFile,
-          cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
-      if( rc!=SQLITE_OK ){
-#if !SQLITE_OS_UNIX
-        sqlite3OsCloseFree(pTmpFile);
-#endif
-        sqlite3BeginBenignMalloc();
-        sqlite3OsDelete(pOutVfs, zPath, 0);
-        sqlite3EndBenignMalloc();
-#if SQLITE_OS_UNIX
-        sqlite3OsCloseFree(pTmpFile);
-#endif
-        sqlite3_free(aNewIndex);
-        return rc;
-      }
-      *ppFileOut = pTmpFile;
-      *pFinalSize = 0;
-      *ppNewIndex = aNewIndex;
-      *pnNewIndex = 0;
-      *pnNewData = 0;
-      return SQLITE_OK;
-    }
-
-    w.pFile = pTmpFile;
-    w.iOff = 0;
-    w.nBuf = 0;
-    w.aBuf = sqlite3_malloc(2*GC_WRITER_BUF);
-    if( !w.aBuf ){
-#if !SQLITE_OS_UNIX
-      sqlite3OsCloseFree(pTmpFile);
-#endif
-      sqlite3BeginBenignMalloc();
-      sqlite3OsDelete(pOutVfs, zPath, 0);
-      sqlite3EndBenignMalloc();
-#if SQLITE_OS_UNIX
-      sqlite3OsCloseFree(pTmpFile);
-#endif
-      sqlite3_free(aNewIndex);
-      return SQLITE_NOMEM;
-    }
-
-    memset(&offsets, 0, sizeof(offsets));
-    rc = gcWriterAppend(&w, manifest, CHUNK_MANIFEST_SIZE);
-
-    indexWriter.pFile = pTmpFile;
-    indexWriter.iOff = CHUNK_MANIFEST_SIZE+nDataBytes;
-    indexWriter.nBuf = 0;
-    indexWriter.aBuf = w.aBuf+GC_WRITER_BUF;
-    /* Data goes out in mark order, the index in hash order. Marking is FIFO
-    ** and pushes a node's children together, so siblings land adjacent and
-    ** readahead fetches them in one read; hash order scatters them. */
-    if( rc==SQLITE_OK ){
-      rc = gcSlotsInit(&offsets, chunkFileGetVfs(&cs->file), marked->nEntries);
-    }
-    for(i=0; rc==SQLITE_OK && i<marked->nOrder; i++){
-      i64 iSpool;
-      rc = gcSlotsGet(&marked->order, i, &iSpool);
-      if( rc==SQLITE_OK ){
-        rc = gcCopyChunk(cs, marked, (int)iSpool, &w, &offsets, &iPos);
-      }
-    }
-    for(i=0; rc==SQLITE_OK && marked->keepAll && i<marked->nEntries; i++){
-      if( marked->pBits && sqlite3BitvecTest(marked->pBits, (u32)i+1) ){
-        continue;
-      }
-      rc = gcCopyChunk(cs, marked, i, &w, &offsets, &iPos);
-    }
-    for(i=0; rc==SQLITE_OK && i<marked->nEntries; i++){
-      ChunkIndexEntry e;
-      i64 iOffset = 0;
-      u8 aEntry[CHUNK_INDEX_ENTRY_SIZE];
-      if( !gcMarksTest(marked, i) ) continue;
-      rc = csIndexSpoolGet(marked->pIndex, i, &e);
-      if( rc==SQLITE_OK ) rc = gcSlotsGet(&offsets, i, &iOffset);
-      if( rc!=SQLITE_OK ) break;
-      e.offset = iOffset;
-      if( aNewIndex ) aNewIndex[nNewIndex] = e;
-      nNewIndex++;
-      memcpy(aEntry, e.hash.data, PROLLY_HASH_SIZE);
-      CS_WRITE_I64(aEntry+PROLLY_HASH_SIZE, e.offset);
-      CS_WRITE_U32(aEntry+PROLLY_HASH_SIZE+8, e.size);
-      rc = gcWriterAppend(&indexWriter, aEntry, sizeof(aEntry));
-    }
-    gcSlotsFree(&offsets);
-    if( rc==SQLITE_OK
-     && (nNewIndex!=kept || iPos!=CHUNK_MANIFEST_SIZE+nDataBytes) ){
-      rc = SQLITE_CORRUPT;
-    }
-    if( rc==SQLITE_OK ) rc = gcWriterFlush(&w);
-    if( rc==SQLITE_OK ) rc = gcWriterFlush(&indexWriter);
-
-    if( rc==SQLITE_OK ){
-      GC_CRASH_CHECK();
-      rc = sqlite3OsTruncate(pTmpFile, finalSize);
-    }
-    if( rc==SQLITE_OK ){
-      GC_CRASH_CHECK();
-      rc = sqlite3OsSync(pTmpFile,
-          cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
+  /* The pre-open emptiness probe is advisory; only the handle we hold is
+  ** authoritative. A writer that filled the target between the probe and
+  ** this open must not be clobbered — refuse and leave their file alone. */
+  if( pbTargetNonEmpty ){
+    i64 szNow = 0;
+    rc = csFileLockOutput(pTmpFile);
+    if( rc==SQLITE_OK ) rc = sqlite3OsFileSize(pTmpFile, &szNow);
+    if( rc==SQLITE_OK && szNow>0 ){
+      *pbTargetNonEmpty = 1;
+      rc = SQLITE_ERROR;
     }
     if( rc!=SQLITE_OK ){
-      sqlite3_free(w.aBuf);
-#if !SQLITE_OS_UNIX
-      sqlite3OsCloseFree(pTmpFile);
-#endif
-      sqlite3BeginBenignMalloc();
-      sqlite3OsDelete(pOutVfs, zPath, 0);
-      sqlite3EndBenignMalloc();
-#if SQLITE_OS_UNIX
-      sqlite3OsCloseFree(pTmpFile);
-#endif
-      sqlite3_free(aNewIndex);
-      return rc;
+      bDeleteOnFail = !*pbTargetNonEmpty && !bExisted;
+      goto write_fail;
     }
-    sqlite3_free(w.aBuf);
-    *ppFileOut = pTmpFile;
+    sqlite3OsDoltliteRequestDirSync(pTmpFile);
   }
+
+  if( pbTargetNonEmpty && kept==0 && prollyHashIsEmpty(&cs->refs.refsHash) ){
+    /* An empty store has no chunks or refs; writing an empty manifest would
+    ** reopen with chunkIndexCount==0 and poison WAL replay state. Leave the
+    ** destination as a valid 0-byte empty database file. */
+    GC_CRASH_CHECK();
+    rc = sqlite3OsSync(pTmpFile,
+        cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL);
+    if( rc!=SQLITE_OK ) goto write_fail;
+    *ppFileOut = pTmpFile;
+    *pFinalSize = 0;
+    *ppNewIndex = aNewIndex;
+    *pnNewIndex = 0;
+    *pnNewData = 0;
+    return SQLITE_OK;
+  }
+
+  rc = gcStreamCompactedChunks(cs, marked, pTmpFile, manifest, kept,
+                               nDataBytes, finalSize, aNewIndex, &nNewIndex);
+  if( rc!=SQLITE_OK ) goto write_fail;
+
+  *ppFileOut = pTmpFile;
   *pFinalSize = finalSize;
   *ppNewIndex = aNewIndex;
   *pnNewIndex = nNewIndex;
   *pnNewData = nDataBytes;
   return SQLITE_OK;
+
+write_fail:
+  gcCloseAndDeleteTmp(pOutVfs, zPath, &pTmpFile, bDeleteOnFail);
+  sqlite3_free(aNewIndex);
+  return rc;
 }
 
 static int gcRewriteFile(
@@ -1359,7 +1349,7 @@ static int gcRewriteFile(
     sqlite3_free(zRaw);
     if( rc!=SQLITE_OK ) return rc;
 
-    rc = gcWriteCompactedTo(cs, marked, 0, zTmp, 1, 0, &pTmpFile, &finalSize,
+    rc = doltliteGcWriteCompactedTo(cs, marked, 0, zTmp, 1, 0, &pTmpFile, &finalSize,
                             ppNewIndex, pnNewIndex, pnNewData);
     if( rc!=SQLITE_OK ){
       sqlite3_free(zTmp);
@@ -1526,7 +1516,7 @@ static void gcResultError(sqlite3_context *context, int rc, const char *zMsg){
 /* Graph lock for gc. bBusyRetry waits for explicit commands. Checkpoint
 ** compaction must not: testvfs xWrite can re-enter while this thread
 ** already holds the graph lock (self-deadlock). */
-static int gcLockAndRefresh(
+int doltliteGcLockAndRefresh(
   sqlite3 *db,
   ChunkStore *cs,
   int bBusyRetry,
@@ -1575,7 +1565,7 @@ static int gcRun(
 
   chunkStoreSourceCloseWriter(cs);
   reloadGen = cs->reloadGen;
-  rc = gcLockAndRefresh(db, cs, bBusyRetry, &bRefreshed);
+  rc = doltliteGcLockAndRefresh(db, cs, bBusyRetry, &bRefreshed);
   if( rc!=SQLITE_OK ){
     *pzPhase = "failed to acquire lock for gc";
     return rc;
@@ -1621,10 +1611,10 @@ static int gcRun(
     doltliteInvalidateStoreWorkingState(db, cs);
   }
 
-  rc = gcMarksInit(&marked, cs);
+  rc = doltliteGcMarksInit(&marked, cs);
   if( rc==SQLITE_OK && pc ){
     rc = gcMarksSeedPrecopy(&marked, pc, chunkFileGetVfs(&cs->file));
-    if( rc!=SQLITE_OK ) gcMarksFree(&marked);
+    if( rc!=SQLITE_OK ) doltliteGcMarksFree(&marked);
   }
   if( rc!=SQLITE_OK ){
     chunkStoreUnlock(cs);
@@ -1634,7 +1624,7 @@ static int gcRun(
 
   rc = gcMarkReachable(db, cs, &marked, &markTrace);
   if( rc!=SQLITE_OK ){
-    gcMarksFree(&marked);
+    doltliteGcMarksFree(&marked);
     chunkStoreUnlock(cs);
     if( markTrace.hasMissing && zPhaseBuf && nPhaseBuf>0 ){
       gcFormatMarkFailure(zPhaseBuf, nPhaseBuf, &markTrace);
@@ -1646,7 +1636,7 @@ static int gcRun(
   }
 
   rc = gcSweep(cs, &marked, pc && !marked.keepAll ? pc : 0, pnKept, pnRemoved);
-  gcMarksFree(&marked);
+  doltliteGcMarksFree(&marked);
 #ifdef DOLTLITE_PROLLY_CHECK
   if( rc==SQLITE_OK ) gcVerifySessionResolvable(db, cs);
 #endif
@@ -1675,7 +1665,7 @@ static int gcPremark(sqlite3 *db, ChunkStore *cs, GcPrecopy *pc){
   int rc;
   memset(pc, 0, sizeof(*pc));
   reloadGen = cs->reloadGen;
-  rc = gcLockAndRefresh(db, cs, 1, &bRefreshed);
+  rc = doltliteGcLockAndRefresh(db, cs, 1, &bRefreshed);
   if( rc!=SQLITE_OK ) return rc;
   if( chunkStoreWriteRefused(cs) ){
     chunkStoreUnlock(cs);
@@ -1686,7 +1676,7 @@ static int gcPremark(sqlite3 *db, ChunkStore *cs, GcPrecopy *pc){
     if( bRefreshed || cs->reloadGen!=reloadGen ){
       doltliteInvalidateStoreWorkingState(db, cs);
     }
-    rc = gcMarksInit(&pc->pre, cs);
+    rc = doltliteGcMarksInit(&pc->pre, cs);
   }
   if( rc==SQLITE_OK ) rc = gcPrecopyClaim(cs, pc);
   if( rc!=SQLITE_OK ){
@@ -1816,431 +1806,15 @@ int doltliteGcCompactStore(sqlite3 *db, ChunkStore *cs){
   return doltliteGcCompactStoreWithPhase(db, cs, &zPhase, 0);
 }
 
-/* mode=ro and immutable=1 are not compacted writes. Stock's ATTACH of the
-** target decides the message: a missing mode=ro path cannot be opened, a
-** non-empty SQLite database already exists, and every other readonly open
-** refuses the write. immutable=1 still creates a zero-byte file. */
-static int gcVacuumIntoReadonly(
-  sqlite3 *db,
-  sqlite3_vfs *pVfs,
-  const char *zPath,
-  const char *zOriginal,
-  unsigned int flags,
-  int bImmutable,
-  const char **pzPhase
-){
-  sqlite3_file *pProbe = 0;
-  unsigned int probeFlags;
-  i64 sz = 0;
-  int nHdr = 0;
-  int rc;
-  char aHdr[16];
-
-  if( bImmutable && (flags & SQLITE_OPEN_READONLY)==0 ){
-    probeFlags = flags;
-    probeFlags &= ~(unsigned int)SQLITE_OPEN_READONLY;
-    probeFlags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-                | SQLITE_OPEN_MAIN_DB;
-  }else{
-    probeFlags = flags | SQLITE_OPEN_MAIN_DB;
-  }
-  /* zPath is a plain double-NUL name. Leaving URI set would make unixOpen
-  ** read option bytes that this copy does not have. */
-  probeFlags &= ~(unsigned int)SQLITE_OPEN_URI;
-
-  rc = sqlite3OsOpenMalloc(pVfs, zPath, &pProbe, (int)probeFlags, 0);
-  if( rc!=SQLITE_OK || !pProbe ){
-    if( pProbe ) sqlite3OsCloseFree(pProbe);
-    sqlite3ErrorWithMsg(db, rc==SQLITE_OK ? SQLITE_CANTOPEN : rc,
-                        "unable to open database: %s", zOriginal);
-    *pzPhase = sqlite3_errmsg(db);
-    return rc==SQLITE_OK ? SQLITE_CANTOPEN : rc;
-  }
-  rc = sqlite3OsFileSize(pProbe, &sz);
-  if( rc==SQLITE_OK && sz>=16 ){
-    rc = sqlite3OsRead(pProbe, aHdr, 16, 0);
-    if( rc==SQLITE_OK ) nHdr = 16;
-    else if( rc==SQLITE_IOERR_SHORT_READ ) rc = SQLITE_OK;
-  }
-  sqlite3OsCloseFree(pProbe);
-  if( rc!=SQLITE_OK ){
-    sqlite3ErrorWithMsg(db, rc, "unable to open database: %s", zOriginal);
-    *pzPhase = sqlite3_errmsg(db);
-    return rc;
-  }
-  if( sz>0 && nHdr==16 && memcmp(aHdr, "SQLite format 3", 16)==0 ){
-    *pzPhase = "output file already exists";
-    return SQLITE_ERROR;
-  }
-  *pzPhase = "attempt to write a readonly database";
-  return SQLITE_READONLY;
-}
-
-/* unixOpen requires a main-database name to be absolute. The parsed URI
-** name can still be relative, so resolve it on the target VFS first. */
-static int gcVacuumIntoAbsolute(sqlite3_vfs *pVfs, char **pzPath){
-  int nPath;
-  int rc;
-  char *zFull;
-  char *zAbs = 0;
-
-  if( !pVfs || !pzPath || !*pzPath ) return SQLITE_NOMEM;
-  nPath = pVfs->mxPathname + 1;
-  if( nPath<2 ) return SQLITE_CANTOPEN;
-  zFull = sqlite3_malloc(nPath);
-  if( !zFull ) return SQLITE_NOMEM;
-  rc = sqlite3OsFullPathname(pVfs, *pzPath, nPath, zFull);
-#if SQLITE_OS_WIN
-  if( rc==SQLITE_OK || rc==SQLITE_OK_SYMLINK ){
-    char *z = zFull;
-    if( !(zFull[0]=='\\' && zFull[1]=='\\'
-       && (zFull[2]=='?' || zFull[2]=='.') && zFull[3]=='\\') ){
-      while( *z ){
-        if( *z=='\\' ) *z = '/';
-        z++;
-      }
-    }
-  }
-#endif
-  if( rc==SQLITE_OK_SYMLINK ) rc = SQLITE_OK;
-  if( rc==SQLITE_OK ) rc = chunkStoreDupFilenameDoubleNul(zFull, &zAbs);
-  sqlite3_free(zFull);
-  if( rc==SQLITE_OK && zAbs ){
-    sqlite3_free(*pzPath);
-    *pzPath = zAbs;
-    return SQLITE_OK;
-  }
-  sqlite3_free(zAbs);
-  return rc==SQLITE_OK ? SQLITE_NOMEM : rc;
-}
-
-/* Compare a canonicalized destination path against the source database path
-** so VACUUM INTO targeting the same file fails immediately instead of
-** acquiring the destination sidecar lock and deadlocking against the source
-** graph lock. */
-static int gcVacuumIntoSamePath(
-  sqlite3_vfs *pSrcVfs,
-  const char *zSrc,
-  const char *zDestAbs,
-  int *pbSame
-){
-  char *zSrcAbs = 0;
-  int rc;
-
-  *pbSame = 0;
-  if( !zSrc || !zDestAbs ) return SQLITE_OK;
-  rc = chunkStoreDupFilenameDoubleNul(zSrc, &zSrcAbs);
-  if( rc!=SQLITE_OK ) return rc;
-  if( pSrcVfs ){
-    rc = gcVacuumIntoAbsolute(pSrcVfs, &zSrcAbs);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zSrcAbs);
-      return rc;
-    }
-  }
-#if SQLITE_OS_WIN
-  *pbSame = sqlite3_stricmp(zSrcAbs, zDestAbs)==0;
-#else
-  *pbSame = strcmp(zSrcAbs, zDestAbs)==0;
-#endif
-  sqlite3_free(zSrcAbs);
-  return SQLITE_OK;
-}
-
-static int gcVacuumIntoOpenRc(int rc){
-  int base = rc & 0xff;
-  return base==SQLITE_CANTOPEN || base==SQLITE_READONLY;
-}
-
-static void gcVacuumIntoOpenMsg(sqlite3 *db, int rc, const char *zName,
-                                const char **pzPhase){
-  sqlite3ErrorWithMsg(db, rc, "unable to open database: %s", zName ? zName : "");
-  *pzPhase = sqlite3_errmsg(db);
-}
-
-/* A failed VACUUM INTO leaves nothing beside the target: drop the
-** reservation sidecar unless it was there before this call. Peers writing
-** the same target still exclude each other on the output file itself. */
-static void gcVacuumIntoAbandonDest(
-  sqlite3_vfs *pVfs,
-  const char *zPath,
-  CsFileLock pLock,
-  char **pzLockName,
-  int bSidecarWasThere
-){
-  csFileUnlock(pLock, pzLockName);
-  if( pLock && !bSidecarWasThere ) csLockSidecarDelete(pVfs, zPath);
-}
-
-static void gcVacuumIntoDiscardEphemeral(sqlite3_vfs *pVfs, const char *zPath){
-  if( !pVfs || !zPath || !zPath[0] ) return;
-  sqlite3OsDelete(pVfs, zPath, 0);
-  csLockSidecarDelete(pVfs, zPath);
-}
-
-/* Build the compacted image from a source snapshot, including its working
-** state. The destination must be empty or absent and uses ATTACH filename rules. */
-int doltliteGcVacuumInto(
-  sqlite3 *db,
-  int iDb,
-  const char *zOut,
-  const char **pzPhase
-){
-  ChunkStore *cs;
-  GcMarks marked;
-  GcMarkTrace markTrace;
-  ChunkIndexEntry *aNewIndex = 0;
-  int nNewIndex = 0;
-  i64 nNewData = 0;
-  i64 finalSize = 0;
-  sqlite3_file *pOutFile = 0;
-  CsFileLock pDestLock = 0;
-  char *zDestLockName = 0;
-  int bDestSidecar = 1;
-  char *zPath = 0;
-  char *zFile = 0;
-  char *zErr = 0;
-  char *zOwnedOut = 0;
-  const char *zUser;
-  sqlite3_vfs *pVfs = 0;
-  unsigned int openFlags;
-  int bMem = 0;
-  int bImmutable = 0;
-  int bRefreshed = 0;
-  int bEphemeral = 0;
-  int rc;
-
-  *pzPhase = 0;
-  if( !db || iDb<0 || iDb>=db->nDb ) return SQLITE_ERROR;
-  cs = doltliteBtreeChunkStore(db->aDb[iDb].pBt);
-  if( !cs || !chunkFileGetFilename(&cs->file) || cs->isSharedMemory
-   || strcmp(chunkFileGetFilename(&cs->file), ":memory:")==0 ){
-    *pzPhase = "cannot VACUUM an in-memory database INTO a file";
-    return SQLITE_ERROR;
-  }
-  if( !zOut ){
-    *pzPhase = "non-text filename";
-    return SQLITE_ERROR;
-  }
-  zUser = zOut;
-  /* A literal :memory: target has no chunk-store file to write; without
-  ** this the VFS would create a file named ":memory:". A file: URI that
-  ** selects memdb is a different target and is written below. */
-  if( strcmp(zOut, ":memory:")==0 ){
-    *pzPhase = "cannot VACUUM a doltlite database INTO an in-memory target";
-    return SQLITE_ERROR;
-  }
-  /* Stock VACUUM INTO '' writes a temporary database and discards it. */
-  if( zOut[0]==0 ){
-    sqlite3_uint64 r = 0;
-    sqlite3_randomness((int)sizeof(r), &r);
-    zOwnedOut = sqlite3_mprintf("%s-vacuum-%llx",
-                                chunkFileGetFilename(&cs->file),
-                                (unsigned long long)r);
-    if( !zOwnedOut ) return SQLITE_NOMEM;
-    zOut = zOwnedOut;
-    bEphemeral = 1;
-  }
-
-  /* Same flag adjustment stock VACUUM makes before ATTACH parses zOut. */
-  openFlags = (unsigned int)db->openFlags;
-  openFlags &= ~(unsigned int)SQLITE_OPEN_READONLY;
-  openFlags |= SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE;
-  rc = sqlite3ParseUri(db->pVfs ? db->pVfs->zName : 0, zOut, &openFlags,
-                       &pVfs, &zFile, &zErr);
-  if( rc!=SQLITE_OK ){
-    if( zErr ){
-      sqlite3ErrorWithMsg(db, rc, "%s", zErr);
-      *pzPhase = sqlite3_errmsg(db);
-      sqlite3_free(zErr);
-    }else{
-      *pzPhase = "out of memory";
-    }
-    sqlite3_free(zOwnedOut);
-    return rc;
-  }
-  bMem = ((openFlags & SQLITE_OPEN_MEMORY)!=0) || sqlite3IsMemdb(pVfs);
-  bImmutable = sqlite3_uri_boolean(zFile, "immutable", 0);
-  rc = chunkStoreDupFilenameDoubleNul(zFile, &zPath);
-  sqlite3_free_filename(zFile);
-  zFile = 0;
-  if( rc!=SQLITE_OK ){
-    *pzPhase = "out of memory";
-    sqlite3_free(zOwnedOut);
-    return rc;
-  }
-  if( bMem && !sqlite3IsMemdb(pVfs) ){
-    pVfs = sqlite3_vfs_find("memdb");
-    if( !pVfs ){
-      sqlite3_free(zPath);
-      sqlite3_free(zOwnedOut);
-      sqlite3ErrorWithMsg(db, SQLITE_ERROR, "no such vfs: memdb");
-      *pzPhase = sqlite3_errmsg(db);
-      return SQLITE_ERROR;
-    }
-  }
-  if( !bMem ){
-    rc = gcVacuumIntoAbsolute(pVfs, &zPath);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zPath);
-      sqlite3_free(zOwnedOut);
-      if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
-        *pzPhase = "out of memory";
-      }else{
-        sqlite3ErrorWithMsg(db, rc, "unable to open database: %s", zUser);
-        *pzPhase = sqlite3_errmsg(db);
-      }
-      return rc;
-    }
-  }
-  if( (openFlags & SQLITE_OPEN_READONLY)
-   || (bImmutable && (openFlags & SQLITE_OPEN_MEMORY)==0) ){
-    rc = gcVacuumIntoReadonly(db, pVfs, zPath, zOut, openFlags, bImmutable,
-                              pzPhase);
-    sqlite3_free(zPath);
-    sqlite3_free(zOwnedOut);
-    return rc;
-  }
-
-  if( !bMem ){
-    int bSame = 0;
-    sqlite3_vfs *pSrcVfs = chunkFileGetVfs(&cs->file);
-    rc = gcVacuumIntoSamePath(pSrcVfs ? pSrcVfs : pVfs,
-                              chunkFileGetFilename(&cs->file),
-                              zPath, &bSame);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zPath);
-      sqlite3_free(zOwnedOut);
-      if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
-        *pzPhase = "out of memory";
-      }else{
-        sqlite3ErrorWithMsg(db, rc, "unable to open database: %s", zUser);
-        *pzPhase = sqlite3_errmsg(db);
-      }
-      return rc;
-    }
-    if( bSame ){
-      sqlite3_free(zPath);
-      sqlite3_free(zOwnedOut);
-      *pzPhase = "output file already exists";
-      return SQLITE_ERROR;
-    }
-  }
-
-  /* Reserve the destination before anything is examined or written there.
-  ** The source graph lock says nothing about another process committing a
-  ** database at this path, and the emptiness check below would otherwise be
-  ** a guess that a peer can invalidate before the first byte goes out.
-  ** A memdb target has no disk sidecar to lock. */
-  if( !bMem ){
-    rc = csLockSidecarExists(pVfs, zPath, &bDestSidecar);
-    if( rc==SQLITE_OK ){
-      rc = csFileLock(pVfs, zPath, SQLITE_OPEN_READONLY,
-                      &pDestLock, &zDestLockName);
-    }
-    if( rc!=SQLITE_OK ){
-      if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-      sqlite3_free(zPath);
-      sqlite3_free(zOwnedOut);
-      if( (rc & 0xff)==SQLITE_BUSY ){
-        *pzPhase = "output file is in use by another connection";
-        return SQLITE_BUSY;
-      }
-      if( gcVacuumIntoOpenRc(rc) ){
-        gcVacuumIntoOpenMsg(db, rc, zUser, pzPhase);
-        return rc;
-      }
-      *pzPhase = "failed to acquire lock for vacuum into";
-      return rc;
-    }
-  }
-
-  rc = gcLockAndRefresh(db, cs, 1, &bRefreshed);
-  if( rc!=SQLITE_OK ){
-    gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
-                            bDestSidecar);
-    if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-    sqlite3_free(zPath);
-    sqlite3_free(zOwnedOut);
-    *pzPhase = "failed to acquire lock for vacuum into";
-    return rc;
-  }
-  if( bRefreshed ) doltliteInvalidateStoreWorkingState(db, cs);
-  rc = gcMarksInit(&marked, cs);
-  if( rc!=SQLITE_OK ){
-    chunkStoreUnlock(cs);
-    gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
-                            bDestSidecar);
-    if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-    sqlite3_free(zPath);
-    sqlite3_free(zOwnedOut);
-    *pzPhase = "vacuum into mark phase failed";
-    return rc;
-  }
-  rc = gcMarkReachable(db, cs, &marked, &markTrace);
-  if( rc!=SQLITE_OK ){
-    gcMarksFree(&marked);
-    chunkStoreUnlock(cs);
-    gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
-                            bDestSidecar);
-    if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-    sqlite3_free(zPath);
-    sqlite3_free(zOwnedOut);
-    *pzPhase = "vacuum into mark phase failed";
-    return rc;
-  }
-
-  if( rc==SQLITE_OK ){
-    int bTargetNonEmpty = 0;
-    rc = gcWriteCompactedTo(cs, &marked, pVfs, zPath, 0, &bTargetNonEmpty,
-                            &pOutFile, &finalSize,
-                            &aNewIndex, &nNewIndex, &nNewData);
-    if( bTargetNonEmpty ){
-      gcMarksFree(&marked);
-      chunkStoreUnlock(cs);
-      gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
-                              bDestSidecar);
-      if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-      sqlite3_free(zPath);
-      sqlite3_free(zOwnedOut);
-      *pzPhase = "output file already exists";
-      return SQLITE_ERROR;
-    }
-  }
-  gcMarksFree(&marked);
-  chunkStoreUnlock(cs);
-  if( rc!=SQLITE_OK ){
-    gcVacuumIntoAbandonDest(pVfs, zPath, pDestLock, &zDestLockName,
-                            bDestSidecar);
-    if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-    sqlite3_free(zPath);
-    sqlite3_free(zOwnedOut);
-    if( gcVacuumIntoOpenRc(rc) ){
-      gcVacuumIntoOpenMsg(db, rc, zUser, pzPhase);
-    }else{
-      *pzPhase = "vacuum into write failed";
-    }
-    return rc;
-  }
-  /* The VFS keeps the open name until xClose; free it after. Hold the
-  ** destination reservation until the output is closed. */
-  sqlite3OsCloseFree(pOutFile);
-  csFileUnlock(pDestLock, &zDestLockName);
-  if( bEphemeral ) gcVacuumIntoDiscardEphemeral(pVfs, zPath);
-  sqlite3_free(zPath);
-  sqlite3_free(zOwnedOut);
-  sqlite3_free(aNewIndex);
-  return SQLITE_OK;
-}
-
 int doltliteGcCompactDbWithPhase(sqlite3 *db, int iDb, const char **pzPhase){
   if( !db || iDb<0 || iDb>=db->nDb ) return SQLITE_OK;
   return doltliteGcCompactStoreWithPhase(
       db, doltliteBtreeChunkStore(db->aDb[iDb].pBt), pzPhase, 1);
 }
 
-int doltliteGcRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_gc", -1, doltliteGcFunc);
+void doltliteGcRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_gc", -1, doltliteGcFunc);
 }
 
 #endif

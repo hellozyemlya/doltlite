@@ -6,8 +6,7 @@ DOLTLITE="${1:-${DOLTLITE:-./doltlite}}"
 echo "=== PRAGMA query_only / immutable=1 refuse version-control writes ==="
 echo ""
 
-ROOT=$(mktemp -d /tmp/dl_query_only_XXXXXX)
-trap 'rm -rf "$ROOT"' EXIT
+ROOT="$DLTEST_TMPDIR"
 DB="$ROOT/qo.db"
 RO="attempt to write a readonly database"
 
@@ -41,6 +40,10 @@ run_test_error_match "qo_dolt_branch_delete_refused" "$QO SELECT dolt_branch('-D
 run_test_error_match "qo_dolt_checkout_b_refused" "$QO SELECT dolt_checkout('-b','nb2');" "$RO" "$DB"
 run_test_error_match "qo_dolt_reset_hard_refused" "$QO SELECT dolt_reset('--hard');" "$RO" "$DB"
 run_test_error_match "qo_dolt_remote_add_refused" "$QO SELECT dolt_remote('add','o','file:///nonexistent');" "$RO" "$DB"
+run_test_error_match "qo_dolt_push_tags_refused" "$QO SELECT dolt_push('origin','--tags');" "$RO" "$DB"
+run_test_error_match "qo_dolt_fetch_refused" "$QO SELECT dolt_fetch('origin');" "$RO" "$DB"
+run_test_error_match "qo_dolt_pull_refused" "$QO SELECT dolt_pull('origin','main');" "$RO" "$DB"
+run_test_error_match "qo_dolt_clone_refused" "$QO SELECT dolt_clone('file:///nonexistent');" "$RO" "$DB"
 run_test_error_match "qo_dolt_gc_refused" "$QO SELECT dolt_gc();" "$RO" "$DB"
 run_test_error_match "qo_vacuum_into_refused" "$QO VACUUM INTO '$ROOT/qo_out.db';" "$RO" "$DB"
 : > "$ROOT/qo_empty.db"

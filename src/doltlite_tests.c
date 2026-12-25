@@ -2,109 +2,43 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include "doltlite_vtab_util.h"
 #include <errno.h> /* amalgamator: keep */
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct TestsVtab TestsVtab;
-struct TestsVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
-typedef struct TestsCursor TestsCursor;
-struct TestsCursor {
-  sqlite3_vtab_cursor base;
-};
-
-static const char *zTestsVtabSchema =
+static const DoltliteLazyTableSpec testsLazySpec = {
+  "dolt_tests",
   "CREATE TABLE x("
-  "test_name TEXT NOT NULL PRIMARY KEY,"
-  "test_group TEXT,"
-  "test_query TEXT NOT NULL,"
-  "assertion_type TEXT NOT NULL "
-    "CHECK(assertion_type IN "
-      "('expected_rows','expected_columns','expected_single_value')),"
-  "assertion_comparator TEXT NOT NULL "
-    "CHECK(assertion_comparator IN ('==','!=','<','>','<=','>=')),"
-  "assertion_value TEXT)";
-
-static const char *zTestsCreate =
+    "test_name TEXT NOT NULL PRIMARY KEY,"
+    "test_group TEXT,"
+    "test_query TEXT NOT NULL,"
+    "assertion_type TEXT NOT NULL "
+      "CHECK(assertion_type IN "
+        "('expected_rows','expected_columns','expected_single_value')),"
+    "assertion_comparator TEXT NOT NULL "
+      "CHECK(assertion_comparator IN ('==','!=','<','>','<=','>=')),"
+    "assertion_value TEXT)",
   "CREATE TABLE main.dolt_tests("
-  "test_name TEXT NOT NULL,"
-  "test_group TEXT,"
-  "test_query TEXT NOT NULL,"
-  "assertion_type TEXT NOT NULL,"
-  "assertion_comparator TEXT NOT NULL,"
-  "assertion_value TEXT,"
-  "PRIMARY KEY(test_name),"
-  "CONSTRAINT assertion_type_check CHECK(assertion_type IN "
-    "('expected_rows','expected_columns','expected_single_value')),"
-  "CONSTRAINT assertion_comparator_check CHECK(assertion_comparator IN "
-    "('==','!=','<','>','<=','>=')))";
-
-
-
-static int testsConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  TestsVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zTestsVtabSchema,
-      sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (TestsVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
-
-static int testsOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(TestsCursor));
-}
-
-static int testsMaterialize(TestsVtab *p){
-  return doltliteLazyCreateTable(&p->base, p->db, "dolt_tests", zTestsCreate);
-}
-
-static int testsUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
-                       sqlite3_int64 *pRowid){
-  TestsVtab *p = (TestsVtab*)pBase;
-  sqlite3_stmt *pStmt = 0;
-  const char *zSql;
-  int i;
-  int rc = testsMaterialize(p);
-  if( rc!=SQLITE_OK ) return rc;
-  if( argc==1 ) return SQLITE_OK;
-  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ) return SQLITE_OK;
-  switch( sqlite3_vtab_on_conflict(p->db) ){
-    case SQLITE_REPLACE:
-      zSql = "INSERT OR REPLACE INTO main.dolt_tests VALUES(?,?,?,?,?,?)";
-      break;
-    case SQLITE_IGNORE:
-      zSql = "INSERT OR IGNORE INTO main.dolt_tests VALUES(?,?,?,?,?,?)";
-      break;
-    default:
-      zSql = "INSERT INTO main.dolt_tests VALUES(?,?,?,?,?,?)";
-      break;
-  }
-  rc = sqlite3_prepare_v2(p->db, zSql, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  for(i=0; i<6; i++) sqlite3_bind_value(pStmt, i+1, argv[i+2]);
-  sqlite3_step(pStmt);
-  rc = sqlite3_finalize(pStmt);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  if( pRowid ) *pRowid = sqlite3_last_insert_rowid(p->db);
-  return SQLITE_OK;
-}
-
-static sqlite3_module doltliteTestsModule = {
-  0, 0, testsConnect, doltliteVtabBestIndexEmpty, doltliteVtabDisconnect, 0,
-  testsOpen, doltliteVtabClose, doltliteVtabEmptyFilter, doltliteVtabEmptyNext,
-  doltliteVtabEofAlways, doltliteVtabEmptyColumn, doltliteVtabZeroRowid,
-  testsUpdate, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    "test_name TEXT NOT NULL,"
+    "test_group TEXT,"
+    "test_query TEXT NOT NULL,"
+    "assertion_type TEXT NOT NULL,"
+    "assertion_comparator TEXT NOT NULL,"
+    "assertion_value TEXT,"
+    "PRIMARY KEY(test_name),"
+    "CONSTRAINT assertion_type_check CHECK(assertion_type IN "
+      "('expected_rows','expected_columns','expected_single_value')),"
+    "CONSTRAINT assertion_comparator_check CHECK(assertion_comparator IN "
+      "('==','!=','<','>','<=','>=')))",
+  6,
+  1,
+  0,
+  0,
+  0,
+  "INSERT%s INTO main.dolt_tests VALUES(?,?,?,?,?,?)"
 };
 
 typedef struct TestDef TestDef;
@@ -126,18 +60,10 @@ struct TestResult {
   char *zMessage;
 };
 
-typedef struct TestRunVtab TestRunVtab;
-struct TestRunVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct TestRunCursor TestRunCursor;
 struct TestRunCursor {
-  sqlite3_vtab_cursor base;
+  DoltliteRowCursor row;
   TestResult *aResult;
-  int nResult;
-  int iRow;
 };
 
 #define TEST_RUN_FIRST_ARG 5
@@ -164,11 +90,11 @@ static void testResultClear(TestResult *p){
 
 static void testRunReset(TestRunCursor *p){
   int i;
-  for(i=0; i<p->nResult; i++) testResultClear(&p->aResult[i]);
+  for(i=0; i<p->row.nRows; i++) testResultClear(&p->aResult[i]);
   sqlite3_free(p->aResult);
   p->aResult = 0;
-  p->nResult = 0;
-  p->iRow = 0;
+  p->row.nRows = 0;
+  p->row.iRow = 0;
 }
 
 static char *testColumnDup(sqlite3_stmt *pStmt, int iCol){
@@ -363,28 +289,37 @@ static char *testCompareSingle(sqlite3_stmt *pStmt,
   if( !zExpected ) return testCompareNull(zComparator, pStmt, 0);
   if( strcmp(zExpected, "0")!=0 && strcmp(zExpected, "1")!=0
    && testParseBool(zExpected, &expectedBool) ){
-    int actualBool;
+    int actualBool = 0;
+    int isBool = 1;
     if( eType==SQLITE_INTEGER ){
       actualBool = sqlite3_column_int64(pStmt, 0)==1;
     }else if( eType==SQLITE_TEXT ){
       const char *z = (const char*)sqlite3_column_text(pStmt, 0);
       if( !z ) return 0;
-      actualBool = strcmp(z, "1")==0;
+      if( strcmp(z, "1")==0 ){
+        actualBool = 1;
+      }else if( strcmp(z, "0")==0 ){
+        actualBool = 0;
+      }else if( !testParseBool(z, &actualBool) ){
+        isBool = 0;
+      }
     }else{
       return sqlite3_mprintf("Could not convert value to boolean: "
           "unexpected SQLite type %d", eType);
     }
-    if( strcmp(zComparator, "==")!=0 && strcmp(zComparator, "!=")!=0 ){
-      return sqlite3_mprintf("%s is not a valid comparison for boolean "
-          "values. Only '==' and '!=' are supported", zComparator);
+    if( isBool ){
+      if( strcmp(zComparator, "==")!=0 && strcmp(zComparator, "!=")!=0 ){
+        return sqlite3_mprintf("%s is not a valid comparison for boolean "
+            "values. Only '==' and '!=' are supported", zComparator);
+      }
+      if( (strcmp(zComparator, "==")==0 && expectedBool==actualBool)
+       || (strcmp(zComparator, "!=")==0 && expectedBool!=actualBool) ){
+        return sqlite3_mprintf("");
+      }
+      return sqlite3_mprintf("Assertion failed: expected_single_value %s %s, "
+          "got %s", strcmp(zComparator, "==")==0 ? "equal to" : "not equal to",
+          expectedBool ? "true" : "false", actualBool ? "true" : "false");
     }
-    if( (strcmp(zComparator, "==")==0 && expectedBool==actualBool)
-     || (strcmp(zComparator, "!=")==0 && expectedBool!=actualBool) ){
-      return sqlite3_mprintf("");
-    }
-    return sqlite3_mprintf("Assertion failed: expected_single_value %s %s, "
-        "got %s", strcmp(zComparator, "==")==0 ? "equal to" : "not equal to",
-        expectedBool ? "true" : "false", actualBool ? "true" : "false");
   }
   if( eType==SQLITE_NULL ){
     return sqlite3_mprintf("Type <nil> is not supported. Open an issue at "
@@ -715,7 +650,7 @@ static int testRunConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   sqlite3_str *pSchema;
   char *zSchema;
-  TestRunVtab *pVtab;
+  DoltliteSimpleVtab *pVtab;
   int i;
   int rc;
   (void)pAux; (void)argc; (void)argv; (void)pzErr;
@@ -732,8 +667,9 @@ static int testRunConnect(sqlite3 *db, void *pAux, int argc,
   rc = doltliteVtabConnectSimple(db, zSchema, sizeof(*pVtab), ppVtab);
   sqlite3_free(zSchema);
   if( rc!=SQLITE_OK ) return rc;
-  pVtab = (TestRunVtab*)*ppVtab;
+  pVtab = (DoltliteSimpleVtab*)*ppVtab;
   pVtab->db = db;
+  pVtab->szCursor = sizeof(TestRunCursor);
   return SQLITE_OK;
 }
 
@@ -779,12 +715,6 @@ static int testRunBestIndex(sqlite3_vtab *pVtab,
   return SQLITE_OK;
 }
 
-static int testRunOpen(sqlite3_vtab *pVtab,
-    sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(TestRunCursor));
-}
-
 static int testRunClose(sqlite3_vtab_cursor *pCursor){
   testRunReset((TestRunCursor*)pCursor);
   sqlite3_free(pCursor);
@@ -794,7 +724,7 @@ static int testRunClose(sqlite3_vtab_cursor *pCursor){
 static int testRunFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   TestRunCursor *p = (TestRunCursor*)pCursor;
-  TestRunVtab *pVtab = (TestRunVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   TestDef *aDef = 0;
   int nDef = 0;
   int i;
@@ -812,18 +742,14 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
       rc = testLoadArgument(pVtab->db, z ? z : "NULL",
           &aDef, &nDef);
       if( rc==SQLITE_OK && nDef==nBefore ){
-        sqlite3_free(pVtab->base.zErrMsg);
-        pVtab->base.zErrMsg = sqlite3_mprintf(
+        rc = doltliteVtabSetErr(&pVtab->base, SQLITE_ERROR,
             "could not find tests for argument: %s", z ? z : "NULL");
-        rc = SQLITE_ERROR;
       }
     }
   }
   if( rc==SQLITE_OK && nDef==0 ){
-    sqlite3_free(pVtab->base.zErrMsg);
-    pVtab->base.zErrMsg = sqlite3_mprintf(
+    rc = doltliteVtabSetErr(&pVtab->base, SQLITE_ERROR,
         "could not find tests for argument: *");
-    rc = SQLITE_ERROR;
   }
   if( rc==SQLITE_OK ){
     p->aResult = sqlite3_malloc64((sqlite3_uint64)nDef * sizeof(*p->aResult));
@@ -834,7 +760,7 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
     for(i=0; i<nDef; i++){
       rc = testRunOne(pVtab->db, &aDef[i], &p->aResult[i]);
       if( rc!=SQLITE_OK ) break;
-      p->nResult++;
+      p->row.nRows++;
     }
   }
   for(i=0; i<nDef; i++) testDefClear(&aDef[i]);
@@ -843,20 +769,10 @@ static int testRunFilter(sqlite3_vtab_cursor *pCursor,
   return rc;
 }
 
-static int testRunNext(sqlite3_vtab_cursor *pCursor){
-  ((TestRunCursor*)pCursor)->iRow++;
-  return SQLITE_OK;
-}
-
-static int testRunEof(sqlite3_vtab_cursor *pCursor){
-  TestRunCursor *p = (TestRunCursor*)pCursor;
-  return p->iRow>=p->nResult;
-}
-
 static int testRunColumn(sqlite3_vtab_cursor *pCursor,
     sqlite3_context *ctx, int iCol){
   TestRunCursor *p = (TestRunCursor*)pCursor;
-  TestResult *pResult = &p->aResult[p->iRow];
+  TestResult *pResult = &p->aResult[p->row.iRow];
   const char *z = iCol==0 ? pResult->zName
       : iCol==1 ? pResult->zGroup
       : iCol==2 ? pResult->zQuery
@@ -870,7 +786,7 @@ static int testRunColumn(sqlite3_vtab_cursor *pCursor,
 static int testRunRowid(sqlite3_vtab_cursor *pCursor,
     sqlite3_int64 *pRowid){
   TestRunCursor *p = (TestRunCursor*)pCursor;
-  TestResult *r = &p->aResult[p->iRow];
+  TestResult *r = &p->aResult[p->row.iRow];
   u64 h = doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET, r->zGroup);
   h = doltliteFnv1aSep(h);
   h = doltliteFnv1aStr(h, r->zName);
@@ -880,14 +796,20 @@ static int testRunRowid(sqlite3_vtab_cursor *pCursor,
 
 static sqlite3_module doltliteTestRunModule = {
   0, 0, testRunConnect, testRunBestIndex, doltliteVtabDisconnect, 0,
-  testRunOpen, testRunClose, testRunFilter, testRunNext, testRunEof,
-  testRunColumn, testRunRowid,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+  doltliteVtabOpenSpec, testRunClose, testRunFilter, doltliteRowCursorNext,
+  doltliteRowCursorEof, testRunColumn, testRunRowid,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteTestsRegister(sqlite3 *db){
-  int rc = doltliteCreateShieldedModule(db, "dolt_tests", &doltliteTestsModule, 0);
-  if( rc==SQLITE_OK ){
+  int rc = SQLITE_OK;
+  if( sqlite3HashFind(&db->aModule, "dolt_tests")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_tests",
+                                      doltliteLazyTableModule(),
+                                      (void*)&testsLazySpec);
+  }
+  if( rc==SQLITE_OK
+   && sqlite3HashFind(&db->aModule, "dolt_test_run")==0 ){
     rc = sqlite3_create_module(db, "dolt_test_run",
         &doltliteTestRunModule, 0);
   }

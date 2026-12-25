@@ -119,6 +119,16 @@ jobs:
         rm -f /tmp/doltlite-threadtest5.db
         ./threadtest5 'file:/tmp/doltlite-threadtest5.db?mode=rwc' -num-workers 8
 
+    - name: Run threadtest3 smoke
+      if: ${{ !cancelled() }}
+      run: bash test/run_threadtest3.sh build/threadtest3
+      timeout-minutes: 5
+
+    - name: Run mptester smoke
+      if: ${{ !cancelled() }}
+      run: bash test/run_mptester.sh build/mptester mptest
+      timeout-minutes: 5
+
   vc-concurrency-stress:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -181,7 +191,7 @@ jobs:
   oracle-tests:
     name: oracle-tests-${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -228,7 +238,7 @@ jobs:
           done < "../test/oracle-buckets/$bucket.txt"
         done
         test "$failed" -eq 0
-      timeout-minutes: 18
+      timeout-minutes: 25
 
     # Checked here too, not just where it is built: every suite below is a
     # comparison against this binary, and if it shares doltlite's storage they
@@ -351,7 +361,7 @@ jobs:
   sqlite-regression:
     name: sqlite-regression-${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       TESTFIXTURE_VARIANT: coverage
     strategy:
@@ -416,7 +426,7 @@ jobs:
         for bucket in ${{ matrix.bucket }}; do
           [ "$bucket" = shell ] && ln -sf doltlite sqlite3
           TESTFIXTURE_JOBS=$(nproc) \
-            bash ../test/run_testfixture.sh "SQLite regression $bucket" 600 \
+            bash ../test/run_testfixture.sh "SQLite regression $bucket" 900 \
             $(tr '\n' ' ' < "../test/regression-buckets/$bucket.txt") || failed=1
           [ "$bucket" = shell ] && rm -f sqlite3
         done
@@ -492,6 +502,18 @@ jobs:
         bash test/run_c_tests.sh build-coverage coverage
         ./build-coverage/oom_dolt_fault_test
 
+    - name: Replay the SQLite test corpora
+      if: matrix.suite == 'c'
+      run: |
+        cd build-coverage
+        ./fuzzcheck-doltlite --native-malloc ../test/fuzzdata*.db
+
+    - name: Run credential known-answer tests
+      if: matrix.suite == 'c'
+      run: |
+        bash test/creds_kat_test.sh
+        bash test/creds_verify_test.sh
+
     - name: Merge per-process coverage profiles
       if: always() && matrix.suite == 'shell'
       run: bash .github/scripts/merge-coverage-profiles.sh "$RUNNER_TEMP/coverage-profiles"
@@ -540,6 +562,7 @@ jobs:
         bash ../test/wasm_http_node_test.sh
         bash ../test/run_guarded_suite.sh ../test/http_remote_large_chunk_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_http_test.sh ./doltlite ./doltlite-remotesrv
+        bash ../test/remotesrv_db_cache_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_bind_warning_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_http_concurrency_test.sh ./doltlite ./doltlite-remotesrv
         bash ../test/remotesrv_stall_test.sh ./doltlite ./doltlite-remotesrv
@@ -581,7 +604,7 @@ jobs:
 
     - name: Install coverage tools
       run: |
-        bash .github/scripts/install-apt-deps.sh llvm
+        bash .github/scripts/install-apt-deps.sh llvm lcov
 
     - name: Download instrumented build
       uses: actions/download-artifact@v4
@@ -599,13 +622,20 @@ jobs:
 
     - name: Generate source coverage report
       env:
-        DOLTLITE_COVERAGE_MIN_LINES: 80
+        DOLTLITE_COVERAGE_MIN_LINES: 95
+        DOLTLITE_COVERAGE_MIN_FUNCTIONS: 95
+        DOLTLITE_COVERAGE_MIN_BRANCHES: 80
       run: |
+        status=0
         bash test/source_coverage_report.sh \
-          build-coverage coverage-profiles coverage-report
-        cat coverage-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+          build-coverage coverage-profiles coverage-report || status=$?
+        if [ -f coverage-report/summary.md ]; then
+          cat coverage-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$status"
 
     - name: Comment PR with source coverage
+      if: ${{ !cancelled() && hashFiles('coverage-report/summary.md') != '' }}
       continue-on-error: true
       uses: actions/github-script@v7
       with:
@@ -668,6 +698,7 @@ jobs:
           }
 
     - name: Upload source coverage report
+      if: ${{ !cancelled() && hashFiles('coverage-report/summary.md') != '' }}
       uses: actions/upload-artifact@v4
       with:
         name: doltlite-source-coverage

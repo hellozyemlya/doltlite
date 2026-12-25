@@ -18,11 +18,28 @@ static int csHasOrigin(ChunkStore *cs){
       && zUrl && zUrl[0];
 }
 
-static int csNoteMissingChunk(ChunkStore *cs, const ProllyHash *pHash){
-  cs->bMissingChunk = 1;
-  memcpy(&cs->missingChunk, pHash, sizeof(*pHash));
-  return SQLITE_NOTFOUND;
+#if DOLTLITE_ENABLE_REMOTES
+static int remoteVfsIsMemdb(const sqlite3_vfs *pVfs){
+  if( !pVfs || !pVfs->zName ) return 0;
+  return strcmp(pVfs->zName, "memdb")==0
+      || strcmp(pVfs->zName, "doltlite-memdb")==0
+      || strcmp(pVfs->zName, "doltlite-shmem")==0;
 }
+
+/* Resolve an OS VFS for file:// remotes even when the local ChunkStore is
+** backed by a shared-memory or sqlite3_deserialize in-memory VFS. */
+sqlite3_vfs *doltliteRemoteFileVfs(sqlite3 *db, ChunkStore *cs){
+  sqlite3_vfs *pVfs = cs ? chunkFileGetVfs(&cs->file) : 0;
+  if( !pVfs || (cs && (cs->isBuffer || cs->isSharedMemory))
+   || remoteVfsIsMemdb(pVfs) ){
+    pVfs = db ? db->pVfs : 0;
+    if( !pVfs || remoteVfsIsMemdb(pVfs) ){
+      pVfs = sqlite3_vfs_find(0);
+    }
+  }
+  return pVfs;
+}
+#endif
 
 #if DOLTLITE_ENABLE_CHUNK_SOURCE
 
@@ -40,7 +57,13 @@ struct DoltliteChunkSourceEntry {
   DoltliteChunkSourceEntry *pLruNext;
 };
 
+#endif
+
 struct DoltliteChunkSourceState {
+  u8 originEnabled;
+  int errRc;
+  char *zErr;
+#if DOLTLITE_ENABLE_CHUNK_SOURCE
   doltlite_chunk_source *pHostSource;
   doltlite_chunk_source originSource;
   sqlite3 *db;
@@ -52,14 +75,144 @@ struct DoltliteChunkSourceState {
   ChunkStore writer;
   u8 writerOpen;
   u8 memoryOnly;
-  u8 originEnabled;
-  int errRc;
-  char *zErr;
 #if DOLTLITE_ENABLE_REMOTES
   DoltliteRemote *pOriginRemote;
   char *zOriginUrl;
 #endif
+#endif
 };
+
+static sqlite3 *csOwnerDb(ChunkStore *cs){
+  if( !cs ) return 0;
+#if DOLTLITE_ENABLE_CHUNK_SOURCE
+  if( cs->pChunkSource && cs->pChunkSource->db ) return cs->pChunkSource->db;
+#endif
+  if( cs->pWriteGateArg ){
+    BtShared *pBt = (BtShared*)cs->pWriteGateArg;
+    return pBt->db;
+  }
+  return 0;
+}
+
+static int csNoteMissingChunk(ChunkStore *cs, const ProllyHash *pHash){
+  sqlite3 *db = csOwnerDb(cs);
+  cs->bMissingChunk = 1;
+  memcpy(&cs->missingChunk, pHash, sizeof(*pHash));
+  if( db ) db->mDoltlitePending |= DOLTLITE_PEND_MISSING_CHUNK_ERR;
+  return SQLITE_NOTFOUND;
+}
+
+static int csSourceEnsureState(ChunkStore *cs){
+  DoltliteChunkSourceState *p;
+  if( cs->pChunkSource ) return SQLITE_OK;
+  p = (DoltliteChunkSourceState*)sqlite3_malloc(sizeof(*p));
+  if( !p ) return SQLITE_NOMEM;
+  memset(p, 0, sizeof(*p));
+  cs->pChunkSource = p;
+  return SQLITE_OK;
+}
+
+static void csSourceClearError(DoltliteChunkSourceState *p){
+  sqlite3_free(p->zErr);
+  p->zErr = 0;
+  p->errRc = SQLITE_OK;
+}
+
+static int csSourceSetHashError(
+  ChunkStore *cs,
+  DoltliteChunkSourceState *p,
+  int rc,
+  const char *zPrefix,
+  const ProllyHash *pHash,
+  const char *zSuffix
+){
+  char zHash[PROLLY_HASH_SIZE*2 + 1];
+  sqlite3 *db = csOwnerDb(cs);
+  csSourceClearError(p);
+  p->errRc = rc;
+  doltliteHashToHex(pHash, zHash);
+  p->zErr = zSuffix
+      ? sqlite3_mprintf("%s %s %s", zPrefix, zHash, zSuffix)
+      : sqlite3_mprintf("%s %s", zPrefix, zHash);
+  if( db ) db->mDoltlitePending |= DOLTLITE_PEND_CHUNK_SRC_ERR;
+  return p->zErr ? SQLITE_OK : SQLITE_NOMEM;
+}
+
+static int csSourceSetModeError(
+  ChunkStore *cs,
+  const ProllyHash *pHash
+){
+  int rc = csSourceEnsureState(cs);
+  if( rc!=SQLITE_OK ) return rc;
+  /* Callers probing for absence still see NOTFOUND; a statement that fails
+  ** on it reports the missing chunk as corruption. */
+  csSourceSetHashError(cs, cs->pChunkSource, SQLITE_CORRUPT,
+      "chunk is missing (a lazy clone needs lazy_origin=1):",
+      pHash, 0);
+  return SQLITE_NOTFOUND;
+}
+
+int doltliteOriginSourceIsEnabled(ChunkStore *cs){
+  DoltliteChunkSourceState *p = cs ? cs->pChunkSource : 0;
+  return p && p->originEnabled;
+}
+
+int chunkStoreOriginSourceEnabled(ChunkStore *cs){
+  DoltliteChunkSourceState *p = cs->pChunkSource;
+  return p && p->originEnabled && csHasOrigin(cs);
+}
+
+static char *csSourceTakeError(
+  DoltliteChunkSourceState *p,
+  int *pRc
+){
+  char *zErr = 0;
+  int rc = SQLITE_OK;
+  if( p ){
+    zErr = p->zErr;
+    rc = p->errRc;
+    p->zErr = 0;
+    p->errRc = SQLITE_OK;
+  }
+  if( pRc ) *pRc = rc;
+  return zErr;
+}
+
+char *chunkStoreSourceTakeError(ChunkStore *cs, int *pRc){
+  DoltliteChunkSourceState *p = cs->pChunkSource;
+  return csSourceTakeError(p, pRc);
+}
+
+char *doltliteTakeChunkSourceError(sqlite3 *db, int *pRc){
+  int i;
+  if( pRc ) *pRc = SQLITE_OK;
+  for(i=0; i<db->nDb; i++){
+    ChunkStore *cs = doltliteBtreeChunkStore(db->aDb[i].pBt);
+    char *zErr;
+    int rc;
+    if( !cs ) continue;
+    zErr = csSourceTakeError(cs->pChunkSource, &rc);
+    if( zErr || rc!=SQLITE_OK ){
+      int j;
+      int bMore = 0;
+      for(j=i+1; j<db->nDb; j++){
+        ChunkStore *cs2 = doltliteBtreeChunkStore(db->aDb[j].pBt);
+        if( cs2 && cs2->pChunkSource
+         && (cs2->pChunkSource->zErr || cs2->pChunkSource->errRc!=SQLITE_OK) ){
+          bMore = 1;
+          break;
+        }
+      }
+      if( !bMore ) db->mDoltlitePending &= (u8)~DOLTLITE_PEND_CHUNK_SRC_ERR;
+      if( pRc ) *pRc = rc;
+      return zErr;
+    }
+  }
+  db->mDoltlitePending &= (u8)~DOLTLITE_PEND_CHUNK_SRC_ERR;
+  return 0;
+}
+
+#if DOLTLITE_ENABLE_CHUNK_SOURCE
 
 static doltlite_chunk_source *csSourceActive(DoltliteChunkSourceState *p){
   if( p->pHostSource ) return p->pHostSource;
@@ -107,7 +260,7 @@ static int SQLITE_CALLBACK csOriginGetMany(
   }
   pRemote = p->pOriginRemote;
   if( !pRemote ){
-    pRemote = doltliteRemoteOpenReadOnly(chunkFileGetVfs(&cs->file), zUrl);
+    pRemote = doltliteRemoteOpenReadOnly(doltliteRemoteFileVfs(p->db, cs), zUrl);
     if( !pRemote ) return DOLTLITE_SOURCE_IOERR;
     if( pRemote->bCacheForChunkSource ){
       p->zOriginUrl = sqlite3_mprintf("%s", zUrl);
@@ -329,50 +482,6 @@ static int csSourceCacheGet(
   return chunkStoreVerifyChunk(pHash, ppData, pnData, 0);
 }
 
-static void csSourceClearError(DoltliteChunkSourceState *p){
-  sqlite3_free(p->zErr);
-  p->zErr = 0;
-  p->errRc = SQLITE_OK;
-}
-
-static void csSourceSetHashError(
-  DoltliteChunkSourceState *p,
-  int rc,
-  const char *zPrefix,
-  const ProllyHash *pHash
-){
-  static const char zHex[] = "0123456789abcdef";
-  char zHash[PROLLY_HASH_SIZE*2 + 1];
-  int i;
-  csSourceClearError(p);
-  p->errRc = rc;
-  for(i=0; i<PROLLY_HASH_SIZE; i++){
-    zHash[i*2] = zHex[pHash->data[i] >> 4];
-    zHash[i*2 + 1] = zHex[pHash->data[i] & 0x0f];
-  }
-  zHash[PROLLY_HASH_SIZE*2] = 0;
-  p->zErr = sqlite3_mprintf("%s %s", zPrefix, zHash);
-}
-
-static int csSourceSetModeError(
-  ChunkStore *cs,
-  const ProllyHash *pHash
-){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
-  if( !p ){
-    p = (DoltliteChunkSourceState*)sqlite3_malloc(sizeof(*p));
-    if( !p ) return SQLITE_NOMEM;
-    memset(p, 0, sizeof(*p));
-    cs->pChunkSource = p;
-  }
-  /* Callers probing for absence still see NOTFOUND; a statement that fails
-  ** on it reports the missing chunk as corruption. */
-  csSourceSetHashError(p, SQLITE_CORRUPT,
-      "chunk is missing (a lazy clone needs lazy_origin=1):",
-      pHash);
-  return SQLITE_NOTFOUND;
-}
-
 static int csSourceGraphLockHeld(
   ChunkStore *cs,
   DoltliteChunkSourceState *p
@@ -389,39 +498,53 @@ static int csSourceGraphLockHeld(
   return p->writerOpen && p->writer.lockDepth>0;
 }
 
+static int csSourceIsReadOnlyRc(int rc){
+  int base = rc & 0xff;
+  return base==SQLITE_READONLY || base==SQLITE_PERM;
+}
+
 static int csSourceOpenWriter(
   ChunkStore *cs,
   DoltliteChunkSourceState *p
 ){
+  int bMoved = 0;
   int rc;
   if( p->writerOpen || p->memoryOnly ) return SQLITE_OK;
   if( cs->readOnly || cs->isMemory || cs->isBuffer || cs->movedReadOnly ){
     p->memoryOnly = 1;
     return SQLITE_OK;
   }
+  if( chunkStoreWriteRefused(cs) ) return SQLITE_OK;
   if( cs->file.pFile==0 ) return SQLITE_OK;
   if( cs->lockDepth>0 ) return SQLITE_BUSY;
-  rc = chunkStoreLockAndRefresh(cs);
-  if( rc==SQLITE_READONLY && cs->movedReadOnly ){
+  rc = sqlite3OsFileControl(cs->file.pFile, SQLITE_FCNTL_HAS_MOVED, &bMoved);
+  if( rc==SQLITE_OK && bMoved ) return SQLITE_OK;
+  if( rc!=SQLITE_OK && rc!=SQLITE_NOTFOUND ) return rc;
+  rc = chunkStoreOpen(&p->writer, chunkFileGetVfs(&cs->file),
+                      chunkFileGetFilename(&cs->file),
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
+  if( csSourceIsReadOnlyRc(rc) ){
     p->memoryOnly = 1;
     return SQLITE_OK;
   }
-  if( rc!=SQLITE_OK ) return rc;
-  if( cs->movedReadOnly ){
+  if( rc==SQLITE_OK && (p->writer.readOnly || p->writer.movedReadOnly) ){
+    chunkStoreClose(&p->writer);
     p->memoryOnly = 1;
-  }else{
-    rc = chunkStoreOpen(&p->writer, chunkFileGetVfs(&cs->file),
-                        chunkFileGetFilename(&cs->file),
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_MAIN_DB);
-    if( rc==SQLITE_OK && (p->writer.readOnly || p->writer.movedReadOnly) ){
-      chunkStoreClose(&p->writer);
-      p->memoryOnly = 1;
-    }else if( rc==SQLITE_OK ){
-      p->writerOpen = 1;
-    }
+  }else if( rc==SQLITE_OK ){
+    p->writerOpen = 1;
   }
-  chunkStoreUnlock(cs);
   return rc;
+}
+
+static int csSourceFallbackMemoryOnly(
+  ChunkStore *cs,
+  DoltliteChunkSourceState *p,
+  int bUnlock
+){
+  if( bUnlock ) chunkStoreUnlock(&p->writer);
+  chunkStoreSourceCloseWriter(cs);
+  p->memoryOnly = 1;
+  return SQLITE_OK;
 }
 
 static int csSourcePersistMany(
@@ -436,25 +559,24 @@ static int csSourcePersistMany(
   int nPut = 0;
   int rc;
   int i;
-  if( p->memoryOnly ) return SQLITE_OK;
+  if( p->memoryOnly || chunkStoreWriteRefused(cs) ) return SQLITE_OK;
   for(i=0; i<nHash && !apData[i]; i++){}
   if( i==nHash ) return SQLITE_OK;
   rc = csSourceOpenWriter(cs, p);
   if( (rc&0xff)==SQLITE_BUSY ) return SQLITE_OK;
   if( rc!=SQLITE_OK || !p->writerOpen ) return rc;
   rc = chunkStoreLockAndRefresh(&p->writer);
-  if( (rc==SQLITE_OK || rc==SQLITE_READONLY) && p->writer.movedReadOnly ){
-    p->memoryOnly = 1;
-    rc = SQLITE_OK;
+  if( (rc==SQLITE_OK && p->writer.movedReadOnly) || csSourceIsReadOnlyRc(rc) ){
+    return csSourceFallbackMemoryOnly(cs, p, rc==SQLITE_OK);
   }
-  if( rc==SQLITE_OK && !p->memoryOnly ){
-    rc = chunkStoreForceRefresh(&p->writer);
-    if( rc==SQLITE_READONLY && p->writer.movedReadOnly ){
-      p->memoryOnly = 1;
-      rc = SQLITE_OK;
-    }
+  if( rc!=SQLITE_OK ){
+    return (rc&0xff)==SQLITE_BUSY ? SQLITE_OK : rc;
   }
-  for(i=0; rc==SQLITE_OK && !p->memoryOnly && i<nHash; i++){
+  rc = chunkStoreForceRefresh(&p->writer);
+  if( (rc==SQLITE_OK && p->writer.movedReadOnly) || csSourceIsReadOnlyRc(rc) ){
+    return csSourceFallbackMemoryOnly(cs, p, 1);
+  }
+  for(i=0; rc==SQLITE_OK && i<nHash; i++){
     int has = 0;
     if( !apData[i] ) continue;
     rc = chunkStoreHas(&p->writer, &aHash[i], &has);
@@ -467,11 +589,14 @@ static int csSourcePersistMany(
       if( rc==SQLITE_OK ) nPut++;
     }
   }
-  if( rc==SQLITE_OK && !p->memoryOnly && nPut>0 ){
+  if( rc==SQLITE_OK && nPut>0 ){
     rc = chunkStoreCommit(&p->writer);
   }
   if( rc!=SQLITE_OK ) chunkStoreRollback(&p->writer);
   chunkStoreUnlock(&p->writer);
+  if( csSourceIsReadOnlyRc(rc) ){
+    return csSourceFallbackMemoryOnly(cs, p, 0);
+  }
   return (rc&0xff)==SQLITE_BUSY ? SQLITE_OK : rc;
 }
 
@@ -499,6 +624,7 @@ int chunkStoreSourceGet(
   u8 **ppData,
   int *pnData
 ){
+  ProllyHash hash = *pHash;
   DoltliteChunkSourceState *p = cs->pChunkSource;
   doltlite_chunk_source *pSource;
   u8 *pData = 0;
@@ -508,16 +634,16 @@ int chunkStoreSourceGet(
   int sourceRc;
   int rc;
   if( !p ){
-    if( csHasOrigin(cs) ) return csSourceSetModeError(cs, pHash);
-    return csNoteMissingChunk(cs, pHash);
+    if( csHasOrigin(cs) ) return csSourceSetModeError(cs, &hash);
+    return csNoteMissingChunk(cs, &hash);
   }
   csSourceClearError(p);
-  rc = csSourceCacheGet(p, pHash, ppData, pnData);
+  rc = csSourceCacheGet(p, &hash, ppData, pnData);
   if( rc!=SQLITE_NOTFOUND ) return rc;
   if( p->writerOpen ){
-    rc = chunkStoreGet(&p->writer, pHash, ppData, pnData);
+    rc = chunkStoreGet(&p->writer, &hash, ppData, pnData);
     if( rc==SQLITE_OK ){
-      rc = csSourceCachePut(p, pHash, *ppData, *pnData);
+      rc = csSourceCachePut(p, &hash, *ppData, *pnData);
       if( rc!=SQLITE_OK ){
         sqlite3_free(*ppData);
         *ppData = 0;
@@ -530,35 +656,38 @@ int chunkStoreSourceGet(
   pSource = csSourceActive(p);
   if( !pSource ){
     if( csHasOrigin(cs) && !p->originEnabled ){
-      return csSourceSetModeError(cs, pHash);
+      return csSourceSetModeError(cs, &hash);
     }
-    return csNoteMissingChunk(cs, pHash);
+    return csNoteMissingChunk(cs, &hash);
   }
-  sourceRc = pSource->xGet(pSource->pCtx, pHash->data, &pData, &nData);
+  sourceRc = pSource->xGet(pSource->pCtx, hash.data, &pData, &nData);
   if( sourceRc==DOLTLITE_SOURCE_NOTFOUND ){
     sqlite3_free(pData);
     csSourceSetHashError(
-        p, SQLITE_NOTFOUND, "chunk source did not contain", pHash);
+        cs, p, SQLITE_NOTFOUND, "chunk source did not contain", &hash,
+        "(if this is a --lazy clone, the origin may have rewritten history "
+        "and run dolt_gc(); re-clone or fetch from an origin that retains "
+        "the commit)");
     return SQLITE_NOTFOUND;
   }
   if( sourceRc!=DOLTLITE_SOURCE_OK || !pData || nData<0 ){
     sqlite3_free(pData);
     csSourceSetHashError(
-        p, SQLITE_IOERR_CHUNK_SOURCE, "chunk source I/O error for", pHash);
+        cs, p, SQLITE_IOERR_CHUNK_SOURCE, "chunk source I/O error for", &hash, 0);
     return SQLITE_IOERR_CHUNK_SOURCE;
   }
-  rc = chunkStoreVerifyChunk(pHash, &pData, &nData, 0);
+  rc = chunkStoreVerifyChunk(&hash, &pData, &nData, 0);
   if( rc!=SQLITE_OK ){
     csSourceSetHashError(
-        p, rc, "chunk source returned corrupt bytes for", pHash);
+        cs, p, rc, "chunk source returned corrupt bytes for", &hash, 0);
     return rc;
   }
   apData[0] = pData;
   anData[0] = nData;
   if( !csSourceGraphLockHeld(cs, p) ){
-    rc = csSourcePersistMany(cs, p, pHash, apData, anData, 1);
+    rc = csSourcePersistMany(cs, p, &hash, apData, anData, 1);
   }
-  if( rc==SQLITE_OK ) rc = csSourceCachePut(p, pHash, pData, nData);
+  if( rc==SQLITE_OK ) rc = csSourceCachePut(p, &hash, pData, nData);
   if( rc!=SQLITE_OK ){
     sqlite3_free(pData);
     return rc;
@@ -625,9 +754,9 @@ int chunkStoreSourcePrefetchMany(
         break;
       }
     }
-    csSourceSetHashError(p, SQLITE_IOERR_CHUNK_SOURCE,
+    csSourceSetHashError(cs, p, SQLITE_IOERR_CHUNK_SOURCE,
                          "chunk source batch I/O error for",
-                         &aMissing[iErr]);
+                         &aMissing[iErr], 0);
     rc = SQLITE_IOERR_CHUNK_SOURCE;
     goto prefetch_done;
   }
@@ -635,15 +764,15 @@ int chunkStoreSourcePrefetchMany(
   for(i=0; i<nMissing; i++){
     if( !apData[i] ) continue;
     if( anData[i]<0 ){
-      csSourceSetHashError(p, SQLITE_IOERR_CHUNK_SOURCE,
-                           "chunk source I/O error for", &aMissing[i]);
+      csSourceSetHashError(cs, p, SQLITE_IOERR_CHUNK_SOURCE,
+                           "chunk source I/O error for", &aMissing[i], 0);
       rc = SQLITE_IOERR_CHUNK_SOURCE;
       goto prefetch_done;
     }
     rc = chunkStoreVerifyChunk(&aMissing[i], &apData[i], &anData[i], 0);
     if( rc!=SQLITE_OK ){
-      csSourceSetHashError(p, rc, "chunk source returned corrupt bytes for",
-                           &aMissing[i]);
+      csSourceSetHashError(cs, p, rc, "chunk source returned corrupt bytes for",
+                           &aMissing[i], 0);
       goto prefetch_done;
     }
   }
@@ -689,24 +818,30 @@ void chunkStoreSourceCloseWriter(ChunkStore *cs){
   p->writerOpen = 0;
 }
 
-static int csSourceCreate(
+static int csSourceEnsureAndRefresh(
   ChunkStore *cs,
   sqlite3 *db,
   DoltliteChunkSourceState **ppState,
   int *pChanged
 ){
-  DoltliteChunkSourceState *p;
+  DoltliteChunkSourceState *p = cs->pChunkSource;
   int rc;
-  p = (DoltliteChunkSourceState*)sqlite3_malloc(sizeof(*p));
-  if( !p ) return SQLITE_NOMEM;
-  memset(p, 0, sizeof(*p));
-  p->db = db;
-  rc = chunkStoreRefreshIfChanged(cs, pChanged);
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(p);
-    return rc;
+  if( !p ){
+    p = (DoltliteChunkSourceState*)sqlite3_malloc(sizeof(*p));
+    if( !p ) return SQLITE_NOMEM;
+    memset(p, 0, sizeof(*p));
+    p->db = db;
+    rc = chunkStoreRefreshIfChanged(cs, pChanged);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(p);
+      return rc;
+    }
+    cs->pChunkSource = p;
+  }else{
+    rc = chunkStoreRefreshIfChanged(cs, pChanged);
+    if( rc!=SQLITE_OK ) return rc;
+    p->db = db;
   }
-  cs->pChunkSource = p;
   *ppState = p;
   return SQLITE_OK;
 }
@@ -723,14 +858,8 @@ int chunkStoreSourceSet(
   if( !pChanged ) pChanged = &changed;
   *pChanged = 0;
   if( pSource ){
-    if( !p ){
-      rc = csSourceCreate(cs, db, &p, pChanged);
-      if( rc!=SQLITE_OK ) return rc;
-    }else{
-      rc = chunkStoreRefreshIfChanged(cs, pChanged);
-      if( rc!=SQLITE_OK ) return rc;
-      p->db = db;
-    }
+    rc = csSourceEnsureAndRefresh(cs, db, &p, pChanged);
+    if( rc!=SQLITE_OK ) return rc;
     p->pHostSource = pSource;
     return SQLITE_OK;
   }
@@ -749,30 +878,19 @@ int doltliteOriginSourceEnable(
   sqlite3 *db,
   int *pChanged
 ){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
+  DoltliteChunkSourceState *p = 0;
   int changed = 0;
   int rc;
   if( !pChanged ) pChanged = &changed;
   *pChanged = 0;
-  if( !p ){
-    rc = csSourceCreate(cs, db, &p, pChanged);
-    if( rc!=SQLITE_OK ) return rc;
-  }else{
-    rc = chunkStoreRefreshIfChanged(cs, pChanged);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  p->db = db;
+  rc = csSourceEnsureAndRefresh(cs, db, &p, pChanged);
+  if( rc!=SQLITE_OK ) return rc;
   p->originSource.iVersion = 1;
   p->originSource.pCtx = cs;
   p->originSource.xGet = csOriginGet;
   p->originSource.xGetMany = csOriginGetMany;
   p->originEnabled = 1;
   return SQLITE_OK;
-}
-
-int doltliteOriginSourceIsEnabled(ChunkStore *cs){
-  DoltliteChunkSourceState *p = cs ? cs->pChunkSource : 0;
-  return p && p->originEnabled;
 }
 
 void doltliteOriginSourceDisable(ChunkStore *cs){
@@ -786,11 +904,6 @@ void doltliteOriginSourceDisable(ChunkStore *cs){
   if( !p->pHostSource ) chunkStoreSourceClose(cs);
 }
 
-int chunkStoreOriginSourceEnabled(ChunkStore *cs){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
-  return p && p->originEnabled && csHasOrigin(cs);
-}
-
 int chunkStoreSourceEnabled(ChunkStore *cs){
   return cs->pChunkSource && csSourceActive(cs->pChunkSource)!=0;
 }
@@ -800,44 +913,6 @@ static void csSourceDropHost(ChunkStore *cs){
   if( !p ) return;
   p->pHostSource = 0;
   if( !p->originEnabled ) chunkStoreSourceClose(cs);
-}
-
-static char *csSourceTakeError(
-  DoltliteChunkSourceState *p,
-  int *pRc
-){
-  char *zErr = 0;
-  int rc = SQLITE_OK;
-  if( p ){
-    zErr = p->zErr;
-    rc = p->errRc;
-    p->zErr = 0;
-    p->errRc = SQLITE_OK;
-  }
-  if( pRc ) *pRc = rc;
-  return zErr;
-}
-
-char *chunkStoreSourceTakeError(ChunkStore *cs, int *pRc){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
-  return csSourceTakeError(p, pRc);
-}
-
-char *doltliteTakeChunkSourceError(sqlite3 *db, int *pRc){
-  int i;
-  if( pRc ) *pRc = SQLITE_OK;
-  for(i=0; i<db->nDb; i++){
-    ChunkStore *cs = doltliteBtreeChunkStore(db->aDb[i].pBt);
-    char *zErr;
-    int rc;
-    if( !cs ) continue;
-    zErr = csSourceTakeError(cs->pChunkSource, &rc);
-    if( zErr || rc!=SQLITE_OK ){
-      if( pRc ) *pRc = rc;
-      return zErr;
-    }
-  }
-  return 0;
 }
 
 static void csSourceSetApiError(sqlite3 *db, ChunkStore *cs, int rc){
@@ -998,7 +1073,10 @@ SQLITE_API int SQLITE_APICALL doltlite_init_lazy(
     }
     if( rc==SQLITE_OK ){
       rc = chunkStoreCommit(cs);
-      if( rc==SQLITE_OK ) pBtree->bDeferredOpen = 1;
+      if( rc==SQLITE_OK ){
+        pBtree->bDeferredOpen = 1;
+        db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
+      }
     }
     if( rc!=SQLITE_OK ) chunkStoreRollback(cs);
     if( locked ) chunkStoreUnlock(cs);
@@ -1031,47 +1109,13 @@ SQLITE_API int SQLITE_APICALL doltlite_init_lazy(
 
 #else
 
-struct DoltliteChunkSourceState {
-  u8 originEnabled;
-  int errRc;
-  char *zErr;
-};
-
-static int csDisabledEnsureState(ChunkStore *cs){
-  DoltliteChunkSourceState *p;
-  if( cs->pChunkSource ) return SQLITE_OK;
-  p = (DoltliteChunkSourceState*)sqlite3_malloc(sizeof(*p));
-  if( !p ) return SQLITE_NOMEM;
-  memset(p, 0, sizeof(*p));
-  cs->pChunkSource = p;
-  return SQLITE_OK;
-}
-
-static int csDisabledSetHashError(
-  ChunkStore *cs,
-  const ProllyHash *pHash,
-  const char *zPrefix,
-  int errRc
-){
-  static const char zHex[] = "0123456789abcdef";
-  DoltliteChunkSourceState *p;
-  char zHash[PROLLY_HASH_SIZE*2 + 1];
-  int rc;
-  int i;
-  rc = csDisabledEnsureState(cs);
+static int csSourceSetDisabledError(ChunkStore *cs, const ProllyHash *pHash){
+  int rc = csSourceEnsureState(cs);
   if( rc!=SQLITE_OK ) return rc;
-  p = cs->pChunkSource;
-  sqlite3_free(p->zErr);
-  p->zErr = 0;
-  for(i=0; i<PROLLY_HASH_SIZE; i++){
-    zHash[i*2] = zHex[pHash->data[i] >> 4];
-    zHash[i*2 + 1] = zHex[pHash->data[i] & 0x0f];
-  }
-  zHash[PROLLY_HASH_SIZE*2] = 0;
-  p->zErr = sqlite3_mprintf("%s %s", zPrefix, zHash);
-  if( !p->zErr ) return SQLITE_NOMEM;
-  p->errRc = errRc;
-  return errRc;
+  rc = csSourceSetHashError(
+      cs, cs->pChunkSource, SQLITE_IOERR_CHUNK_SOURCE,
+      "DoltLite chunk source support is disabled for", pHash, 0);
+  return rc==SQLITE_OK ? SQLITE_IOERR_CHUNK_SOURCE : rc;
 }
 
 int chunkStoreSourceHas(ChunkStore *cs, const ProllyHash *pHash, int *pHas){
@@ -1087,22 +1131,13 @@ int chunkStoreSourceGet(ChunkStore *cs, const ProllyHash *pHash,
   *pnData = 0;
   if( !csHasOrigin(cs) ) return csNoteMissingChunk(cs, pHash);
   if( chunkStoreOriginSourceEnabled(cs) ){
-    return csDisabledSetHashError(
-        cs, pHash, "DoltLite chunk source support is disabled for",
-        SQLITE_IOERR_CHUNK_SOURCE);
+    return csSourceSetDisabledError(cs, pHash);
   }
-  {
-    int rc = csDisabledSetHashError(
-        cs, pHash,
-        "chunk is missing (a lazy clone needs lazy_origin=1):",
-        SQLITE_CORRUPT);
-    return rc==SQLITE_CORRUPT ? SQLITE_NOTFOUND : rc;
-  }
+  return csSourceSetModeError(cs, pHash);
 }
 
 int chunkStoreSourcePrefetchMany(ChunkStore *cs, const ProllyHash *aHash,
                                  int nHash){
-  int errRc;
   int i;
   int rc;
   if( nHash<0 ) return SQLITE_MISUSE;
@@ -1114,9 +1149,7 @@ int chunkStoreSourcePrefetchMany(ChunkStore *cs, const ProllyHash *aHash,
     if( !has ) break;
   }
   if( i==nHash ) return SQLITE_OK;
-  errRc = SQLITE_IOERR_CHUNK_SOURCE;
-  return csDisabledSetHashError(
-      cs, &aHash[i], "DoltLite chunk source support is disabled for", errRc);
+  return csSourceSetDisabledError(cs, &aHash[i]);
 }
 
 int chunkStoreSourceSet(ChunkStore *cs, sqlite3 *db,
@@ -1135,16 +1168,11 @@ int doltliteOriginSourceEnable(ChunkStore *cs, sqlite3 *db, int *pChanged){
   int rc;
   UNUSED_PARAMETER(db);
   if( pChanged ) *pChanged = 0;
-  rc = csDisabledEnsureState(cs);
+  rc = csSourceEnsureState(cs);
   if( rc!=SQLITE_OK ) return rc;
   p = cs->pChunkSource;
   p->originEnabled = 1;
   return SQLITE_OK;
-}
-
-int doltliteOriginSourceIsEnabled(ChunkStore *cs){
-  DoltliteChunkSourceState *p = cs ? cs->pChunkSource : 0;
-  return p && p->originEnabled;
 }
 
 void doltliteOriginSourceDisable(ChunkStore *cs){
@@ -1152,11 +1180,6 @@ void doltliteOriginSourceDisable(ChunkStore *cs){
   if( !p ) return;
   p->originEnabled = 0;
   chunkStoreSourceClose(cs);
-}
-
-int chunkStoreOriginSourceEnabled(ChunkStore *cs){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
-  return p && p->originEnabled && csHasOrigin(cs);
 }
 
 int chunkStoreSourceEnabled(ChunkStore *cs){
@@ -1172,35 +1195,6 @@ void chunkStoreSourceClose(ChunkStore *cs){
 }
 void chunkStoreSourceCloseWriter(ChunkStore *cs){
   UNUSED_PARAMETER(cs);
-}
-char *chunkStoreSourceTakeError(ChunkStore *cs, int *pRc){
-  DoltliteChunkSourceState *p = cs->pChunkSource;
-  char *zErr = 0;
-  int rc = SQLITE_OK;
-  if( p ){
-    zErr = p->zErr;
-    rc = p->errRc;
-    p->zErr = 0;
-    p->errRc = SQLITE_OK;
-  }
-  if( pRc ) *pRc = rc;
-  return zErr;
-}
-char *doltliteTakeChunkSourceError(sqlite3 *db, int *pRc){
-  int i;
-  if( pRc ) *pRc = SQLITE_OK;
-  for(i=0; i<db->nDb; i++){
-    ChunkStore *cs = doltliteBtreeChunkStore(db->aDb[i].pBt);
-    char *zErr;
-    int rc;
-    if( !cs ) continue;
-    zErr = chunkStoreSourceTakeError(cs, &rc);
-    if( zErr || rc!=SQLITE_OK ){
-      if( pRc ) *pRc = rc;
-      return zErr;
-    }
-  }
-  return 0;
 }
 
 SQLITE_API int SQLITE_APICALL doltlite_set_chunk_source(
@@ -1264,6 +1258,7 @@ char *doltliteTakeMissingChunkError(sqlite3 *db, int rc){
     }
     cs->bMissingChunk = 0;
   }
+  db->mDoltlitePending &= (u8)~DOLTLITE_PEND_MISSING_CHUNK_ERR;
   return zErr;
 }
 

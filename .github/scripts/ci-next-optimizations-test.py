@@ -1,8 +1,10 @@
 import os
+import json
 from pathlib import Path
 import shutil
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -214,11 +216,12 @@ def coverage_archives():
         (payload / 'vec1testscalar.so').write_bytes(b'scalar shared object')
         (payload / 'libdoltlite.a').write_bytes(b'archive')
         (payload / 'sqlite3.h').write_bytes(b'header')
+        (payload / 'sqlite3.c.lines').write_bytes(b'map')
         command = ['bash', str(scripts / 'package-coverage-build.sh'), str(payload.parent), str(root)]
         result = run(command)
         assert result.returncode == 0, result
         checks += 1
-        for archive, expected in [('build', names + ['blake3.o', 'libdoltlite.a', 'sqlite3.h', 'vec1.so', 'vec1testscalar.so']), ('cli', names[:3]), ('fixture', names[:5] + ['vec1.so', 'vec1testscalar.so'])]:
+        for archive, expected in [('build', names + ['blake3.o', 'libdoltlite.a', 'sqlite3.h', 'sqlite3.c.lines', 'vec1.so', 'vec1testscalar.so']), ('cli', names[:3]), ('fixture', names[:5] + ['vec1.so', 'vec1testscalar.so'])]:
             dest = root / archive
             with tarfile.open(root / f'coverage-{archive}.tar.gz') as tar:
                 files = [m for m in tar if m.isfile()]
@@ -229,11 +232,11 @@ def coverage_archives():
                     assert m.mode == original.stat().st_mode & 0o777
                 tar.extractall(dest, filter='data')
             for name in expected:
-                if name in ('blake3.o', 'libdoltlite.a', 'sqlite3.h', 'vec1.so', 'vec1testscalar.so'):
+                if name in ('blake3.o', 'libdoltlite.a', 'sqlite3.h', 'sqlite3.c.lines', 'vec1.so', 'vec1testscalar.so'):
                     continue
                 assert run([str(dest / 'build-coverage' / name)]).stdout.strip() == name
             checks += 1
-        for name in ('libdoltlite.a', 'sqlite3.h', 'vec1.so', 'vec1testscalar.so'):
+        for name in ('libdoltlite.a', 'sqlite3.h', 'sqlite3.c.lines', 'vec1.so', 'vec1testscalar.so'):
             original = (payload / name).read_bytes()
             (payload / name).unlink()
             assert run(command).returncode != 0, name
@@ -245,6 +248,72 @@ def coverage_archives():
             assert run(command).returncode != 0, name
             executable(payload / name, original.decode())
             checks += 1
+
+
+def coverage_report():
+    global checks
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        src = root / 'src'
+        src.mkdir()
+        native, fixture = root / 'native.lcov', root / 'fixture.lcov'
+        source = src / 'engine.c'
+        zero = src / 'zero.c'
+        source.write_text('a();\nb();\nc();\n')
+        zero.write_text('d();\n')
+        staged = root / 'tsrc'
+        shutil.copytree(src, staged)
+        (staged / zero.name).write_text('e();\n')
+        amalgamation = root / 'sqlite3.c'
+        amalgamation.write_text('/* prefix */\na();\nb();\nb();\ne();\n')
+        offsets = root / 'offsets'
+        offsets.write_text('13\tengine.c\t1\n18\tengine.c\t2\n23\tengine.c\t2\n28\tzero.c\t1\n')
+        line_map = root / 'sqlite3.c.lines'
+        command = [sys.executable, str(repo / 'test/source_coverage.py')]
+        result = run(command + ['line-map', *(str(p) for p in (amalgamation, offsets, src, staged, line_map))])
+        assert result.returncode == 0, result
+        assert line_map.read_text() == '2\t3\tengine.c\t1\n4\t4\tengine.c\t2\n'
+        native.write_text(f'SF:{source}\nFN:1,engine.c:a\nFN:2,b\nFNDA:2,engine.c:a\nFNDA:0,b\nFNF:2\nFNH:1\n'
+                          'BRDA:1,0,0,0\nBRDA:1,0,1,3\nBRDA:2,0,0,-\nBRDA:2,0,1,-\n'
+                          'BRDA:2,1,2,-\nBRDA:2,1,3,-\nBRF:6\nBRH:1\n'
+                          'DA:1,2\nDA:2,0\nDA:3,0\nLF:3\nLH:1\nend_of_record\n'
+                          f'SF:{zero}\nDA:1,0\nLF:1\nLH:0\nend_of_record\n')
+        fixture.write_text(f'SF:{amalgamation}\nDA:1,1\nDA:2,3\nDA:3,2\nDA:4,5\nDA:5,1\n'
+                           'LF:5\nLH:5\nend_of_record\n')
+        native_json, fixture_json = root / 'native.json', root / 'fixture.json'
+
+        def function(file, name, line, calls, column, yes, no):
+            return {'filenames': [str(file)], 'name': name, 'count': calls,
+                    'regions': [[line, 1, line, 4, calls, 0, 0, 0]],
+                    'branches': [[line, column, line, column + 1, yes, no, 0, 0, 4]]}
+
+        native_json.write_text(json.dumps({'data': [{'functions': [
+            function(source, 'engine.c:a', 1, 2, 1, 0, 3),
+            function(source, 'b', 2, 0, 1, 0, 0),
+        ]}]}))
+        fixture_json.write_text(json.dumps({'data': [{'functions': [
+            function(amalgamation, 'sqlite3.c:a', 2, 3, 1, 7, 0),
+            function(amalgamation, 'b', 3, 5, 1, 5, 0),
+            function(amalgamation, 'unrelated', 4, 5, 1, 5, 5),
+        ]}]}))
+        report = command + ['report', *(str(p) for p in (root, root, native, fixture, amalgamation, line_map,
+                                                         native_json, fixture_json)), '2']
+        result = run(report)
+        assert result.returncode == 0, result
+        assert (root / 'coverage.lcov').read_text() == (
+            f'SF:{source}\nFN:1,engine.c:a\nFN:2,b\nFNDA:2,engine.c:a\nFNDA:5,b\nFNF:2\nFNH:2\n'
+            'BRDA:1,0,0,7\nBRDA:1,0,1,3\nBRDA:2,0,0,-\nBRDA:2,0,1,-\n'
+            'BRDA:2,1,2,-\nBRDA:2,1,3,-\nBRF:6\nBRH:2\n'
+            'DA:1,3\nDA:2,5\nDA:3,0\nLH:2\nLF:3\nend_of_record\n'
+            f'SF:{zero}\nDA:1,0\nLH:0\nLF:1\nend_of_record\n'
+        )
+        summary = (root / 'summary.md').read_text()
+        assert '| Lines | 2 | 4 | 50.00% |' in summary
+        assert '| Branches | 2 | 6 | 33.33% |' in summary
+        assert '| Functions | 2 | 2 | 100.00% |' in summary
+        result = run(report, env={**os.environ, 'DOLTLITE_COVERAGE_MIN_BRANCHES': '34'})
+        assert result.returncode == 1 and 'branches coverage 33.33% is below 34%' in result.stdout
+        checks += 1
 
 
 def wiring():
@@ -288,5 +357,6 @@ lint_workers()
 macos_keys()
 compatibility_keys()
 coverage_archives()
+coverage_report()
 wiring()
 print(f'CI lint scheduling, compiler/release caches and coverage payloads: {checks} checks passed')

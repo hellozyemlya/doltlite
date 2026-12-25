@@ -1,20 +1,14 @@
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include "sqlite3.h"
 #include "doltlite_commit.h"
 #include "doltlite_internal.h"
-#include "lib/test_tmpdir.h"
+#include "lib/c_test_sql.h"
 
 #ifndef MAX_FAIL_N
 # define MAX_FAIL_N 500
 #endif
-
-static int nPass = 0;
-static int nFail = 0;
 
 typedef struct OomState {
   long long nCall;
@@ -96,13 +90,6 @@ static int isAcceptableErr(int rc){
   return 0;
 }
 
-static int execSilent(sqlite3 *db, const char *sql){
-  char *err = 0;
-  int rc = sqlite3_exec(db, sql, 0, 0, &err);
-  if( err ) sqlite3_free(err);
-  return rc;
-}
-
 static int runQuerySilent(sqlite3 *db, const char *sql){
   sqlite3_stmt *stmt = 0;
   int rc;
@@ -170,32 +157,19 @@ static int querySingleText(
   return rc==SQLITE_OK ? frc : rc;
 }
 
-static void cleanupFiles(const char *base){
-  char buf[512];
-  remove(base);
-  snprintf(buf, sizeof(buf), "%s-chunks", base);
-  remove(buf);
-  snprintf(buf, sizeof(buf), "%s-journal", base);
-  remove(buf);
-  snprintf(buf, sizeof(buf), "%s-wal", base);
-  remove(buf);
-  snprintf(buf, sizeof(buf), "%s-shm", base);
-  remove(buf);
-}
-
 static int setupBase(sqlite3 *db){
   int rc;
-  rc = execSilent(db,
+  rc = dlExecSqlQuiet(db,
       "SELECT dolt_config('user.name','oom-author'),"
       "       dolt_config('user.email','oom@example.com')");
   if( rc ) return rc;
-  rc = execSilent(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)");
+  rc = dlExecSqlQuiet(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(1,'one'),(2,'two'),(3,'three')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(1,'one'),(2,'two'),(3,'three')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','base')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','base')");
   return rc;
 }
 
@@ -234,31 +208,31 @@ static int verifyLatestCommitMetadata(sqlite3 *db){
 
 static int opCommit(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(4,'four')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(4,'four')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','iter')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','iter')");
   if( rc ) return rc;
   return verifyLatestCommitMetadata(db);
 }
 
 static int opBranchCreate(sqlite3 *db){
-  return execSilent(db, "SELECT dolt_branch('br_iter')");
+  return dlExecSqlQuiet(db, "SELECT dolt_branch('br_iter')");
 }
 
 static int opBranchDelete(sqlite3 *db){
-  int rc = execSilent(db, "SELECT dolt_branch('br_del')");
+  int rc = dlExecSqlQuiet(db, "SELECT dolt_branch('br_del')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_branch('-D','br_del')");
+  return dlExecSqlQuiet(db, "SELECT dolt_branch('-D','br_del')");
 }
 
 static int opCheckout(sqlite3 *db){
-  int rc = execSilent(db, "SELECT dolt_branch('br_co')");
+  int rc = dlExecSqlQuiet(db, "SELECT dolt_branch('br_co')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('br_co')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('br_co')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_checkout('main')");
+  return dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
 }
 
 static int opLogScan(sqlite3 *db){
@@ -268,97 +242,97 @@ static int opLogScan(sqlite3 *db){
 
 static int opMerge(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "SELECT dolt_branch('br_merge')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_branch('br_merge')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('br_merge')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('br_merge')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(99,'merge-branch')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(99,'merge-branch')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','for-merge')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','for-merge')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_merge('br_merge')");
+  return dlExecSqlQuiet(db, "SELECT dolt_merge('br_merge')");
 }
 
 /* Three-way merge: both sides insert so pass1/pass2 and row merge run. */
 static int setupThreeWayMerge(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "SELECT dolt_branch('feat')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_branch('feat')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('feat')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('feat')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(20,'feat')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(20,'feat')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','feat-side')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','feat-side')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(10,'main')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(10,'main')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_commit('-m','main-side')");
+  return dlExecSqlQuiet(db, "SELECT dolt_commit('-m','main-side')");
 }
 
 static int opThreeWayMerge(sqlite3 *db){
-  return execSilent(db, "SELECT dolt_merge('feat')");
+  return dlExecSqlQuiet(db, "SELECT dolt_merge('feat')");
 }
 
 static int setupLinearRebase(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "SELECT dolt_checkout('-b','feat')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('-b','feat')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(4,'feat-one')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(4,'feat-one')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','feat-one')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','feat-one')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(6,'feat-two')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(6,'feat-two')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','feat-two')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','feat-two')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(5,'main')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(5,'main')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','main')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','main')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_checkout('feat')");
+  return dlExecSqlQuiet(db, "SELECT dolt_checkout('feat')");
 }
 
 static int opLinearRebase(sqlite3 *db){
-  return execSilent(db, "SELECT dolt_rebase('main')");
+  return dlExecSqlQuiet(db, "SELECT dolt_rebase('main')");
 }
 
 static int setupCherryPick(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "SELECT dolt_checkout('-b','feat')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('-b','feat')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(4,'picked')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(4,'picked')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','pick-one')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','pick-one')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_checkout('main')");
+  return dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
 }
 
 static int opCherryPick(sqlite3 *db){
-  return execSilent(db, "SELECT dolt_cherry_pick('feat')");
+  return dlExecSqlQuiet(db, "SELECT dolt_cherry_pick('feat')");
 }
 
 static int opDiffTable(sqlite3 *db){
-  int rc = execSilent(db, "INSERT INTO t VALUES(50,'diffed')");
+  int rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(50,'diffed')");
   if( rc ) return rc;
   return runQuerySilent(db,
     "SELECT to_a, to_b, diff_type FROM dolt_diff_t LIMIT 16");
@@ -366,30 +340,30 @@ static int opDiffTable(sqlite3 *db){
 
 static int setupGc(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "SELECT dolt_checkout('-b','tmp_gc')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('-b','tmp_gc')");
   if( rc ) return rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(90,'garbage')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(90,'garbage')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-m','trash')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-m','trash')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_branch('-D','tmp_gc')");
+  return dlExecSqlQuiet(db, "SELECT dolt_branch('-D','tmp_gc')");
 }
 
 static int opGc(sqlite3 *db){
-  return execSilent(db, "SELECT dolt_gc()");
+  return dlExecSqlQuiet(db, "SELECT dolt_gc()");
 }
 
 static int setupPatch(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(4,'four')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(4,'four')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_commit('-m','iter')");
+  return dlExecSqlQuiet(db, "SELECT dolt_commit('-m','iter')");
 }
 
 static int opPatch(sqlite3 *db){
@@ -400,15 +374,15 @@ static int opPatch(sqlite3 *db){
 
 static int setupRevert(sqlite3 *db){
   int rc;
-  rc = execSilent(db, "INSERT INTO t VALUES(4,'reverted')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(4,'reverted')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  return execSilent(db, "SELECT dolt_commit('-m','to-revert')");
+  return dlExecSqlQuiet(db, "SELECT dolt_commit('-m','to-revert')");
 }
 
 static int opRevert(sqlite3 *db){
-  return execSilent(db, "SELECT dolt_revert('HEAD')");
+  return dlExecSqlQuiet(db, "SELECT dolt_revert('HEAD')");
 }
 
 static int setupSavepointState(sqlite3 *db){
@@ -432,13 +406,13 @@ static int opSavepointState(sqlite3 *db){
   int rc;
 
   doltliteGetSessionStaged(db, &stagedBefore);
-  rc = execSilent(db, "INSERT INTO t VALUES(4,'four')");
+  rc = dlExecSqlQuiet(db, "INSERT INTO t VALUES(4,'four')");
   if( rc ) return rc;
-  rc = execSilent(db, "BEGIN IMMEDIATE; SAVEPOINT state_sp");
+  rc = dlExecSqlQuiet(db, "BEGIN IMMEDIATE; SAVEPOINT state_sp");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_add('-A')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_add('-A')");
   if( rc ) return rc;
-  rc = execSilent(db, "ROLLBACK TO state_sp");
+  rc = dlExecSqlQuiet(db, "ROLLBACK TO state_sp");
   if( rc ) return rc;
 
   doltliteGetSessionStaged(db, &stagedAfter);
@@ -451,7 +425,7 @@ static int opSavepointState(sqlite3 *db){
    && memcmp(&rebaseOnto, &gSavepointRebaseOnto, sizeof(rebaseOnto))==0
    && zOrig && strcmp(zOrig, "main")==0
    && zReturn && strcmp(zReturn, "main")==0;
-  (void)execSilent(db, "ROLLBACK");
+  (void)dlExecSqlQuiet(db, "ROLLBACK");
   return stateRestored ? SQLITE_OK : SQLITE_CORRUPT;
 }
 
@@ -490,6 +464,44 @@ static int opRebaseStateSet(sqlite3 *db){
   return stateValid ? rc : SQLITE_CORRUPT;
 }
 
+static int opJsonDiff(sqlite3 *db){
+  int rc = runQuerySilent(db,
+      "SELECT diff_type, path, from_value, to_value "
+      "FROM dolt_json_diff("
+      "  '{\"z\":1,\"b\":{\"x\":1,\"y\":[1,2,\"a\\nb\"]},\"a\":1,\"long\":\"' || replace(hex(zeroblob(150)),'00','a') || '\"}',"
+      "  '{\"a\":1,\"b\":{\"x\":1,\"y\":[1,9,\"c\\td\"],\"k\":true},\"d\":null,\"long\":\"' || replace(hex(zeroblob(150)),'00','b') || '\"}'"
+      ")");
+  if( rc!=SQLITE_OK ) return rc;
+  return runQuerySilent(db,
+      "SELECT diff_type, path, from_value, to_value "
+      "FROM dolt_json_diff("
+      "  jsonb('{\"a\":1,\"b\":{\"x\":1}}'),"
+      "  jsonb('{\"a\":2,\"b\":{\"x\":1},\"c\":[1,2]}')"
+      ")");
+}
+
+static int setupJsonMerge(sqlite3 *db){
+  int rc;
+  rc = dlExecSqlQuiet(db,
+      "CREATE TABLE tj(id INTEGER PRIMARY KEY, j JSON, jb JSONB);"
+      "INSERT INTO tj VALUES(1,'{\"a\":1,\"b\":2,\"n\":{\"x\":1,\"y\":2}}',"
+      "  jsonb('{\"a\":1,\"b\":2}'));"
+      "SELECT dolt_commit('-Am','jbase');"
+      "SELECT dolt_checkout('-b','jfeat');"
+      "UPDATE tj SET j='{\"a\":1,\"b\":20,\"n\":{\"x\":1,\"y\":20,\"z\":3}}',"
+      "  jb=jsonb('{\"a\":1,\"b\":20,\"c\":3}') WHERE id=1;"
+      "SELECT dolt_commit('-am','jfeat');"
+      "SELECT dolt_checkout('main');"
+      "UPDATE tj SET j='{\"a\":10,\"b\":2,\"n\":{\"x\":10,\"y\":2}}',"
+      "  jb=jsonb('{\"a\":10,\"b\":2}') WHERE id=1;"
+      "SELECT dolt_commit('-am','jmain');");
+  return rc;
+}
+
+static int opJsonMerge(sqlite3 *db){
+  return dlExecSqlQuiet(db, "SELECT dolt_merge('jfeat')");
+}
+
 typedef struct OpEntry {
   const char *name;
   OpFn fn;
@@ -511,20 +523,20 @@ typedef struct OpEntry {
 
 static OpEntry kOps[] = {
   { "dolt_commit",         opCommit, 0,
-    0, 4, "four", 0, 0, "iter", 0, 0 },
+    0, 4, "four", 0, 0, "iter", 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_branch_create",  opBranchCreate, 0,
-    "br_iter", 0, 0, 0, 0, 0, 0, 0 },
+    "br_iter", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_branch_delete",  opBranchDelete, 0,
-    "br_del", 0, 0, 0, 0, 0, 0, 0 },
+    "br_del", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_checkout",       opCheckout, 0,
-    "br_co", 0, 0, 0, 0, 0, 0, 0 },
+    "br_co", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_log_scan",       opLogScan, 0,
-    0, 0, 0, 0, 0, 0, 0, 0 },
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_merge",          opMerge, 0,
-    "br_merge", 99, "merge-branch", 0, 0, "for-merge", 0, 0 },
+    "br_merge", 99, "merge-branch", 0, 0, "for-merge", 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_three_way_merge", opThreeWayMerge, setupThreeWayMerge,
     "feat", 10, "main", 20, "feat",
-    "Merge branch 'feat' into main", "main-side", 0 },
+    "Merge branch 'feat' into main", "main-side", 0, 0, 0, 0, 0, 0 },
   { "dolt_rebase_linear",   opLinearRebase, setupLinearRebase,
     "feat", 4, "feat-one", 5, "main", "feat-two", 0, 0, "feat",
     "SELECT "
@@ -532,7 +544,7 @@ static OpEntry kOps[] = {
       "EXISTS(SELECT 1 FROM t WHERE a=6 AND b='feat-two') AND "
       "((EXISTS(SELECT 1 FROM t WHERE a=5 AND b='main')) OR "
        "(NOT EXISTS(SELECT 1 FROM t WHERE a=5))) AND "
-      "NOT EXISTS(SELECT 1 FROM dolt_status)", 6, "feat-two" },
+      "NOT EXISTS(SELECT 1 FROM dolt_status)", 6, "feat-two", 0 },
   { "dolt_cherry_pick",     opCherryPick, setupCherryPick,
     "feat", 4, "picked", 0, 0, "pick-one", 0, 0, 0,
     "SELECT ("
@@ -540,13 +552,13 @@ static OpEntry kOps[] = {
       "(message='pick-one' AND EXISTS("
         "SELECT 1 FROM t WHERE a=4 AND b='picked'))"
       ") AND NOT EXISTS(SELECT 1 FROM dolt_status) "
-    "FROM dolt_log LIMIT 1", 0, 0 },
+    "FROM dolt_log LIMIT 1", 0, 0, 0 },
   { "dolt_diff_table",     opDiffTable, 0,
-    0, 50, "diffed", 0, 0, 0, 0, 0 },
+    0, 50, "diffed", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_gc",             opGc, setupGc,
-    0, 0, 0, 0, 0, 0, 0, 0 },
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_patch",          opPatch, setupPatch,
-    0, 4, "four", 0, 0, "iter", 0, 0 },
+    0, 4, "four", 0, 0, "iter", 0, 0, 0, 0, 0, 0, 0 },
   { "dolt_revert",         opRevert, setupRevert,
     0, 4, "reverted", 0, 0, "to-revert", 0, 0, 0,
     "SELECT ("
@@ -557,9 +569,13 @@ static OpEntry kOps[] = {
       ") AND NOT EXISTS(SELECT 1 FROM dolt_status) "
     "FROM dolt_log LIMIT 1", 0, 0, "Revert \"to-revert\"" },
   { "savepoint_vc_state",  opSavepointState, setupSavepointState,
-    0, 4, "four", 0, 0, 0, 0, 1 },
+    0, 4, "four", 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
   { "rebase_state_set",    opRebaseStateSet, setupSavepointState,
-    0, 0, 0, 0, 0, 0, 0, 1 },
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+  { "dolt_json_diff",      opJsonDiff, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+  { "dolt_json_merge",     opJsonMerge, setupJsonMerge,
+    "jfeat", 0, 0, 0, 0, "Merge branch 'jfeat' into main", "jmain", 0, 0, 0, 0, 0, 0 },
 };
 #define N_OPS (int)(sizeof(kOps)/sizeof(kOps[0]))
 
@@ -649,7 +665,7 @@ static int verifyReopenedState(
       *pzInvariant = "verify branch SQL allocation";
       return SQLITE_NOMEM;
     }
-    rc = execSilent(db, zSql);
+    rc = dlExecSqlQuiet(db, zSql);
     sqlite3_free(zSql);
     zSql = 0;
     if( rc!=SQLITE_OK ){
@@ -895,25 +911,25 @@ static int childRunOp(OpEntry *op, long long failAt){
   int vrc;
   long long triggered;
   long long ncall;
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   disableOom();
   rc = sqlite3_open(kDbBase, &db);
   if( rc!=SQLITE_OK ){
     if( db ) sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   rc = setupBase(db);
   if( rc!=SQLITE_OK ){
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   if( op->setup ){
     rc = op->setup(db);
     if( rc!=SQLITE_OK ){
       sqlite3_close(db);
-      cleanupFiles(kDbBase);
+      dlTestRemoveDb(kDbBase);
       return CHILD_BUG;
     }
   }
@@ -926,19 +942,19 @@ static int childRunOp(OpEntry *op, long long failAt){
   if( !isAcceptableErr(orc) ){
     fprintf(stderr, "  BUG[%s,N=%lld]: op rc=%d (not acceptable). triggered=%lld nCall=%lld closeRc=%d\n",
             op->name, failAt, orc, triggered, ncall, crc);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   if( !triggered && orc!=SQLITE_OK ){
     fprintf(stderr, "  BUG[%s,N=%lld]: op rc=%d without injected OOM. nCall=%lld closeRc=%d\n",
             op->name, failAt, orc, ncall, crc);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   if( crc!=SQLITE_OK ){
     fprintf(stderr, "  BUG[%s,N=%lld]: close rc=%d after op rc=%d\n",
             op->name, failAt, crc, orc);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   rc = sqlite3_open(kDbBase, &verifyDb);
@@ -946,7 +962,7 @@ static int childRunOp(OpEntry *op, long long failAt){
     fprintf(stderr, "  BUG[%s,N=%lld]: reopen rc=%d after op rc=%d\n",
             op->name, failAt, rc, orc);
     if( verifyDb ) sqlite3_close(verifyDb);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   vrc = verifyReopenedState(verifyDb, op, &zInvariant);
@@ -975,11 +991,11 @@ static int childRunOp(OpEntry *op, long long failAt){
         vrc, orc, triggered, ncall, zHeadMessage,
         nRow4, nRow5, nRow6, nStatus);
     sqlite3_close(verifyDb);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   crc = sqlite3_close(verifyDb);
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   if( crc!=SQLITE_OK ){
     fprintf(stderr,
         "  BUG[%s,N=%lld]: verification close rc=%d after op rc=%d\n",
@@ -1059,13 +1075,13 @@ static int childMergeRestoreCase(long long failAt){
   int triggered;
   int bug = 0;
 
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   disableOom();
   if( sqlite3_open(kDbBase, &db)!=SQLITE_OK
    || setupBase(db)!=SQLITE_OK
    || setupThreeWayMerge(db)!=SQLITE_OK ){
     if( db ) sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
 
@@ -1074,11 +1090,11 @@ static int childMergeRestoreCase(long long failAt){
     char zPath[512];
     FILE *f;
     resetOom(0);
-    orc = execSilent(db, "SELECT dolt_merge('feat')");
+    orc = dlExecSqlQuiet(db, "SELECT dolt_merge('feat')");
     n = (int)gOom.nCall;
     disableOom();
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     if( orc!=SQLITE_OK ) return CHILD_BUG;
     snprintf(zPath, sizeof(zPath), "%s.ncall", kDbBase);
     f = fopen(zPath, "w");
@@ -1089,13 +1105,13 @@ static int childMergeRestoreCase(long long failAt){
   }
 
   resetOom(failAt);
-  orc = execSilent(db, "SELECT dolt_merge('feat')");
+  orc = dlExecSqlQuiet(db, "SELECT dolt_merge('feat')");
   triggered = gOom.triggered;
   disableOom();
 
   if( !triggered ){
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     if( orc!=SQLITE_OK ){
       fprintf(stderr,
           "  BUG[merge_restore,N=%lld]: merge rc=%d without injected OOM\n",
@@ -1137,7 +1153,7 @@ static int childMergeRestoreCase(long long failAt){
   }
 
   sqlite3_close(db);
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   if( bug ) return CHILD_BUG;
   return orc==SQLITE_OK ? CHILD_OK : CHILD_ERR_OK;
 }
@@ -1229,28 +1245,28 @@ static int childHardResetRestoreCase(long long failAt){
   int triggered;
   int bug = 0;
 
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   disableOom();
   if( sqlite3_open(kDbBase, &db)!=SQLITE_OK
-   || execSilent(db,
+   || dlExecSqlQuiet(db,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
         "INSERT INTO t VALUES(1, 'v1');"
         "SELECT dolt_commit('-A', '-m', 'c1');")!=SQLITE_OK ){
     if( db ) sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   memset(&c1Commit, 0, sizeof(c1Commit));
   memset(&c1CatHash, 0, sizeof(c1CatHash));
   doltliteGetSessionHead(db, &c1Commit);
   if( doltliteCommitCatalogHash(db, &c1Commit, &c1CatHash)!=SQLITE_OK
-   || execSilent(db,
+   || dlExecSqlQuiet(db,
         "UPDATE t SET v = 'v2' WHERE id = 1;"
         "CREATE TABLE t2(a INTEGER PRIMARY KEY, b TEXT);"
         "INSERT INTO t2 VALUES(10, 'extra');"
         "SELECT dolt_commit('-A', '-m', 'c2');")!=SQLITE_OK ){
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
 
@@ -1264,7 +1280,7 @@ static int childHardResetRestoreCase(long long failAt){
     n = (int)gOom.nCall;
     disableOom();
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     if( orc!=SQLITE_OK ) return CHILD_BUG;
     snprintf(zPath, sizeof(zPath), "%s.ncall", kDbBase);
     f = fopen(zPath, "w");
@@ -1283,7 +1299,7 @@ static int childHardResetRestoreCase(long long failAt){
 
   if( !triggered ){
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     if( orc!=SQLITE_OK ){
       fprintf(stderr,
           "  BUG[hardreset_restore_oom,N=%lld]: rc=%d without injected OOM\n",
@@ -1331,7 +1347,7 @@ static int childHardResetRestoreCase(long long failAt){
   }
 
   sqlite3_close(db);
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   if( bug ) return CHILD_BUG;
   return orc==SQLITE_OK ? CHILD_OK : CHILD_ERR_OK;
 }
@@ -1410,21 +1426,21 @@ static int sweepHardResetRestore(void){
 static int setupConflictsResolve(sqlite3 *db){
   int rc;
   int n = 0;
-  rc = execSilent(db, "SELECT dolt_checkout('-b','feat')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('-b','feat')");
   if( rc ) return rc;
-  rc = execSilent(db, "UPDATE t SET b='feat-one' WHERE a=1");
+  rc = dlExecSqlQuiet(db, "UPDATE t SET b='feat-one' WHERE a=1");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-Am','feat-conflict')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-Am','feat-conflict')");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_checkout('main')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_checkout('main')");
   if( rc ) return rc;
-  rc = execSilent(db, "UPDATE t SET b='main-one' WHERE a=1");
+  rc = dlExecSqlQuiet(db, "UPDATE t SET b='main-one' WHERE a=1");
   if( rc ) return rc;
-  rc = execSilent(db, "SELECT dolt_commit('-Am','main-conflict')");
+  rc = dlExecSqlQuiet(db, "SELECT dolt_commit('-Am','main-conflict')");
   if( rc ) return rc;
-  rc = execSilent(db, "BEGIN");
+  rc = dlExecSqlQuiet(db, "BEGIN");
   if( rc ) return rc;
-  (void)execSilent(db, "SELECT dolt_merge('feat')");
+  (void)dlExecSqlQuiet(db, "SELECT dolt_merge('feat')");
   rc = querySingleInt(db, "SELECT count(*) FROM dolt_conflicts", &n);
   if( rc!=SQLITE_OK || n!=1 ) return SQLITE_CORRUPT;
   return SQLITE_OK;
@@ -1442,13 +1458,13 @@ static int childConflictsResolveCase(long long failAt){
   int triggered;
   int bug = 0;
 
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   disableOom();
   if( sqlite3_open(kDbBase, &db)!=SQLITE_OK
    || setupBase(db)!=SQLITE_OK
    || setupConflictsResolve(db)!=SQLITE_OK ){
     if( db ) sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
 
@@ -1456,12 +1472,12 @@ static int childConflictsResolveCase(long long failAt){
     char zPath[512];
     FILE *f;
     resetOom(0);
-    orc = execSilent(db, "SELECT dolt_conflicts_resolve('--theirs','t')");
+    orc = dlExecSqlQuiet(db, "SELECT dolt_conflicts_resolve('--theirs','t')");
     n = (int)gOom.nCall;
     disableOom();
-    (void)execSilent(db, "ROLLBACK");
+    (void)dlExecSqlQuiet(db, "ROLLBACK");
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     if( orc!=SQLITE_OK ) return CHILD_BUG;
     snprintf(zPath, sizeof(zPath), "%s.ncall", kDbBase);
     f = fopen(zPath, "w");
@@ -1472,7 +1488,7 @@ static int childConflictsResolveCase(long long failAt){
   }
 
   resetOom(failAt);
-  orc = execSilent(db, "SELECT dolt_conflicts_resolve('--theirs','t')");
+  orc = dlExecSqlQuiet(db, "SELECT dolt_conflicts_resolve('--theirs','t')");
   triggered = gOom.triggered;
   disableOom();
 
@@ -1480,18 +1496,18 @@ static int childConflictsResolveCase(long long failAt){
     fprintf(stderr,
         "  BUG[dolt_conflicts_resolve,N=%lld]: rc=%d (not acceptable)\n",
         failAt, orc);
-    (void)execSilent(db, "ROLLBACK");
+    (void)dlExecSqlQuiet(db, "ROLLBACK");
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
   if( !triggered && orc!=SQLITE_OK ){
     fprintf(stderr,
         "  BUG[dolt_conflicts_resolve,N=%lld]: rc=%d without injected OOM\n",
         failAt, orc);
-    (void)execSilent(db, "ROLLBACK");
+    (void)dlExecSqlQuiet(db, "ROLLBACK");
     sqlite3_close(db);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
 
@@ -1519,7 +1535,7 @@ static int childConflictsResolveCase(long long failAt){
     bug = 1;
   }
   if( !bug && orc==SQLITE_OK ){
-    rc = execSilent(db, "COMMIT");
+    rc = dlExecSqlQuiet(db, "COMMIT");
     if( rc!=SQLITE_OK ){
       fprintf(stderr,
           "  BUG[dolt_conflicts_resolve,N=%lld]: COMMIT failed rc=%d\n",
@@ -1527,7 +1543,7 @@ static int childConflictsResolveCase(long long failAt){
       bug = 1;
     }
   }else{
-    (void)execSilent(db, "ROLLBACK");
+    (void)dlExecSqlQuiet(db, "ROLLBACK");
   }
 
   crc = sqlite3_close(db);
@@ -1535,7 +1551,7 @@ static int childConflictsResolveCase(long long failAt){
     fprintf(stderr,
         "  BUG[dolt_conflicts_resolve,N=%lld]: close rc=%d after op rc=%d\n",
         failAt, crc, orc);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
 
@@ -1545,7 +1561,7 @@ static int childConflictsResolveCase(long long failAt){
         "  BUG[dolt_conflicts_resolve,N=%lld]: reopen rc=%d after op rc=%d\n",
         failAt, rc, orc);
     if( verifyDb ) sqlite3_close(verifyDb);
-    cleanupFiles(kDbBase);
+    dlTestRemoveDb(kDbBase);
     return CHILD_BUG;
   }
 
@@ -1579,7 +1595,7 @@ static int childConflictsResolveCase(long long failAt){
   }
 
   crc = sqlite3_close(verifyDb);
-  cleanupFiles(kDbBase);
+  dlTestRemoveDb(kDbBase);
   if( crc!=SQLITE_OK ) return CHILD_BUG;
   if( bug ) return CHILD_BUG;
   if( !triggered ) return CHILD_SWEPT;

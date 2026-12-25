@@ -1,25 +1,16 @@
 #!/bin/bash
 
 set -u
-DOLTLITE="${1:?usage: $0 <doltlite> [dolt]}"
-DOLT="${2:-}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0; FAILED_NAMES=""
+: "${1:?usage: $0 <doltlite> [dolt]}"
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
-
-pass_name() { pass=$((pass+1)); echo "  PASS: $1"; }
-fail_name() {
-  fail=$((fail+1)); FAILED_NAMES="$FAILED_NAMES $1"
-  echo "  FAIL: $1"
-}
+vc_oracle_setup --optional-dolt "$@" || exit 1
 
 expect_line() {
   local name="$1" expected="$2" output="$3"
   if printf '%s\n' "$output" | grep -Fqx -- "$expected"; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    missing line: $expected"
     echo "    output: $output"
   fi
@@ -28,21 +19,12 @@ expect_line() {
 expect_contains() {
   local name="$1" expected="$2" output="$3"
   if printf '%s\n' "$output" | grep -Fq -- "$expected"; then
-    pass_name "$name"
+    vc_oracle_pass "$name"
   else
-    fail_name "$name"
+    vc_oracle_fail "$name"
     echo "    missing text: $expected"
     echo "    output: $output"
   fi
-}
-
-dl_query() {
-  local db="$1"; shift
-  vc_oracle_run_doltlite "--${VC_ORACLE_EXPECTATION:-success}" "$db" "$@" 2>/dev/null
-}
-
-dl_script() {
-  printf '%s\n' "$2" | vc_oracle_run_doltlite "--${VC_ORACLE_EXPECTATION:-success}" "$1" 2>/dev/null
 }
 
 dolt_query() {
@@ -58,7 +40,7 @@ echo "--- BEGIN + dolt_commit + ROLLBACK ---"
 
 DB="$TMPROOT/a.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 BEGIN;
@@ -67,7 +49,7 @@ SELECT dolt_commit('-A','-m','c1');
 ROLLBACK;
 SQL
 )" >/dev/null
-DL_A=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_A=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ -n "$DOLT" ]; then
   DOLT_A_DIR="$TMPROOT/dolt_a"
@@ -88,9 +70,9 @@ SQL
 fi
 
 if [ "$DL_A" = "2" ]; then
-  pass_name "begin_commit_rollback_keeps_row"
+  vc_oracle_pass "begin_commit_rollback_keeps_row"
 else
-  fail_name "begin_commit_rollback_keeps_row"
+  vc_oracle_fail "begin_commit_rollback_keeps_row"
   echo "    expected 2, got $DL_A"
 fi
 
@@ -99,7 +81,7 @@ echo "--- SAVEPOINT + dolt_commit + ROLLBACK TO ---"
 
 DB="$TMPROOT/b.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_query "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SAVEPOINT sp1;
@@ -108,7 +90,7 @@ SELECT dolt_commit('-A','-m','c1');
 ROLLBACK TO sp1;
 SQL
 )" >/dev/null
-DL_B=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_B=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ -n "$DOLT" ]; then
   DOLT_B_DIR="$TMPROOT/dolt_b"
@@ -129,9 +111,9 @@ SQL
 fi
 
 if [ "$DL_B" = "2" ]; then
-  pass_name "savepoint_commit_rollback_to_keeps_row"
+  vc_oracle_pass "savepoint_commit_rollback_to_keeps_row"
 else
-  fail_name "savepoint_commit_rollback_to_keeps_row"
+  vc_oracle_fail "savepoint_commit_rollback_to_keeps_row"
   echo "    expected 2, got $DL_B"
 fi
 
@@ -140,19 +122,19 @@ echo "--- No transaction + dolt_commit (baseline) ---"
 
 DB="$TMPROOT/c.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 INSERT INTO t VALUES(2,'b');
 SELECT dolt_commit('-A','-m','c1');
 SQL
 )" >/dev/null
-DL_C=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_C=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ "$DL_C" = "2" ]; then
-  pass_name "no_txn_commit_works"
+  vc_oracle_pass "no_txn_commit_works"
 else
-  fail_name "no_txn_commit_works"
+  vc_oracle_fail "no_txn_commit_works"
   echo "    expected 2, got $DL_C"
 fi
 
@@ -161,7 +143,7 @@ echo "--- BEGIN + multiple inserts + dolt_commit + ROLLBACK ---"
 
 DB="$TMPROOT/d.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;
 INSERT INTO t VALUES(1,'a');
@@ -171,12 +153,12 @@ SELECT dolt_commit('-A','-m','c1');
 ROLLBACK;
 SQL
 )" >/dev/null
-DL_D=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_D=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ "$DL_D" = "3" ]; then
-  pass_name "begin_multi_insert_commit_rollback"
+  vc_oracle_pass "begin_multi_insert_commit_rollback"
 else
-  fail_name "begin_multi_insert_commit_rollback"
+  vc_oracle_fail "begin_multi_insert_commit_rollback"
   echo "    expected 3, got $DL_D"
 fi
 
@@ -185,7 +167,7 @@ echo "--- Nested savepoints + dolt_commit ---"
 
 DB="$TMPROOT/e.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_query "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 SAVEPOINT outer;
 INSERT INTO t VALUES(1,'a');
@@ -196,12 +178,12 @@ ROLLBACK TO inner;
 ROLLBACK TO outer;
 SQL
 )" >/dev/null
-DL_E=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_E=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ "$DL_E" = "2" ]; then
-  pass_name "nested_savepoint_commit_keeps_all"
+  vc_oracle_pass "nested_savepoint_commit_keeps_all"
 else
-  fail_name "nested_savepoint_commit_keeps_all"
+  vc_oracle_fail "nested_savepoint_commit_keeps_all"
   echo "    expected 2, got $DL_E"
 fi
 
@@ -210,7 +192,7 @@ echo "--- dolt_commit without open txn ---"
 
 DB="$TMPROOT/f.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'a');
 SELECT dolt_commit('-A','-m','c1');
@@ -218,12 +200,12 @@ INSERT INTO t VALUES(2,'b');
 SELECT dolt_commit('-A','-m','c2');
 SQL
 )" >/dev/null
-DL_F=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_F=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ "$DL_F" = "2" ]; then
-  pass_name "commit_without_txn_works"
+  vc_oracle_pass "commit_without_txn_works"
 else
-  fail_name "commit_without_txn_works"
+  vc_oracle_fail "commit_without_txn_works"
   echo "    expected 2, got $DL_F"
 fi
 
@@ -232,7 +214,7 @@ echo "--- Reopen after BEGIN + dolt_commit (persistence) ---"
 
 DB="$TMPROOT/g.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;
 INSERT INTO t VALUES(1,'persisted');
@@ -240,12 +222,12 @@ SELECT dolt_commit('-A','-m','c1');
 SQL
 )" >/dev/null
 
-DL_G=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_G=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ "$DL_G" = "1" ]; then
-  pass_name "reopen_after_begin_commit_persists"
+  vc_oracle_pass "reopen_after_begin_commit_persists"
 else
-  fail_name "reopen_after_begin_commit_persists"
+  vc_oracle_fail "reopen_after_begin_commit_persists"
   echo "    expected 1, got $DL_G"
 fi
 
@@ -254,7 +236,7 @@ echo "--- BEGIN + bad dolt_commit option ---"
 
 DB="$TMPROOT/h.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_query "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','c1');
@@ -263,7 +245,7 @@ INSERT INTO t VALUES(2,'dirty');
 SELECT dolt_commit('--bogus');
 SQL
 )" >/dev/null
-DL_H=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_H=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ -n "$DOLT" ]; then
   DOLT_H_DIR="$TMPROOT/dolt_h"
@@ -283,9 +265,9 @@ SQL
 fi
 
 if [ "$DL_H" = "1" ]; then
-  pass_name "begin_bad_commit_option_rolls_back_on_reopen"
+  vc_oracle_pass "begin_bad_commit_option_rolls_back_on_reopen"
 else
-  fail_name "begin_bad_commit_option_rolls_back_on_reopen"
+  vc_oracle_fail "begin_bad_commit_option_rolls_back_on_reopen"
   echo "    expected 1, got $DL_H"
 fi
 
@@ -294,7 +276,7 @@ echo "--- Nested savepoint + bad dolt_commit option ---"
 
 DB="$TMPROOT/i.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_query "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-Am','c1');
@@ -304,7 +286,7 @@ INSERT INTO t VALUES(2,'dirty');
 SELECT dolt_commit('--bogus');
 SQL
 )" >/dev/null
-DL_I=$(dl_query "$DB" "SELECT count(*) FROM t;")
+DL_I=$(vc_oracle_dl "$DB" "SELECT count(*) FROM t;")
 
 if [ -n "$DOLT" ]; then
   DOLT_I_DIR="$TMPROOT/dolt_i"
@@ -325,9 +307,9 @@ SQL
 fi
 
 if [ "$DL_I" = "1" ]; then
-  pass_name "nested_savepoint_bad_commit_option_rolls_back_on_reopen"
+  vc_oracle_pass "nested_savepoint_bad_commit_option_rolls_back_on_reopen"
 else
-  fail_name "nested_savepoint_bad_commit_option_rolls_back_on_reopen"
+  vc_oracle_fail "nested_savepoint_bad_commit_option_rolls_back_on_reopen"
   echo "    expected 1, got $DL_I"
 fi
 
@@ -336,7 +318,7 @@ echo "--- ROLLBACK TO nested savepoint before dolt_commit ---"
 
 DB="$TMPROOT/j.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','base');
@@ -350,20 +332,20 @@ SELECT dolt_commit('-A','-m','outer-only');
 ROLLBACK;
 SQL
 )" >/dev/null
-DL_J=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_J_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
+DL_J=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_J_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
 
 if [ "$DL_J" = "1:base,2:outer" ]; then
-  pass_name "nested_savepoint_rollback_before_commit_keeps_only_unrolled_rows"
+  vc_oracle_pass "nested_savepoint_rollback_before_commit_keeps_only_unrolled_rows"
 else
-  fail_name "nested_savepoint_rollback_before_commit_keeps_only_unrolled_rows"
+  vc_oracle_fail "nested_savepoint_rollback_before_commit_keeps_only_unrolled_rows"
   echo "    expected 1:base,2:outer, got $DL_J"
 fi
 
 if [ "$DL_J_STATUS" = "0" ]; then
-  pass_name "nested_savepoint_rollback_before_commit_leaves_clean_status"
+  vc_oracle_pass "nested_savepoint_rollback_before_commit_leaves_clean_status"
 else
-  fail_name "nested_savepoint_rollback_before_commit_leaves_clean_status"
+  vc_oracle_fail "nested_savepoint_rollback_before_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_J_STATUS"
 fi
 
@@ -372,7 +354,7 @@ echo "--- DDL in nested savepoint + dolt_commit ---"
 
 DB="$TMPROOT/k.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_query "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 INSERT INTO t VALUES(1,'base');
 SELECT dolt_commit('-A','-m','base');
@@ -386,9 +368,9 @@ RELEASE ddl_sp;
 ROLLBACK;
 SQL
 )" >/dev/null
-DL_K=$(dl_query "$DB" "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='u') || ':' || (SELECT count(*) FROM u);")
-DL_K_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
-DL_K_SIG=$(dl_query "$DB" "SELECT count(*) || ':' || sum(id) FROM u;")
+DL_K=$(vc_oracle_dl "$DB" "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='u') || ':' || (SELECT count(*) FROM u);")
+DL_K_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
+DL_K_SIG=$(vc_oracle_dl "$DB" "SELECT count(*) || ':' || sum(id) FROM u;")
 
 if [ -n "$DOLT" ]; then
   DOLT_K_DIR="$TMPROOT/dolt_k"
@@ -411,24 +393,24 @@ SQL
   DOLT_K_SIG=$(dolt_query "$DOLT_K_DIR" "SELECT concat(count(*), ':', sum(id)) FROM u;")
 
   if [ "$DL_K_SIG" = "$DOLT_K_SIG" ]; then
-    pass_name "nested_savepoint_ddl_commit_matches_dolt"
+    vc_oracle_pass "nested_savepoint_ddl_commit_matches_dolt"
   else
-    fail_name "nested_savepoint_ddl_commit_matches_dolt"
+    vc_oracle_fail "nested_savepoint_ddl_commit_matches_dolt"
     echo "    doltlite=$DL_K_SIG dolt=$DOLT_K_SIG"
   fi
 fi
 
 if [ "$DL_K" = "1:1" ]; then
-  pass_name "nested_savepoint_ddl_commit_persists_schema_and_rows"
+  vc_oracle_pass "nested_savepoint_ddl_commit_persists_schema_and_rows"
 else
-  fail_name "nested_savepoint_ddl_commit_persists_schema_and_rows"
+  vc_oracle_fail "nested_savepoint_ddl_commit_persists_schema_and_rows"
   echo "    expected 1:1, got $DL_K"
 fi
 
 if [ "$DL_K_STATUS" = "0" ]; then
-  pass_name "nested_savepoint_ddl_commit_leaves_clean_status"
+  vc_oracle_pass "nested_savepoint_ddl_commit_leaves_clean_status"
 else
-  fail_name "nested_savepoint_ddl_commit_leaves_clean_status"
+  vc_oracle_fail "nested_savepoint_ddl_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_K_STATUS"
 fi
 
@@ -437,7 +419,7 @@ echo "--- Reuse connection after nested savepoint + dolt_commit ---"
 
 DB="$TMPROOT/l.db"
 rm -f "$DB"
-dl_query "$DB" "$(cat <<'SQL'
+vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;
 SAVEPOINT outer_sp;
@@ -454,9 +436,9 @@ COMMIT;
 SELECT dolt_commit('-A','-m','after');
 SQL
 )" >/dev/null
-DL_L=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_L_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
-DL_L_SIG=$(dl_query "$DB" "SELECT count(*) || ':' || sum(id) FROM t;")
+DL_L=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_L_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
+DL_L_SIG=$(vc_oracle_dl "$DB" "SELECT count(*) || ':' || sum(id) FROM t;")
 
 if [ -n "$DOLT" ]; then
   DOLT_L_DIR="$TMPROOT/dolt_l"
@@ -482,24 +464,24 @@ SQL
   DOLT_L_SIG=$(dolt_query "$DOLT_L_DIR" "SELECT concat(count(*), ':', sum(id)) FROM t;")
 
   if [ "$DL_L_SIG" = "$DOLT_L_SIG" ]; then
-    pass_name "nested_savepoint_commit_reuse_matches_dolt"
+    vc_oracle_pass "nested_savepoint_commit_reuse_matches_dolt"
   else
-    fail_name "nested_savepoint_commit_reuse_matches_dolt"
+    vc_oracle_fail "nested_savepoint_commit_reuse_matches_dolt"
     echo "    doltlite=$DL_L_SIG dolt=$DOLT_L_SIG"
   fi
 fi
 
 if [ "$DL_L" = "1:outer,2:inner,4:committed-after" ]; then
-  pass_name "nested_savepoint_commit_allows_later_transactions"
+  vc_oracle_pass "nested_savepoint_commit_allows_later_transactions"
 else
-  fail_name "nested_savepoint_commit_allows_later_transactions"
+  vc_oracle_fail "nested_savepoint_commit_allows_later_transactions"
   echo "    expected 1:outer,2:inner,4:committed-after, got $DL_L"
 fi
 
 if [ "$DL_L_STATUS" = "0" ]; then
-  pass_name "nested_savepoint_commit_later_transactions_leave_clean_status"
+  vc_oracle_pass "nested_savepoint_commit_later_transactions_leave_clean_status"
 else
-  fail_name "nested_savepoint_commit_later_transactions_leave_clean_status"
+  vc_oracle_fail "nested_savepoint_commit_later_transactions_leave_clean_status"
   echo "    expected clean status, got $DL_L_STATUS"
 fi
 
@@ -508,7 +490,7 @@ echo "--- BEGIN + BEGIN + COMMIT + dolt_commit ---"
 
 DB="$TMPROOT/m.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_script "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;
 INSERT INTO t VALUES(1,'in-outer');
@@ -518,21 +500,20 @@ COMMIT;
 SELECT dolt_commit('-A','-m','after-sql-commit');
 ROLLBACK;
 SQL
-)" >/dev/null
-DL_M=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_M_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
+DL_M=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_M_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
 
 if [ "$DL_M" = "1:in-outer,2:after-bad-begin" ]; then
-  pass_name "begin_begin_commit_then_dolt_commit_keeps_sql_commit"
+  vc_oracle_pass "begin_begin_commit_then_dolt_commit_keeps_sql_commit"
 else
-  fail_name "begin_begin_commit_then_dolt_commit_keeps_sql_commit"
+  vc_oracle_fail "begin_begin_commit_then_dolt_commit_keeps_sql_commit"
   echo "    expected 1:in-outer,2:after-bad-begin, got $DL_M"
 fi
 
 if [ "$DL_M_STATUS" = "0" ]; then
-  pass_name "begin_begin_commit_then_dolt_commit_leaves_clean_status"
+  vc_oracle_pass "begin_begin_commit_then_dolt_commit_leaves_clean_status"
 else
-  fail_name "begin_begin_commit_then_dolt_commit_leaves_clean_status"
+  vc_oracle_fail "begin_begin_commit_then_dolt_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_M_STATUS"
 fi
 
@@ -541,7 +522,7 @@ echo "--- BEGIN + BEGIN + dolt_commit + COMMIT ---"
 
 DB="$TMPROOT/n.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_script "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN;
 INSERT INTO t VALUES(1,'in-outer');
@@ -551,21 +532,20 @@ SELECT dolt_commit('-A','-m','during-sql-transaction');
 COMMIT;
 ROLLBACK;
 SQL
-)" >/dev/null
-DL_N=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_N_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
+DL_N=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_N_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
 
 if [ "$DL_N" = "1:in-outer,2:after-bad-begin" ]; then
-  pass_name "begin_begin_dolt_commit_then_commit_keeps_dolt_commit"
+  vc_oracle_pass "begin_begin_dolt_commit_then_commit_keeps_dolt_commit"
 else
-  fail_name "begin_begin_dolt_commit_then_commit_keeps_dolt_commit"
+  vc_oracle_fail "begin_begin_dolt_commit_then_commit_keeps_dolt_commit"
   echo "    expected 1:in-outer,2:after-bad-begin, got $DL_N"
 fi
 
 if [ "$DL_N_STATUS" = "0" ]; then
-  pass_name "begin_begin_dolt_commit_then_commit_leaves_clean_status"
+  vc_oracle_pass "begin_begin_dolt_commit_then_commit_leaves_clean_status"
 else
-  fail_name "begin_begin_dolt_commit_then_commit_leaves_clean_status"
+  vc_oracle_fail "begin_begin_dolt_commit_then_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_N_STATUS"
 fi
 
@@ -574,7 +554,7 @@ echo "--- BEGIN IMMEDIATE + BEGIN + COMMIT + dolt_commit ---"
 
 DB="$TMPROOT/o.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_script "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN IMMEDIATE;
 INSERT INTO t VALUES(1,'in-immediate');
@@ -584,21 +564,20 @@ COMMIT;
 SELECT dolt_commit('-A','-m','after-sql-commit');
 ROLLBACK;
 SQL
-)" >/dev/null
-DL_O=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_O_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
+DL_O=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_O_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
 
 if [ "$DL_O" = "1:in-immediate,2:after-bad-begin" ]; then
-  pass_name "begin_immediate_begin_commit_then_dolt_commit_keeps_sql_commit"
+  vc_oracle_pass "begin_immediate_begin_commit_then_dolt_commit_keeps_sql_commit"
 else
-  fail_name "begin_immediate_begin_commit_then_dolt_commit_keeps_sql_commit"
+  vc_oracle_fail "begin_immediate_begin_commit_then_dolt_commit_keeps_sql_commit"
   echo "    expected 1:in-immediate,2:after-bad-begin, got $DL_O"
 fi
 
 if [ "$DL_O_STATUS" = "0" ]; then
-  pass_name "begin_immediate_begin_commit_then_dolt_commit_leaves_clean_status"
+  vc_oracle_pass "begin_immediate_begin_commit_then_dolt_commit_leaves_clean_status"
 else
-  fail_name "begin_immediate_begin_commit_then_dolt_commit_leaves_clean_status"
+  vc_oracle_fail "begin_immediate_begin_commit_then_dolt_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_O_STATUS"
 fi
 
@@ -607,7 +586,7 @@ echo "--- BEGIN IMMEDIATE + BEGIN + dolt_commit + COMMIT ---"
 
 DB="$TMPROOT/p.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_script "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" <<'SQL' >/dev/null
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN IMMEDIATE;
 INSERT INTO t VALUES(1,'in-immediate');
@@ -617,21 +596,20 @@ SELECT dolt_commit('-A','-m','during-immediate-transaction');
 COMMIT;
 ROLLBACK;
 SQL
-)" >/dev/null
-DL_P=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_P_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
+DL_P=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_P_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
 
 if [ "$DL_P" = "1:in-immediate,2:after-bad-begin" ]; then
-  pass_name "begin_immediate_begin_dolt_commit_then_commit_keeps_dolt_commit"
+  vc_oracle_pass "begin_immediate_begin_dolt_commit_then_commit_keeps_dolt_commit"
 else
-  fail_name "begin_immediate_begin_dolt_commit_then_commit_keeps_dolt_commit"
+  vc_oracle_fail "begin_immediate_begin_dolt_commit_then_commit_keeps_dolt_commit"
   echo "    expected 1:in-immediate,2:after-bad-begin, got $DL_P"
 fi
 
 if [ "$DL_P_STATUS" = "0" ]; then
-  pass_name "begin_immediate_begin_dolt_commit_then_commit_leaves_clean_status"
+  vc_oracle_pass "begin_immediate_begin_dolt_commit_then_commit_leaves_clean_status"
 else
-  fail_name "begin_immediate_begin_dolt_commit_then_commit_leaves_clean_status"
+  vc_oracle_fail "begin_immediate_begin_dolt_commit_then_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_P_STATUS"
 fi
 
@@ -640,7 +618,7 @@ echo "--- BEGIN IMMEDIATE + nested savepoint + dolt_commit ---"
 
 DB="$TMPROOT/q.db"
 rm -f "$DB"
-VC_ORACLE_EXPECTATION=error dl_query "$DB" "$(cat <<'SQL'
+VC_ORACLE_EXPECTATION=error vc_oracle_dl "$DB" "$(cat <<'SQL'
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
 BEGIN IMMEDIATE;
 INSERT INTO t VALUES(1,'in-immediate');
@@ -652,20 +630,20 @@ COMMIT;
 ROLLBACK;
 SQL
 )" >/dev/null
-DL_Q=$(dl_query "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
-DL_Q_STATUS=$(dl_query "$DB" "SELECT count(*) FROM dolt_status;")
+DL_Q=$(vc_oracle_dl "$DB" "SELECT group_concat(id || ':' || v, ',') FROM (SELECT id, v FROM t ORDER BY id);")
+DL_Q_STATUS=$(vc_oracle_dl "$DB" "SELECT count(*) FROM dolt_status;")
 
 if [ "$DL_Q" = "1:in-immediate,2:in-savepoint" ]; then
-  pass_name "begin_immediate_nested_savepoint_dolt_commit_keeps_all"
+  vc_oracle_pass "begin_immediate_nested_savepoint_dolt_commit_keeps_all"
 else
-  fail_name "begin_immediate_nested_savepoint_dolt_commit_keeps_all"
+  vc_oracle_fail "begin_immediate_nested_savepoint_dolt_commit_keeps_all"
   echo "    expected 1:in-immediate,2:in-savepoint, got $DL_Q"
 fi
 
 if [ "$DL_Q_STATUS" = "0" ]; then
-  pass_name "begin_immediate_nested_savepoint_dolt_commit_leaves_clean_status"
+  vc_oracle_pass "begin_immediate_nested_savepoint_dolt_commit_leaves_clean_status"
 else
-  fail_name "begin_immediate_nested_savepoint_dolt_commit_leaves_clean_status"
+  vc_oracle_fail "begin_immediate_nested_savepoint_dolt_commit_leaves_clean_status"
   echo "    expected clean status, got $DL_Q_STATUS"
 fi
 
@@ -701,7 +679,7 @@ expect_line "deferred_fk_begin_rollback_clears_working" "working|0" "$DL_R_OUT"
 expect_line "deferred_fk_begin_does_not_publish_head" "head|0" "$DL_R_OUT"
 expect_line "deferred_fk_begin_creates_no_commit" "badcommits|0" "$DL_R_OUT"
 
-DL_R_REOPEN=$(dl_query "$DB" "
+DL_R_REOPEN=$(vc_oracle_dl "$DB" "
 SELECT 'working|' || count(*) FROM c;
 SELECT 'head|' || count(*) FROM dolt_at_c('HEAD');
 SELECT dolt_reset('--hard');
@@ -815,7 +793,7 @@ expect_line "deferred_fk_repair_creates_one_commit" "repaired_commits|1" "$DL_U_
 expect_line "deferred_fk_repair_does_not_create_failed_commit" \
   "invalid_commits|0" "$DL_U_OUT"
 
-DL_U_REOPEN=$(dl_query "$DB" "
+DL_U_REOPEN=$(vc_oracle_dl "$DB" "
 PRAGMA foreign_keys=ON;
 SELECT 'parent|' || count(*) FROM p;
 SELECT 'child|' || count(*) FROM c;

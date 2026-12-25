@@ -28,14 +28,6 @@ static char *htBuildSchema(const DoltliteColInfo *ci){
   return z;
 }
 
-typedef struct HistVtab HistVtab;
-struct HistVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-  char *zTableName;
-  DoltliteColInfo cols;
-};
-
 #define HIST_IDX_PK_EQ 0x01
 #define HIST_IDX_PK_GE 0x02
 #define HIST_IDX_PK_LE 0x04
@@ -54,12 +46,7 @@ struct HistCursor {
   char zCommitHex[PROLLY_HASH_SIZE*2+1];
   char *zCommitter;
   i64 commitDate;
-  int idxNum;
-  int pkSeekable;
-  int pkBlobSeekable;
-  DoltlitePkRange pkRange;
-  u8 *pPkBlob;
-  int nPkBlob;
+  DoltlitePkScan pk;
   int singleCommit;
 };
 
@@ -70,10 +57,7 @@ static void htCursorReset(HistCursor *c){
   doltliteSideColsClear(&c->side);
   sqlite3_free(c->zCommitter);
   c->zCommitter = 0;
-  sqlite3_free(c->pPkBlob);
-  c->pPkBlob = 0;
-  c->nPkBlob = 0;
-  c->pkBlobSeekable = 0;
+  doltlitePkScanClear(&c->pk);
   doltliteCommitQueueClear(&c->queue);
 }
 
@@ -85,11 +69,8 @@ static int htOpenTableAtCommit(HistCursor *c, sqlite3 *db,
   DoltliteCommit commit;
   ProllyHash tableRoot; u8 flags = 0;
   ProllyHash schemaHash;
-  Table *pTab;
-  int rc, res;
+  int rc;
 
-  c->pkSeekable = 0;
-  c->pkBlobSeekable = 0;
   memset(&schemaHash, 0, sizeof(schemaHash));
   memset(&commit, 0, sizeof(commit));
   rc = doltliteLoadCommit(db, pCommitHash, &commit);
@@ -114,128 +95,38 @@ static int htOpenTableAtCommit(HistCursor *c, sqlite3 *db,
 
   rc = doltliteLoadTableRootByName(db, &commit.catalogHash, zTableName,
                                    &tableRoot, &flags, &schemaHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteSideColsLoad(db, &commit.catalogHash, &schemaHash,
-                              zTableName, &v->cols,
-                              !prollyHashIsEmpty(&tableRoot), &c->side);
-  }
-  doltliteCommitClear(&commit);
   if( rc==SQLITE_NOTFOUND ){
-    rc = doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, SQLITE_OK);
+    doltliteCommitClear(&commit);
+    return doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, SQLITE_OK);
   }
-  if( rc!=SQLITE_OK ) return rc;
-
-  if( prollyHashIsEmpty(&tableRoot) ){
-    return SQLITE_OK;
-  }
-
-  prollyCursorInit(&c->common.tblCur, cs, pCache, &tableRoot, flags);
-  c->common.rootIntKey = (flags & PROLLY_NODE_INTKEY) != 0;
-  pTab = sqlite3FindTable(db, zTableName, "main");
-
-  if( !c->common.rootIntKey && c->pPkBlob
-   && (c->idxNum & HIST_IDX_PK_EQ)
-   && doltliteSideColsMatchClusteredPk(&c->side, &v->cols,
-                        pTab ? sqlite3PrimaryKeyIndex(pTab) : 0) ){
-    rc = prollyCursorSeekBlob(&c->common.tblCur, c->pPkBlob, c->nPkBlob, &res);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(&c->common.tblCur);
-      return rc;
-    }
-    if( res!=0 || !prollyCursorIsValid(&c->common.tblCur) ){
-      prollyCursorClose(&c->common.tblCur);
-      return SQLITE_OK;
-    }
-    c->common.tblCurOpen = 1;
-    c->pkBlobSeekable = 1;
-    return SQLITE_OK;
-  }
-
-  c->pkSeekable = c->common.rootIntKey
-              && (c->idxNum & HIST_IDX_PK_ANY) != 0
-              && doltliteSideColsMatchIntPk(&c->side, &v->cols);
-
-  if( c->pkSeekable && doltlitePkRangeIsEmptyIntKey(&c->pkRange) ){
-    prollyCursorClose(&c->common.tblCur);
-    return SQLITE_OK;
-  }
-
-  if( c->pkSeekable && (c->idxNum & HIST_IDX_PK_EQ) && c->pkRange.hasPkLo ){
-    rc = prollyCursorSeekInt(&c->common.tblCur, c->pkRange.pkLo, &res);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(&c->common.tblCur);
-      return rc;
-    }
-    if( res!=0 || !prollyCursorIsValid(&c->common.tblCur) ){
-      prollyCursorClose(&c->common.tblCur);
-      return SQLITE_OK;
-    }
-    c->common.tblCurOpen = 1;
-    return SQLITE_OK;
-  }
-
-  if( c->pkSeekable && c->pkRange.hasPkLo ){
-    i64 startKey = c->pkRange.pkLo;
-    if( c->pkRange.pkLoStrict ) startKey++;
-    rc = prollyCursorSeekInt(&c->common.tblCur, startKey, &res);
-    if( rc!=SQLITE_OK ){
-      prollyCursorClose(&c->common.tblCur);
-      return rc;
-    }
-    if( res<0 ){
-      rc = prollyCursorNext(&c->common.tblCur);
-      if( rc!=SQLITE_OK ){
-        prollyCursorClose(&c->common.tblCur);
-        return rc;
-      }
-    }
-    if( !prollyCursorIsValid(&c->common.tblCur) || !doltlitePkRangeMatchesCursorUpper(&c->pkRange, &c->common.tblCur) ){
-      prollyCursorClose(&c->common.tblCur);
-      return SQLITE_OK;
-    }
-    c->common.tblCurOpen = 1;
-    return SQLITE_OK;
-  }
-
-  rc = prollyCursorFirst(&c->common.tblCur, &res);
   if( rc!=SQLITE_OK ){
-    prollyCursorClose(&c->common.tblCur);
-    return rc;
+    doltliteCommitClear(&commit);
+    return doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, rc);
   }
-  if( res ){
-    prollyCursorClose(&c->common.tblCur);
-    return SQLITE_OK;
+  rc = doltliteSideColsLoad(db, &commit.catalogHash, &schemaHash,
+                            zTableName, &v->cols,
+                            !prollyHashIsEmpty(&tableRoot), &c->side);
+  doltliteCommitClear(&commit);
+  if( rc!=SQLITE_OK ){
+    return doltliteVtabMapChunkSourceError(c->common.base.pVtab, db, rc, rc);
   }
-  if( c->pkSeekable && c->pkRange.hasPkHi && !doltlitePkRangeMatchesCursorUpper(&c->pkRange, &c->common.tblCur) ){
-    prollyCursorClose(&c->common.tblCur);
-    return SQLITE_OK;
-  }
-  c->common.tblCurOpen = 1;
-  return SQLITE_OK;
+
+  return doltliteVtabOpenPkScan(&c->common, &c->pk, v, &c->side,
+                                cs, pCache, &tableRoot, flags,
+                                sqlite3FindTable(db, zTableName, "main"),
+                                HIST_IDX_PK_EQ, HIST_IDX_PK_ANY);
 }
 
 static int htAdvance(HistCursor *c, sqlite3 *db, const char *zTableName){
   int rc;
 
   if( c->common.tblCurOpen ){
-    if( (c->idxNum & HIST_IDX_PK_EQ)
-     && ((c->pkSeekable && c->pkRange.hasPkLo) || c->pkBlobSeekable) ){
-      prollyCursorClose(&c->common.tblCur);
-      c->common.tblCurOpen = 0;
-    }else{
-      rc = prollyCursorNext(&c->common.tblCur);
-      if( rc!=SQLITE_OK ){
-        prollyCursorClose(&c->common.tblCur);
-        c->common.tblCurOpen = 0;
-        return rc;
-      }
-      if( prollyCursorIsValid(&c->common.tblCur)
-       && (!c->pkSeekable || doltlitePkRangeMatchesCursorUpper(&c->pkRange, &c->common.tblCur)) ){
-        return doltliteVtabCommonCaptureRowSide(&c->common, db, zTableName,
-                                                &c->side);
-      }
-      prollyCursorClose(&c->common.tblCur);
-      c->common.tblCurOpen = 0;
+    rc = doltlitePkCursorNext(&c->common.tblCur, &c->common.tblCurOpen,
+                              &c->pk, HIST_IDX_PK_EQ);
+    if( rc!=SQLITE_OK ) return rc;
+    if( c->common.tblCurOpen ){
+      return doltliteVtabCommonCaptureRowSide(&c->common, db, zTableName,
+                                              &c->side);
     }
   }
 
@@ -263,10 +154,11 @@ static int htAdvance(HistCursor *c, sqlite3 *db, const char *zTableName){
 static int htConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectHistoricalTable(db, argc, argv,
-                                            "dolt_history_",
-                                            sizeof(HistVtab), htBuildSchema,
-                                            ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv,
+                                  "dolt_history_",
+                                  sizeof(DoltliteVtabCommon),
+                                  htBuildSchema, 1,
+                                  ppVtab, pzErr);
 }
 
 static int htBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
@@ -286,7 +178,7 @@ static int htBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
     (void)doltliteBestIndexIntPkRange(p, iPkCol,
         HIST_IDX_PK_EQ, HIST_IDX_PK_GE, HIST_IDX_PK_LE,
         HIST_IDX_PK_GT, HIST_IDX_PK_LT,
-        100000.0, 100000, 100.0, 100, 1000.0, 1000);
+        100000.0, 100000, 100.0, 100, 1000.0, 1000, 0);
   }else{
     int nPkArg = 1;
     Table *pTab = sqlite3FindTable(vt->db, vt->zTableName, "main");
@@ -364,35 +256,11 @@ static int htFilter(sqlite3_vtab_cursor *cur,
   memset(&startHash, 0, sizeof(startHash));
   c->singleCommit = 0;
 
-  c->idxNum = idxNum;
-  if( (idxNum & HIST_IDX_PK_EQ) && v->cols.iPkCol<0 && v->cols.nPk>0 ){
-    int iPk;
-    if( argc<v->cols.nPk ){
-      emptyPk = 1;
-    }else{
-      for(iPk=0; iPk<v->cols.nPk; iPk++){
-        if( sqlite3_value_type(argv[iPk])==SQLITE_NULL ){
-          emptyPk = 1;
-          break;
-        }
-      }
-    }
-    iArg = v->cols.nPk;
-  }else{
-    doltlitePkRangeFromArgs(idxNum,
-        HIST_IDX_PK_EQ, HIST_IDX_PK_GE, HIST_IDX_PK_LE,
-        HIST_IDX_PK_GT, HIST_IDX_PK_LT,
-        argc, argv, &c->pkRange);
-    if( c->pkRange.isEmpty ) emptyPk = 1;
-    if( idxNum & HIST_IDX_PK_EQ ){
-      iArg = 1;
-    }else{
-      if( idxNum & HIST_IDX_PK_GE ) iArg++;
-      if( idxNum & HIST_IDX_PK_GT ) iArg++;
-      if( idxNum & HIST_IDX_PK_LE ) iArg++;
-      if( idxNum & HIST_IDX_PK_LT ) iArg++;
-    }
-  }
+  rc = doltliteVtabParsePkArgs(&c->pk, v, idxNum,
+      HIST_IDX_PK_EQ, HIST_IDX_PK_GE, HIST_IDX_PK_LE,
+      HIST_IDX_PK_GT, HIST_IDX_PK_LT,
+      argc, argv, 0, &iArg, &emptyPk);
+  if( rc!=SQLITE_OK ) return rc;
   if( idxNum & HIST_IDX_COMMIT_EQ ){
     const char *zHash = 0;
     if( iArg<argc ){
@@ -415,28 +283,17 @@ static int htFilter(sqlite3_vtab_cursor *cur,
   if( idxNum & HIST_IDX_START_REF ){
     const char *zRef;
     if( iArg>=argc ) return SQLITE_OK;
-    if( sqlite3_value_type(argv[iArg])==SQLITE_NULL ){
-      sqlite3_free(cur->pVtab->zErrMsg);
-      cur->pVtab->zErrMsg = sqlite3_mprintf(
-          "dolt_history_%s: invalid argument: NULL", v->zTableName);
-      return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-    }
-    zRef = (const char*)sqlite3_value_text(argv[iArg]);
-    if( !zRef ) return SQLITE_NOMEM;
-    if( doltliteValueHasNul(argv[iArg]) ){
-      sqlite3_free(cur->pVtab->zErrMsg);
-      cur->pVtab->zErrMsg = sqlite3_mprintf(
-          "dolt_history_%s: invalid argument: contains a NUL byte",
-          v->zTableName);
-      return cur->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-    }
+    rc = doltliteVtabArgText2(cur->pVtab, argv[iArg],
+                              "dolt_history_", v->zTableName, &zRef);
+    if( rc!=SQLITE_OK ) return rc;
     rc = doltliteResolveRef(v->db, zRef, &head);
     if( rc==SQLITE_NOTFOUND ){
-      sqlite3_free(cur->pVtab->zErrMsg);
-      cur->pVtab->zErrMsg = sqlite3_mprintf("ref not found: %s", zRef);
-      return SQLITE_ERROR;
+      return doltliteVtabSetNotFoundError(
+          cur->pVtab, v->db, rc, "ref not found: %s", zRef);
     }
-    if( rc!=SQLITE_OK ) return rc;
+    if( rc!=SQLITE_OK ){
+      return doltliteVtabMapChunkSourceError(cur->pVtab, v->db, rc, rc);
+    }
   }else{
     doltliteGetSessionHead(v->db, &head);
     if( prollyHashIsEmpty(&head) ) return SQLITE_OK;
@@ -454,7 +311,7 @@ static int htFilter(sqlite3_vtab_cursor *cur,
   if( (idxNum & HIST_IDX_PK_EQ) && v->cols.iPkCol<0 && v->cols.nPk>0 ){
     rc = doltliteSortKeyFromPkValues(v->db, v->zTableName,
                                      v->cols.nPk, argv,
-                                     &c->pPkBlob, &c->nPkBlob);
+                                     &c->pk.pPkBlob, &c->pk.nPkBlob);
     if( rc!=SQLITE_OK ) return rc;
   }
 

@@ -27,6 +27,7 @@ set help {Usage: tclsh mksqlite3c.tcl <options>
    --nostatic     => Do not generate with compile-time modifiable linkage.
    --linemacros=?  => Emit #line directives into output or not. (? = 1 or 0)
    --useapicall   => Prepend functions with SQLITE_APICALL or SQLITE_CDECL.
+   --source-offsets => Write source line origins for coverage reports.
    --srcdir $SRC  => Specify the directory containing constituent sources.
    --help         => See this.
  The value setting options default to --linemacros=1 and '--srcdir tsrc' .
@@ -39,6 +40,7 @@ set help {Usage: tclsh mksqlite3c.tcl <options>
 
 set addstatic 1
 set linemacros 0
+set source_offsets 0
 set useapicall 0
 set enable_recover 0
 set doltlite 0
@@ -72,6 +74,8 @@ for {set i 0} {$i<[llength $argv]} {incr i} {
   } elseif {[regexp {^-?-linemacros(?:=([01]))?$} $x ma ulm]} {
     if {$ulm == ""} {set ulm 1}
     set linemacros $ulm
+  } elseif {[regexp {^-?-source-offsets$} $x]} {
+    set source_offsets 1
   } elseif {[regexp {^-?-useapicall$} $x]} {
     set useapicall 1
   } elseif {[regexp {^-?-srcdir$} $x]} {
@@ -113,7 +117,13 @@ set tmpfname "$fname.tmp-[pid]-[clock clicks]"
 set out [open $tmpfname {WRONLY CREAT EXCL}]
 # Force the output to use unix line endings, even on Windows.
 fconfigure $out -translation binary
+set offset_out {}
 try {
+if {$source_offsets} {
+  # Jim Tcl reports only flushed bytes in tell.
+  fconfigure $out -buffering none
+  set offset_out [open "$tmpfname.offsets" {WRONLY CREAT EXCL}]
+}
 set today [clock format [clock seconds] -format "%Y-%m-%d %H:%M:%S UTC" -gmt 1]
 puts $out [subst \
 {/******************************************************************************
@@ -278,12 +288,12 @@ if {$doltlite} {
     prolly_cache.h prolly_check.h prolly_chunk_walk.h prolly_chunker.h prolly_cursor.h
     prolly_diff.h prolly_encoding.h prolly_hash.h prolly_hashset.h prolly_mutate.h
     prolly_mutmap.h prolly_node.h prolly_record.h prolly_stats.h prolly_three_way_diff.h
-    prolly_three_way_merge.h prolly_xxhash.h prolly_btree_int.h
-    doltlite_ancestor.h doltlite_catalog_types.h doltlite_commit.h
-    doltlite_constraint_violations.h doltlite_ignore.h doltlite_internal.h
-    doltlite_branch_int.h doltlite_merge_int.h doltlite_merge_constraints_int.h
-    doltlite_name_index.h doltlite_parse.h
-    doltlite_record.h doltlite_remote.h doltlite_vtab_util.h
+    prolly_three_way_merge.h prolly_xxhash.h prolly_btree_bridge.h prolly_btree_int.h
+    doltlite_add_int.h doltlite_ancestor.h doltlite_catalog_types.h doltlite_checkout_int.h doltlite_cmd.h doltlite_commit.h
+    doltlite_conflicts_int.h doltlite_constraint_violations.h doltlite_diff_vtab.h doltlite_export_int.h doltlite_framed.h doltlite_gc_int.h doltlite_ignore.h doltlite_internal.h doltlite_register.h doltlite_test_hooks.h
+    doltlite_branch_int.h doltlite_merge_api.h doltlite_merge_int.h doltlite_merge_ddl_int.h doltlite_merge_constraints_int.h
+    doltlite_patch_int.h doltlite_rebase_int.h doltlite_name_index.h doltlite_parse.h doltlite_stmt_cache.h
+    doltlite_record.h doltlite_json.h doltlite_remote.h doltlite_remote_int.h doltlite_remote_sql_int.h doltlite_http_wire.h doltlite_vtab_util.h
     doltlite_creds.h doltlite_mbedtls_config.h doltlite_net.h doltlite_tls.h
   } {
     set available_hdr($hdr) 1
@@ -352,7 +362,9 @@ proc section_comment {text} {
 proc copy_file {filename} {
   global seen_hdr available_hdr available_hdr_path varonly_hdr cdecllist out
   global addstatic linemacros useapicall srcdir skipstructs skipfns
-  global doltlite_external_remotes doltlite_extern_names
+  global doltlite_external_remotes doltlite_extern_names offset_out
+  set map_lines [expr {$offset_out ne "" && [file dirname $filename] eq $srcdir
+                       && [file extension $filename] eq ".c"}]
   set ln 0
   set tail [file tail $filename]
   section_comment "Begin file $tail"
@@ -367,6 +379,7 @@ proc copy_file {filename} {
   while {![eof $in]} {
     set line [string trimright [gets $in]]
     incr ln
+    if {$map_lines} {set offset [tell $out]}
     # doltlite: when re-inlining a header for the orig-prefixed storage block,
     # skip top-level aggregate definitions (struct/union/enum {...};) — they are
     # already defined by the earlier unprefixed inline and would redefine here.
@@ -375,6 +388,7 @@ proc copy_file {filename} {
       set depth [expr {[regexp -all {\{} $line] - [regexp -all {\}} $line]}]
       while {$depth>0 && ![eof $in]} {
         set sl [string trimright [gets $in]]
+        incr ln
         incr depth [expr {[regexp -all {\{} $sl] - [regexp -all {\}} $sl]}]
       }
       continue
@@ -390,6 +404,7 @@ proc copy_file {filename} {
       if {$hit} {
         while {![string match {*;*} $line] && ![eof $in]} {
           set line [string trimright [gets $in]]
+          incr ln
         }
         continue
       }
@@ -415,6 +430,7 @@ proc copy_file {filename} {
       }
       if {[info exists available_hdr($hdr)]} {
         if {$available_hdr($hdr)} {
+          set offset -1
           set available_hdr($hdr) 0
           section_comment "Include $hdr in the middle of $tail"
           if {[info exists available_hdr_path($hdr)]} {
@@ -440,6 +456,9 @@ proc copy_file {filename} {
           # begin/end markers with the harmless substring "**".
           puts $out "/* [string map [list /* ** */ **] $line] */"
         }
+      } elseif {$hdr eq "arm_neon.h"} {
+        # SIMD consumers use independent feature guards.
+        puts $out $line
       } elseif {![info exists seen_hdr($hdr)]} {
         if {![regexp {/\*\s+amalgamator:\s+dontcache\s+\*/} $line]} {
           set seen_hdr($hdr) 1
@@ -526,6 +545,9 @@ proc copy_file {filename} {
       }
     } else {
       puts $out $line
+    }
+    if {$map_lines && $offset >= 0 && [tell $out] > $offset} {
+      puts $offset_out "$offset\t$tail\t$ln"
     }
   }
   close $in
@@ -896,7 +918,6 @@ proc emit_doltlite_engine_block {} {
   puts $out "#pragma GCC diagnostic push"
   puts $out "#pragma GCC diagnostic ignored \"-Wdeclaration-after-statement\""
   puts $out "#endif"
-  unset -nocomplain seen_hdr(arm_neon.h)
   foreach f [lsort [glob -nocomplain $srcdir/ed25519/*.c]] {
     set renames {}
     if {[file tail $f] eq "ge.c"} {
@@ -1000,36 +1021,43 @@ proc emit_doltlite_engine_block {} {
   set doltlite_emitted {
     prolly_hash.c prolly_xxhash.c blake3.c blake3_portable.c blake3_dispatch.c
     prolly_hashset.c prolly_node.c prolly_cache.c
-    chunk_store.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
+    chunk_store.c chunk_store_io.c chunk_store_copy.c chunk_store_lock.c chunk_store_replace.c chunk_store_refs_api.c chunk_store_commit.c chunk_wal.c chunk_refs.c chunk_index.c chunk_index_spool.c chunk_staging.c chunk_file.c
     prolly_cursor.c prolly_mutmap.c prolly_chunker.c prolly_mutate.c prolly_check.c
     prolly_diff.c prolly_three_way_diff.c prolly_three_way_merge.c
-    prolly_btree.c prolly_btree_catalog.c prolly_btree_cursor.c
+    prolly_btree.c prolly_btree_open.c prolly_btree_check.c
+    prolly_btree_catalog.c prolly_btree_catalog_serialize.c
+    prolly_btree_catalog_stage.c prolly_btree_cursor.c
     prolly_btree_cursor_seek.c
     prolly_btree_cursor_payload.c
     prolly_btree_cursor_count.c
-    prolly_btree_mutation.c prolly_btree_orig.c prolly_btree_state.c
-    prolly_btree_txn.c pager_shim.c sortkey.c doltlite_chunk_source.c
+    prolly_btree_scan.c
+    prolly_btree_mutation.c prolly_btree_row.c prolly_btree_orig.c prolly_btree_state.c
+    prolly_btree_session.c
+    prolly_btree_txn.c prolly_btree_savepoint.c prolly_btree_txn_coord.c
+    pager_shim.c doltlite_backup.c sortkey.c doltlite_chunk_source.c
     doltlite_creds.c doltlite_tls.c
-    doltlite.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
-    doltlite_reset.c doltlite_merge_cmd.c doltlite_cherry_pick.c
-    doltlite_revert.c doltlite_rebase.c doltlite_config.c
+    doltlite.c doltlite_stmt_cache.c doltlite_core.c doltlite_cmd.c doltlite_add.c doltlite_clean.c doltlite_commit_cmd.c
+    doltlite_reset.c doltlite_merge_cmd.c doltlite_merge_working.c doltlite_cherry_pick.c
+    doltlite_revert.c doltlite_rebase_plan.c doltlite_rebase_replay.c doltlite_rebase.c doltlite_config.c
     doltlite_commit.c doltlite_ref.c doltlite_log.c
     doltlite_commit_ancestors.c doltlite_status.c doltlite_merge_status.c doltlite_diff.c doltlite_diff_table.c
     doltlite_workspace.c
-    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c
-    doltlite_framed.c doltlite_conflicts.c doltlite_gc.c doltlite_chunk_walk.c
-    doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch.c doltlite_dump.c
-    doltlite_schemas.c doltlite_diff_stat.c doltlite_record.c doltlite_ignore.c
+    doltlite_branch.c doltlite_branches.c doltlite_checkout.c doltlite_checkout_dot.c doltlite_tag.c doltlite_ancestor.c doltlite_merge.c doltlite_merge_pass1.c doltlite_merge_pass2.c doltlite_merge_predetect.c doltlite_merge_rebuild.c doltlite_merge_rows.c doltlite_merge_vbase.c doltlite_merge_index_key.c doltlite_merge_generated.c doltlite_merge_schema.c doltlite_merge_ddl_parse.c doltlite_merge_ddl_compose.c
+    doltlite_framed.c doltlite_vtab_util.c doltlite_conflicts.c doltlite_conflicts_table.c doltlite_conflicts_resolve.c doltlite_gc.c doltlite_vacuum_into.c doltlite_chunk_walk.c
+    doltlite_history.c doltlite_at.c doltlite_blame.c doltlite_schema_diff.c doltlite_patch_schema.c doltlite_patch.c doltlite_dump.c
+    doltlite_schemas.c doltlite_diff_stat.c doltlite_json.c doltlite_json_emit.c doltlite_json_diff.c doltlite_json_merge.c doltlite_record.c doltlite_ignore.c
     doltlite_docs.c
     doltlite_nonlocal.c
     doltlite_engine_stats.c
     doltlite_tests.c
-    doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c doltlite_merge_constraints_notnull.c doltlite_merge_constraints_strict.c
-    doltlite_dbpage.c doltlite_remote.c doltlite_remote_sql.c
-    doltlite_http_remote.c
+    doltlite_hashof.c doltlite_constraint_violations.c doltlite_verify_constraints.c doltlite_merge_constraints.c doltlite_merge_constraints_unique.c doltlite_merge_constraints_check.c doltlite_merge_constraints_fk.c
+    doltlite_dbpage.c doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c
+    doltlite_remote_sync_sql.c doltlite_creds_sql.c
+    doltlite_http_wire.c doltlite_http_remote.c
   }
   set doltlite_remote_sources {
-    doltlite_remote.c doltlite_remote_sql.c doltlite_http_remote.c
+    doltlite_remote.c doltlite_remote_ops.c doltlite_remote_sql.c doltlite_remote_sync_sql.c
+    doltlite_creds_sql.c doltlite_http_wire.c doltlite_http_remote.c
   }
   foreach f $doltlite_emitted {
     if {$f in {doltlite_creds.c doltlite_tls.c}} continue
@@ -1244,9 +1272,15 @@ puts $out \
 
 close $out
 set out {}
+if {$offset_out ne ""} {
+  close $offset_out
+  set offset_out {}
+  file rename -force "$tmpfname.offsets" "$fname.offsets"
+}
 file rename -force $tmpfname $fname
 } on error {msg opts} {
   if {$out ne ""} { catch {close $out} }
-  catch {file delete -force $tmpfname}
+  if {$offset_out ne ""} { catch {close $offset_out} }
+  catch {file delete -force $tmpfname "$tmpfname.offsets"}
   return -options $opts $msg
 }

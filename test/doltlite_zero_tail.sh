@@ -11,7 +11,7 @@ echo "=== Zero-filled tail ==="
 echo ""
 
 ROOT="$(pwd)/$(mktemp -d ./.doltlite-zero-tail.XXXXXX)"
-trap 'rm -rf "$ROOT"' EXIT
+dltest_on_exit 'rm -rf "$ROOT"'
 DB="$ROOT/t.db"
 REAL="${DLTEST_REAL_DOLTLITE:-$DOLTLITE}"
 TAIL=524288
@@ -163,5 +163,33 @@ if [ -z "${LLVM_PROFILE_FILE:-}" ] && ( ulimit -f 512 ) 2>/dev/null; then
 ok" "$DB"
   done
 fi
+
+# Consecutive refills stay bounded to CS_ZERO_TAIL_BYTES (1 MiB) so medium
+# autocommit bursts do not pay for a 4 MiB zero-fill + fsync on close.
+seed
+big_inserts() {
+  local i
+  for i in $(seq "$1" "$2"); do echo "INSERT INTO t VALUES($i, hex(randomblob(24000)));"; done
+}
+out=$( { big_inserts 1 115
+         echo ".shell sh $ROOT/size.sh"
+         echo ".shell sh $ROOT/peer.sh 'SELECT count(*) FROM t'"
+       } | "$DOLTLITE" "$DB" 2>&1 )
+during=$(printf '%s\n' "$out" | sed -n 1p)
+peer_cnt=$(printf '%s\n' "$out" | sed -n 2p)
+closed=$(size)
+dltest_assert_equal "multi_refill_tail_peer_reads" "$peer_cnt" "116"
+dltest_assert_int_in "multi_refill_tail_bounded_1mib" "$((during - closed))" 1 1048576
+run_test "multi_refill_tail_after_close" "SELECT count(*) FROM t; PRAGMA integrity_check;" "116
+ok" "$DB"
+
+# Foreign 4 MiB zero tail (matching CS_ZERO_TAIL_MAX_BYTES) is still recognized and reclaimed.
+seed
+base=$(size)
+dd if=/dev/zero bs=65536 count=64 2>/dev/null >>"$DB"
+run_test "foreign_4mib_zero_tail_reads" "SELECT count(*) FROM t; PRAGMA integrity_check;" "1
+ok" "$DB"
+run_test "foreign_4mib_zero_tail_writes" "INSERT INTO t VALUES(1,'one'); SELECT count(*) FROM t;" "2" "$DB"
+dltest_assert_int_in "foreign_4mib_zero_tail_reclaimed" "$(size)" "$base" $((base+TAIL))
 
 dltest_finish

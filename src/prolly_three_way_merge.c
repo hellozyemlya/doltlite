@@ -35,8 +35,8 @@ static int fmEmitSubtreeRows(
   int expectedLevel,
   int depth
 ){
-  u8 *pData = 0;
-  ProllyNode node;
+  ProllyCacheEntry *pEntry = 0;
+  const ProllyNode *pNode;
   int rc;
   int i;
 
@@ -44,33 +44,40 @@ static int fmEmitSubtreeRows(
     return SQLITE_CORRUPT;
   }
 
-  rc = prollyFetchNode(fm->pStore, pSubtreeRoot, &node, &pData);
+  rc = prollyLoadNode(fm->pStore, fm->pCache, pSubtreeRoot, &pEntry);
   if( rc != SQLITE_OK ) return rc;
+  pNode = &pEntry->node;
 
-  if( (int)node.level != expectedLevel
-   || (node.flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS) ){
-    sqlite3_free(pData);
+  if( (int)pNode->level != expectedLevel
+   || (pNode->flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS) ){
+    prollyCacheRelease(fm->pCache, pEntry);
     return SQLITE_CORRUPT;
   }
 
-  if( node.level == 0 ){
-    for( i = 0; i < (int)node.nItems; i++ ){
+  if( pNode->level == 0 ){
+    for( i = 0; i < (int)pNode->nItems; i++ ){
       const u8 *pKey, *pVal;
       int nKey, nVal;
-      prollyNodeKey(&node, i, &pKey, &nKey);
-      prollyNodeValue(&node, i, &pVal, &nVal);
+      prollyNodeKey(pNode, i, &pKey, &nKey);
+      prollyNodeValue(pNode, i, &pVal, &nVal);
       rc = prollyChunkerAdd(pCh, pKey, nKey, pVal, nVal);
-      if( rc != SQLITE_OK ){ sqlite3_free(pData); return rc; }
+      if( rc != SQLITE_OK ){
+        prollyCacheRelease(fm->pCache, pEntry);
+        return rc;
+      }
     }
   }else{
-    for( i = 0; i < (int)node.nItems; i++ ){
+    for( i = 0; i < (int)pNode->nItems; i++ ){
       ProllyHash childHash;
-      prollyNodeChildHash(&node, i, &childHash);
-      rc = fmEmitSubtreeRows(fm, pCh, &childHash, (int)node.level - 1, depth + 1);
-      if( rc != SQLITE_OK ){ sqlite3_free(pData); return rc; }
+      prollyNodeChildHash(pNode, i, &childHash);
+      rc = fmEmitSubtreeRows(fm, pCh, &childHash, (int)pNode->level - 1, depth + 1);
+      if( rc != SQLITE_OK ){
+        prollyCacheRelease(fm->pCache, pEntry);
+        return rc;
+      }
     }
   }
-  sqlite3_free(pData);
+  prollyCacheRelease(fm->pCache, pEntry);
   return SQLITE_OK;
 }
 
@@ -161,23 +168,29 @@ static void fmKeyFromCursor(u8 flags, ProllyCursor *pC, FmKey *pK){
 static void fmSelectMinKey(u8 flags, FmKey *pA, FmKey *pO, FmKey *pT, FmKey *pMin){
   FmKey *aSide[3];
   int minSide = -1;
+  int eqMask = 0;
   int s;
   aSide[0] = pA; aSide[1] = pO; aSide[2] = pT;
   for( s = 0; s < 3; s++ ){
     if( !aSide[s]->has ) continue;
-    if( minSide < 0
-     || prollyCompareKeys(flags, aSide[s]->p, aSide[s]->n, aSide[s]->i,
-                          aSide[minSide]->p, aSide[minSide]->n, aSide[minSide]->i) < 0 ){
+    if( minSide < 0 ){
       minSide = s;
+      eqMask = 1 << s;
+    }else{
+      int cmp = prollyCompareKeys(flags, aSide[s]->p, aSide[s]->n, aSide[s]->i,
+                                  aSide[minSide]->p, aSide[minSide]->n, aSide[minSide]->i);
+      if( cmp < 0 ){
+        minSide = s;
+        eqMask = 1 << s;
+      }else if( cmp == 0 ){
+        eqMask |= 1 << s;
+      }
     }
   }
   *pMin = *aSide[minSide];
-  for( s = 0; s < 3; s++ ){
-    if( aSide[s]->has ){
-      aSide[s]->has = prollyCompareKeys(flags, aSide[s]->p, aSide[s]->n, aSide[s]->i,
-                                        pMin->p, pMin->n, pMin->i) == 0;
-    }
-  }
+  pA->has = (eqMask & 1) != 0;
+  pO->has = (eqMask & 2) != 0;
+  pT->has = (eqMask & 4) != 0;
 }
 
 static int fmMergeLeaves(
@@ -255,6 +268,25 @@ static int fmCursorMerge(
   return SQLITE_OK;
 }
 
+static int fmSeekCursorAfter(
+  FmCtx *fm,
+  ProllyCursor *pCur,
+  const u8 *pSeekKey, int nSeekKey, i64 iSeekKey
+){
+  int res = 0;
+  int rc;
+  if( pSeekKey == 0 ){
+    return prollyCursorFirst(pCur, &res);
+  }
+  rc = (fm->flags & PROLLY_NODE_INTKEY)
+       ? prollyCursorSeekInt(pCur, iSeekKey, &res)
+       : prollyCursorSeekBlob(pCur, pSeekKey, nSeekKey, &res);
+  if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(pCur) ){
+    rc = prollyCursorNext(pCur);
+  }
+  return rc;
+}
+
 static int fmCursorRecover(
   FmCtx *fm, ProllyChunker *pCh,
   const ProllyHash *pAncH,
@@ -262,64 +294,25 @@ static int fmCursorRecover(
   const ProllyHash *pTheirsH,
   const u8 *pSeekKey, int nSeekKey, i64 iSeekKey
 ){
-  ProllyCursor curA, curO, curT;
-  int initA = 0, initO = 0, initT = 0;
-  int rc;
-  int res;
+  ProllyCursor aCur[3];
+  const ProllyHash *aHash[3];
+  int i, rc = SQLITE_OK;
 
-  prollyCursorInit(&curA, fm->pStore, fm->pCache, pAncH, fm->flags); initA = 1;
-  prollyCursorInit(&curO, fm->pStore, fm->pCache, pOursH, fm->flags); initO = 1;
-  prollyCursorInit(&curT, fm->pStore, fm->pCache, pTheirsH, fm->flags); initT = 1;
-
-  if( pSeekKey == 0 ){
-    rc = prollyCursorFirst(&curA, &res);
-    if( rc == SQLITE_OK ) rc = prollyCursorFirst(&curO, &res);
-    if( rc == SQLITE_OK ) rc = prollyCursorFirst(&curT, &res);
-  }else{
-    if( fm->flags & PROLLY_NODE_INTKEY ){
-      rc = prollyCursorSeekInt(&curA, iSeekKey, &res);
-      if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(&curA) ){
-        rc = prollyCursorNext(&curA);
-      }
-      if( rc == SQLITE_OK ){
-        rc = prollyCursorSeekInt(&curO, iSeekKey, &res);
-        if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(&curO) ){
-          rc = prollyCursorNext(&curO);
-        }
-      }
-      if( rc == SQLITE_OK ){
-        rc = prollyCursorSeekInt(&curT, iSeekKey, &res);
-        if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(&curT) ){
-          rc = prollyCursorNext(&curT);
-        }
-      }
-    }else{
-      rc = prollyCursorSeekBlob(&curA, pSeekKey, nSeekKey, &res);
-      if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(&curA) ){
-        rc = prollyCursorNext(&curA);
-      }
-      if( rc == SQLITE_OK ){
-        rc = prollyCursorSeekBlob(&curO, pSeekKey, nSeekKey, &res);
-        if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(&curO) ){
-          rc = prollyCursorNext(&curO);
-        }
-      }
-      if( rc == SQLITE_OK ){
-        rc = prollyCursorSeekBlob(&curT, pSeekKey, nSeekKey, &res);
-        if( rc == SQLITE_OK && res <= 0 && prollyCursorIsValid(&curT) ){
-          rc = prollyCursorNext(&curT);
-        }
-      }
-    }
+  aHash[0] = pAncH;
+  aHash[1] = pOursH;
+  aHash[2] = pTheirsH;
+  for(i = 0; i < 3; i++){
+    prollyCursorInit(&aCur[i], fm->pStore, fm->pCache, aHash[i], fm->flags);
   }
-
+  for(i = 0; i < 3 && rc == SQLITE_OK; i++){
+    rc = fmSeekCursorAfter(fm, &aCur[i], pSeekKey, nSeekKey, iSeekKey);
+  }
   if( rc == SQLITE_OK ){
-    rc = fmCursorMerge(fm, pCh, &curA, &curO, &curT);
+    rc = fmCursorMerge(fm, pCh, &aCur[0], &aCur[1], &aCur[2]);
   }
-
-  if( initA ) prollyCursorClose(&curA);
-  if( initO ) prollyCursorClose(&curO);
-  if( initT ) prollyCursorClose(&curT);
+  for(i = 0; i < 3; i++){
+    prollyCursorClose(&aCur[i]);
+  }
   return rc;
 }
 
@@ -385,8 +378,8 @@ static int fmEmitChild(
   const ProllyHash *pTheirs
 ){
   const ProllyHash *pSplice = 0;
-  u8 *pAncData = 0, *pOursData = 0, *pTheirsData = 0;
-  ProllyNode ancNode, oursNode, theirsNode;
+  ProllyCacheEntry *pAncEntry = 0, *pOursEntry = 0, *pTheirsEntry = 0;
+  ProllyNode *pAncNode, *pOursNode, *pTheirsNode;
   int rc;
 
   if( depth >= PROLLY_CURSOR_MAX_DEPTH ){
@@ -420,34 +413,38 @@ static int fmEmitChild(
     return fmEmitSubtreeRows(fm, pCh, pSplice, parentLevel - 1, depth);
   }
 
-  rc = prollyFetchNode(fm->pStore, pAnc, &ancNode, &pAncData);
+  rc = prollyLoadNode(fm->pStore, fm->pCache, pAnc, &pAncEntry);
   if( rc != SQLITE_OK ) goto done;
-  rc = prollyFetchNode(fm->pStore, pOurs, &oursNode, &pOursData);
+  rc = prollyLoadNode(fm->pStore, fm->pCache, pOurs, &pOursEntry);
   if( rc != SQLITE_OK ) goto done;
-  rc = prollyFetchNode(fm->pStore, pTheirs, &theirsNode, &pTheirsData);
+  rc = prollyLoadNode(fm->pStore, fm->pCache, pTheirs, &pTheirsEntry);
   if( rc != SQLITE_OK ) goto done;
 
-  if( (int)ancNode.level != parentLevel - 1
-   || (int)oursNode.level != parentLevel - 1
-   || (int)theirsNode.level != parentLevel - 1
-   || (ancNode.flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS)
-   || (oursNode.flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS)
-   || (theirsNode.flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS) ){
+  pAncNode = &pAncEntry->node;
+  pOursNode = &pOursEntry->node;
+  pTheirsNode = &pTheirsEntry->node;
+
+  if( (int)pAncNode->level != parentLevel - 1
+   || (int)pOursNode->level != parentLevel - 1
+   || (int)pTheirsNode->level != parentLevel - 1
+   || (pAncNode->flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS)
+   || (pOursNode->flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS)
+   || (pTheirsNode->flags & FM_KEY_FLAGS) != (fm->flags & FM_KEY_FLAGS) ){
     rc = SQLITE_CORRUPT;
     goto done;
   }
 
-  if( ancNode.level == 0 ){
-    rc = fmMergeLeaves(fm, pCh, &ancNode, &oursNode, &theirsNode);
+  if( pAncNode->level == 0 ){
+    rc = fmMergeLeaves(fm, pCh, pAncNode, pOursNode, pTheirsNode);
   }else{
-    rc = fmWalkInterior(fm, pCh, &ancNode, &oursNode, &theirsNode,
+    rc = fmWalkInterior(fm, pCh, pAncNode, pOursNode, pTheirsNode,
                          pAnc, pOurs, pTheirs, depth);
   }
 
 done:
-  sqlite3_free(pAncData);
-  sqlite3_free(pOursData);
-  sqlite3_free(pTheirsData);
+  if( pAncEntry ) prollyCacheRelease(fm->pCache, pAncEntry);
+  if( pOursEntry ) prollyCacheRelease(fm->pCache, pOursEntry);
+  if( pTheirsEntry ) prollyCacheRelease(fm->pCache, pTheirsEntry);
   return rc;
 }
 
@@ -463,8 +460,9 @@ int prollyThreeWayMergeFast(
 ){
   FmCtx fm;
   ProllyChunker chunker;
-  u8 *pAncData = 0, *pOursData = 0, *pTheirsData = 0;
-  ProllyNode ancNode, oursNode, theirsNode;
+  ProllyCacheEntry *pAncEntry = 0, *pOursEntry = 0, *pTheirsEntry = 0;
+  ProllyNode *pAncNode, *pOursNode, *pTheirsNode;
+  int chunkerInit = 0;
   int rc = SQLITE_OK;
 
   *pHandled = 0;
@@ -491,28 +489,30 @@ int prollyThreeWayMergeFast(
     return SQLITE_OK;
   }
 
-  rc = prollyFetchNode(pStore, pAncRoot, &ancNode, &pAncData);
-  if( rc != SQLITE_OK ) return rc;
-  rc = prollyFetchNode(pStore, pOursRoot, &oursNode, &pOursData);
-  if( rc != SQLITE_OK ){ sqlite3_free(pAncData); return rc; }
-  rc = prollyFetchNode(pStore, pTheirsRoot, &theirsNode, &pTheirsData);
-  if( rc != SQLITE_OK ){ sqlite3_free(pAncData); sqlite3_free(pOursData); return rc; }
+  rc = prollyLoadNode(pStore, pCache, pAncRoot, &pAncEntry);
+  if( rc != SQLITE_OK ) goto done;
+  rc = prollyLoadNode(pStore, pCache, pOursRoot, &pOursEntry);
+  if( rc != SQLITE_OK ) goto done;
+  rc = prollyLoadNode(pStore, pCache, pTheirsRoot, &pTheirsEntry);
+  if( rc != SQLITE_OK ) goto done;
 
-  if( (int)ancNode.level >= PROLLY_CURSOR_MAX_DEPTH
-   || (int)oursNode.level >= PROLLY_CURSOR_MAX_DEPTH
-   || (int)theirsNode.level >= PROLLY_CURSOR_MAX_DEPTH ){
-    sqlite3_free(pAncData); sqlite3_free(pOursData); sqlite3_free(pTheirsData);
-    return SQLITE_CORRUPT;
+  pAncNode = &pAncEntry->node;
+  pOursNode = &pOursEntry->node;
+  pTheirsNode = &pTheirsEntry->node;
+
+  if( (int)pAncNode->level >= PROLLY_CURSOR_MAX_DEPTH
+   || (int)pOursNode->level >= PROLLY_CURSOR_MAX_DEPTH
+   || (int)pTheirsNode->level >= PROLLY_CURSOR_MAX_DEPTH ){
+    rc = SQLITE_CORRUPT;
+    goto done;
   }
-  if( oursNode.level != ancNode.level || theirsNode.level != ancNode.level ){
-    sqlite3_free(pAncData); sqlite3_free(pOursData); sqlite3_free(pTheirsData);
-    return SQLITE_OK;
+  if( pOursNode->level != pAncNode->level || pTheirsNode->level != pAncNode->level ){
+    goto done;
   }
-  if( ((oursNode.flags ^ ancNode.flags) & PROLLY_NODE_INTKEY)!=0
-   || ((theirsNode.flags ^ ancNode.flags) & PROLLY_NODE_INTKEY)!=0
-   || ((oursNode.flags ^ flags) & PROLLY_NODE_INTKEY)!=0 ){
-    sqlite3_free(pAncData); sqlite3_free(pOursData); sqlite3_free(pTheirsData);
-    return SQLITE_OK;
+  if( ((pOursNode->flags ^ pAncNode->flags) & PROLLY_NODE_INTKEY)!=0
+   || ((pTheirsNode->flags ^ pAncNode->flags) & PROLLY_NODE_INTKEY)!=0
+   || ((pOursNode->flags ^ flags) & PROLLY_NODE_INTKEY)!=0 ){
+    goto done;
   }
 
   fm.pStore = pStore;
@@ -520,33 +520,15 @@ int prollyThreeWayMergeFast(
   fm.flags = flags;
 
   rc = prollyChunkerInit(&chunker, pStore, flags);
-  if( rc != SQLITE_OK ){
-    sqlite3_free(pAncData); sqlite3_free(pOursData); sqlite3_free(pTheirsData);
-    return rc;
+  if( rc != SQLITE_OK ) goto done;
+  chunkerInit = 1;
+
+  if( pAncNode->level == 0 ){
+    rc = fmMergeLeaves(&fm, &chunker, pAncNode, pOursNode, pTheirsNode);
+  }else{
+    rc = fmWalkInterior(&fm, &chunker, pAncNode, pOursNode, pTheirsNode,
+                        pAncRoot, pOursRoot, pTheirsRoot, 0);
   }
-
-  if( ancNode.level == 0 ){
-    rc = fmMergeLeaves(&fm, &chunker, &ancNode, &oursNode, &theirsNode);
-    sqlite3_free(pAncData); sqlite3_free(pOursData); sqlite3_free(pTheirsData);
-    if( rc == SQLITE_OK ){
-      rc = prollyChunkerFinish(&chunker);
-      if( rc == SQLITE_OK ){
-        prollyChunkerGetRoot(&chunker, pMergedRoot);
-        *pHandled = 1;
-      }
-    }else if( rc == FM_FALLBACK ){
-      rc = SQLITE_OK;
-    }
-    prollyChunkerFree(&chunker);
-    return rc;
-  }
-
-  rc = fmWalkInterior(&fm, &chunker, &ancNode, &oursNode, &theirsNode,
-                       pAncRoot, pOursRoot, pTheirsRoot, 0);
-
-  sqlite3_free(pAncData);
-  sqlite3_free(pOursData);
-  sqlite3_free(pTheirsData);
 
   if( rc == SQLITE_OK ){
     rc = prollyChunkerFinish(&chunker);
@@ -557,7 +539,12 @@ int prollyThreeWayMergeFast(
   }else if( rc == FM_FALLBACK ){
     rc = SQLITE_OK;
   }
-  prollyChunkerFree(&chunker);
+
+done:
+  if( chunkerInit ) prollyChunkerFree(&chunker);
+  if( pAncEntry ) prollyCacheRelease(pCache, pAncEntry);
+  if( pOursEntry ) prollyCacheRelease(pCache, pOursEntry);
+  if( pTheirsEntry ) prollyCacheRelease(pCache, pTheirsEntry);
   return rc;
 }
 

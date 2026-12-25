@@ -2,151 +2,108 @@
 
 #include "prolly_btree_int.h"
 
-int btreeParseWorkingSetBlob(
+static int wsExtractFixedStr(const u8 *pSrc, char **pzOut){
+  const char *src = (const char*)pSrc;
+  int n = 0;
+  char *z;
+  *pzOut = 0;
+  while( n < WS_REBASE_BRANCH_LEN && src[n] ) n++;
+  if( n == 0 ) return SQLITE_OK;
+  z = sqlite3_malloc(n + 1);
+  if( !z ) return SQLITE_NOMEM;
+  memcpy(z, src, n);
+  z[n] = 0;
+  *pzOut = z;
+  return SQLITE_OK;
+}
+
+int btreeParseWorkingSetState(
   const u8 *data,
   int nData,
-  ProllyHash *pWorkingCat,
-  ProllyHash *pWorkingCommit,
-  ProllyHash *pStaged,
-  u8 *pIsMerging,
-  ProllyHash *pMergeCommit,
-  ProllyHash *pConflicts,
-  u8 *pIsRebasing,
-  ProllyHash *pPreRebaseCat,
-  ProllyHash *pRebaseOnto,
-  char **pzRebaseOrigBranch,
-  char **pzRebaseReturnBranch,
-  ProllyHash *pConstraintViolations
+  int bAllocStrings,
+  BtreeBranchState *pState
 ){
   int rc;
   u8 version;
 
-  if( pWorkingCat ) memset(pWorkingCat, 0, sizeof(ProllyHash));
-  if( pWorkingCommit ) memset(pWorkingCommit, 0, sizeof(ProllyHash));
-  if( pStaged ) memset(pStaged, 0, sizeof(ProllyHash));
-  if( pIsMerging ) *pIsMerging = 0;
-  if( pMergeCommit ) memset(pMergeCommit, 0, sizeof(ProllyHash));
-  if( pConflicts ) memset(pConflicts, 0, sizeof(ProllyHash));
-  if( pIsRebasing ) *pIsRebasing = 0;
-  if( pPreRebaseCat ) memset(pPreRebaseCat, 0, sizeof(ProllyHash));
-  if( pRebaseOnto ) memset(pRebaseOnto, 0, sizeof(ProllyHash));
-  if( pzRebaseOrigBranch ) *pzRebaseOrigBranch = 0;
-  if( pzRebaseReturnBranch ) *pzRebaseReturnBranch = 0;
-  if( pConstraintViolations ) memset(pConstraintViolations, 0, sizeof(ProllyHash));
-
+  memset(pState, 0, sizeof(*pState));
   rc = chunkStoreValidateWorkingSetBlob(data, nData);
   if( rc!=SQLITE_OK ) return rc;
   version = data[0];
 
-  if( pWorkingCat ) memcpy(pWorkingCat->data, data + WS_WORKING_CAT_OFF, PROLLY_HASH_SIZE);
-  if( pWorkingCommit ) memcpy(pWorkingCommit->data, data + WS_WORKING_COMMIT_OFF, PROLLY_HASH_SIZE);
-  if( pStaged ) memcpy(pStaged->data, data + WS_STAGED_OFF, PROLLY_HASH_SIZE);
-  if( pIsMerging ) *pIsMerging = data[WS_MERGING_OFF];
-  if( pMergeCommit ) memcpy(pMergeCommit->data, data + WS_MERGE_COMMIT_OFF, PROLLY_HASH_SIZE);
-  if( pConflicts ) memcpy(pConflicts->data, data + WS_CONFLICTS_OFF, PROLLY_HASH_SIZE);
+  memcpy(pState->catalog.data, data + WS_WORKING_CAT_OFF, PROLLY_HASH_SIZE);
+  memcpy(pState->headCommit.data, data + WS_WORKING_COMMIT_OFF, PROLLY_HASH_SIZE);
+  memcpy(pState->stagedCatalog.data, data + WS_STAGED_OFF, PROLLY_HASH_SIZE);
+  pState->isMerging = data[WS_MERGING_OFF];
+  memcpy(pState->mergeCommit.data, data + WS_MERGE_COMMIT_OFF, PROLLY_HASH_SIZE);
+  memcpy(pState->conflictsCatalog.data, data + WS_CONFLICTS_OFF, PROLLY_HASH_SIZE);
 
   if( (version == WS_FORMAT_VERSION_V3
     || version == WS_FORMAT_VERSION_V4
     || version == WS_FORMAT_VERSION_V5)
    && nData >= WS_TOTAL_SIZE_V3 ){
-    if( pIsRebasing ) *pIsRebasing = data[WS_REBASING_OFF];
-    if( pPreRebaseCat ) memcpy(pPreRebaseCat->data,
-                                data + WS_PRE_REBASE_CAT_OFF, PROLLY_HASH_SIZE);
-    if( pRebaseOnto ) memcpy(pRebaseOnto->data,
-                              data + WS_REBASE_ONTO_OFF, PROLLY_HASH_SIZE);
-    if( pzRebaseOrigBranch ){
-      const char *src = (const char*)(data + WS_REBASE_BRANCH_OFF);
-      int n = 0;
-      char *z;
-      while( n < WS_REBASE_BRANCH_LEN && src[n] ) n++;
-      if( n > 0 ){
-        z = sqlite3_malloc(n + 1);
-        if( !z ) return SQLITE_NOMEM;
-        memcpy(z, src, n);
-        z[n] = 0;
-        *pzRebaseOrigBranch = z;
-      }
+    pState->isRebasing = data[WS_REBASING_OFF];
+    memcpy(pState->preRebaseCatalog.data,
+           data + WS_PRE_REBASE_CAT_OFF, PROLLY_HASH_SIZE);
+    memcpy(pState->rebaseOnto.data,
+           data + WS_REBASE_ONTO_OFF, PROLLY_HASH_SIZE);
+    if( bAllocStrings ){
+      rc = wsExtractFixedStr(data + WS_REBASE_BRANCH_OFF,
+                             &pState->zRebaseOrigBranch);
+      if( rc!=SQLITE_OK ) return rc;
     }
   }
   if( version == WS_FORMAT_VERSION_V4 && nData >= WS_TOTAL_SIZE_V4 ){
-    if( pConstraintViolations ){
-      memcpy(pConstraintViolations->data,
-             data + WS_CONSTRAINT_VIOLATIONS_OFF_V4, PROLLY_HASH_SIZE);
-    }
+    memcpy(pState->constraintViolations.data,
+           data + WS_CONSTRAINT_VIOLATIONS_OFF_V4, PROLLY_HASH_SIZE);
   }else if( version == WS_FORMAT_VERSION_V5 && nData >= WS_TOTAL_SIZE ){
-    if( pzRebaseReturnBranch ){
-      const char *src = (const char*)(data + WS_REBASE_RETURN_BRANCH_OFF);
-      int n = 0;
-      char *z;
-      while( n < WS_REBASE_BRANCH_LEN && src[n] ) n++;
-      if( n > 0 ){
-        z = sqlite3_malloc(n + 1);
-        if( !z ){
-          if( pzRebaseOrigBranch ){
-            sqlite3_free(*pzRebaseOrigBranch);
-            *pzRebaseOrigBranch = 0;
-          }
-          return SQLITE_NOMEM;
-        }
-        memcpy(z, src, n);
-        z[n] = 0;
-        *pzRebaseReturnBranch = z;
+    if( bAllocStrings ){
+      rc = wsExtractFixedStr(data + WS_REBASE_RETURN_BRANCH_OFF,
+                             &pState->zRebaseReturnBranch);
+      if( rc!=SQLITE_OK ){
+        btreeClearBranchState(pState);
+        return rc;
       }
     }
-    if( pConstraintViolations ){
-      memcpy(pConstraintViolations->data,
-             data + WS_CONSTRAINT_VIOLATIONS_OFF, PROLLY_HASH_SIZE);
-    }
+    memcpy(pState->constraintViolations.data,
+           data + WS_CONSTRAINT_VIOLATIONS_OFF, PROLLY_HASH_SIZE);
   }
   return SQLITE_OK;
 }
 
-int btreeLoadWorkingSetBlob(
+static int btreeLoadWorkingSetRaw(
   ChunkStore *cs,
   const char *zBranch,
-  ProllyHash *pWorkingCat,
-  ProllyHash *pWorkingCommit,
-  ProllyHash *pStaged,
-  u8 *pIsMerging,
-  ProllyHash *pMergeCommit,
-  ProllyHash *pConflicts,
-  u8 *pIsRebasing,
-  ProllyHash *pPreRebaseCat,
-  ProllyHash *pRebaseOnto,
-  char **pzRebaseOrigBranch,
-  char **pzRebaseReturnBranch,
-  ProllyHash *pConstraintViolations
+  u8 **ppData,
+  int *pnData
 ){
   ProllyHash wsHash;
-  u8 *data = 0;
-  int nData = 0;
   int rc;
 
   assert( cs!=0 && zBranch!=0 );
-  if( pWorkingCat ) memset(pWorkingCat, 0, sizeof(ProllyHash));
-  if( pWorkingCommit ) memset(pWorkingCommit, 0, sizeof(ProllyHash));
-  if( pStaged ) memset(pStaged, 0, sizeof(ProllyHash));
-  if( pIsMerging ) *pIsMerging = 0;
-  if( pMergeCommit ) memset(pMergeCommit, 0, sizeof(ProllyHash));
-  if( pConflicts ) memset(pConflicts, 0, sizeof(ProllyHash));
-  if( pIsRebasing ) *pIsRebasing = 0;
-  if( pPreRebaseCat ) memset(pPreRebaseCat, 0, sizeof(ProllyHash));
-  if( pRebaseOnto ) memset(pRebaseOnto, 0, sizeof(ProllyHash));
-  if( pzRebaseOrigBranch ) *pzRebaseOrigBranch = 0;
-  if( pzRebaseReturnBranch ) *pzRebaseReturnBranch = 0;
-  if( pConstraintViolations ) memset(pConstraintViolations, 0, sizeof(ProllyHash));
-
+  *ppData = 0;
+  *pnData = 0;
   rc = chunkStoreGetBranchWorkingSet(cs, zBranch, &wsHash);
   if( rc==SQLITE_NOTFOUND ) return SQLITE_EMPTY;
   if( rc!=SQLITE_OK ) return rc;
   if( prollyHashIsEmpty(&wsHash) ) return SQLITE_EMPTY;
+  return chunkStoreGet(cs, &wsHash, ppData, pnData);
+}
 
-  rc = chunkStoreGet(cs, &wsHash, &data, &nData);
+int btreeLoadWorkingSetState(
+  ChunkStore *cs,
+  const char *zBranch,
+  int bAllocStrings,
+  BtreeBranchState *pState
+){
+  u8 *data = 0;
+  int nData = 0;
+  int rc;
+
+  memset(pState, 0, sizeof(*pState));
+  rc = btreeLoadWorkingSetRaw(cs, zBranch, &data, &nData);
   if( rc!=SQLITE_OK ) return rc;
-  rc = btreeParseWorkingSetBlob(
-      data, nData, pWorkingCat, pWorkingCommit, pStaged, pIsMerging,
-      pMergeCommit, pConflicts, pIsRebasing, pPreRebaseCat, pRebaseOnto,
-      pzRebaseOrigBranch, pzRebaseReturnBranch, pConstraintViolations);
+  rc = btreeParseWorkingSetState(data, nData, bAllocStrings, pState);
   sqlite3_free(data);
   return rc;
 }
@@ -227,17 +184,12 @@ int btreeLoadBranchState(
     hasWorkingSetRef = !prollyHashIsEmpty(&workingSetRef);
   }
   if( hasWorkingSetRef ){
-    rc = btreeLoadWorkingSetBlob(
-        cs, zBranch, &pState->catalog, &workingCommit,
-        &pState->stagedCatalog, &pState->isMerging,
-        &pState->mergeCommit, &pState->conflictsCatalog,
-        &pState->isRebasing, &pState->preRebaseCatalog,
-        &pState->rebaseOnto, &pState->zRebaseOrigBranch,
-        &pState->zRebaseReturnBranch, &pState->constraintViolations);
+    rc = btreeLoadWorkingSetState(cs, zBranch, 1, pState);
     if( rc!=SQLITE_OK ){
       btreeClearBranchState(pState);
       return rc;
     }
+    workingCommit = pState->headCommit;
   }else{
     rc = SQLITE_NOTFOUND;
   }
@@ -261,24 +213,11 @@ int btreeLoadBranchState(
   return SQLITE_OK;
 }
 
-int btreeFillWorkingSetBlob(
-  u8 *buf,
-  const ProllyHash *pWorkingCat,
-  const ProllyHash *pWorkingCommit,
-  const ProllyHash *pStaged,
-  u8 isMerging,
-  const ProllyHash *pMergeCommit,
-  const ProllyHash *pConflicts,
-  u8 isRebasing,
-  const ProllyHash *pPreRebaseCat,
-  const ProllyHash *pRebaseOnto,
-  const char *zRebaseOrigBranch,
-  const char *zRebaseReturnBranch,
-  const ProllyHash *pConstraintViolations
-){
-  static const ProllyHash emptyHash = {{0}};
-  int nOrig = zRebaseOrigBranch ? (int)strlen(zRebaseOrigBranch) : 0;
-  int nReturn = zRebaseReturnBranch ? (int)strlen(zRebaseReturnBranch) : 0;
+int btreeFillWorkingSetState(u8 *buf, const BtreeBranchState *pState){
+  int nOrig = pState->zRebaseOrigBranch
+      ? (int)strlen(pState->zRebaseOrigBranch) : 0;
+  int nReturn = pState->zRebaseReturnBranch
+      ? (int)strlen(pState->zRebaseReturnBranch) : 0;
 
   if( nOrig >= WS_REBASE_BRANCH_LEN
    || nReturn >= WS_REBASE_BRANCH_LEN ){
@@ -287,60 +226,36 @@ int btreeFillWorkingSetBlob(
 
   memset(buf, 0, WS_TOTAL_SIZE);
   buf[0] = WS_FORMAT_VERSION;
-  memcpy(buf + WS_WORKING_CAT_OFF,
-         (pWorkingCat ? pWorkingCat : &emptyHash)->data, PROLLY_HASH_SIZE);
-  memcpy(buf + WS_WORKING_COMMIT_OFF,
-         (pWorkingCommit ? pWorkingCommit : &emptyHash)->data, PROLLY_HASH_SIZE);
-  memcpy(buf + WS_STAGED_OFF,
-         (pStaged ? pStaged : &emptyHash)->data, PROLLY_HASH_SIZE);
-  buf[WS_MERGING_OFF] = isMerging;
-  memcpy(buf + WS_MERGE_COMMIT_OFF,
-         (pMergeCommit ? pMergeCommit : &emptyHash)->data, PROLLY_HASH_SIZE);
-  memcpy(buf + WS_CONFLICTS_OFF,
-         (pConflicts ? pConflicts : &emptyHash)->data, PROLLY_HASH_SIZE);
-  buf[WS_REBASING_OFF] = isRebasing;
+  memcpy(buf + WS_WORKING_CAT_OFF, pState->catalog.data, PROLLY_HASH_SIZE);
+  memcpy(buf + WS_WORKING_COMMIT_OFF, pState->headCommit.data, PROLLY_HASH_SIZE);
+  memcpy(buf + WS_STAGED_OFF, pState->stagedCatalog.data, PROLLY_HASH_SIZE);
+  buf[WS_MERGING_OFF] = pState->isMerging;
+  memcpy(buf + WS_MERGE_COMMIT_OFF, pState->mergeCommit.data, PROLLY_HASH_SIZE);
+  memcpy(buf + WS_CONFLICTS_OFF, pState->conflictsCatalog.data, PROLLY_HASH_SIZE);
+  buf[WS_REBASING_OFF] = pState->isRebasing;
   memcpy(buf + WS_PRE_REBASE_CAT_OFF,
-         (pPreRebaseCat ? pPreRebaseCat : &emptyHash)->data, PROLLY_HASH_SIZE);
-  memcpy(buf + WS_REBASE_ONTO_OFF,
-         (pRebaseOnto ? pRebaseOnto : &emptyHash)->data, PROLLY_HASH_SIZE);
-  if( zRebaseOrigBranch ){
-    memcpy(buf + WS_REBASE_BRANCH_OFF, zRebaseOrigBranch, nOrig);
+         pState->preRebaseCatalog.data, PROLLY_HASH_SIZE);
+  memcpy(buf + WS_REBASE_ONTO_OFF, pState->rebaseOnto.data, PROLLY_HASH_SIZE);
+  if( nOrig > 0 ){
+    memcpy(buf + WS_REBASE_BRANCH_OFF, pState->zRebaseOrigBranch, nOrig);
   }
-  if( zRebaseReturnBranch ){
-    memcpy(buf + WS_REBASE_RETURN_BRANCH_OFF, zRebaseReturnBranch, nReturn);
+  if( nReturn > 0 ){
+    memcpy(buf + WS_REBASE_RETURN_BRANCH_OFF,
+           pState->zRebaseReturnBranch, nReturn);
   }
   memcpy(buf + WS_CONSTRAINT_VIOLATIONS_OFF,
-         (pConstraintViolations ? pConstraintViolations : &emptyHash)->data,
-         PROLLY_HASH_SIZE);
+         pState->constraintViolations.data, PROLLY_HASH_SIZE);
   return SQLITE_OK;
 }
 
-int btreeStoreWorkingSetBlob(
+static int btreeStoreWorkingSetBlob(
   ChunkStore *cs,
   const char *zBranch,
-  const ProllyHash *pWorkingCat,
   const ProllyHash *pWorkingCommit,
-  const ProllyHash *pStaged,
-  u8 isMerging,
-  const ProllyHash *pMergeCommit,
-  const ProllyHash *pConflicts,
-  u8 isRebasing,
-  const ProllyHash *pPreRebaseCat,
-  const ProllyHash *pRebaseOnto,
-  const char *zRebaseOrigBranch,
-  const char *zRebaseReturnBranch,
-  const ProllyHash *pConstraintViolations
+  const u8 *buf
 ){
-  u8 buf[WS_TOTAL_SIZE];
   ProllyHash wsHash;
   int rc;
-
-  rc = btreeFillWorkingSetBlob(buf, pWorkingCat, pWorkingCommit, pStaged,
-                               isMerging, pMergeCommit, pConflicts,
-                               isRebasing, pPreRebaseCat, pRebaseOnto,
-                               zRebaseOrigBranch, zRebaseReturnBranch,
-                               pConstraintViolations);
-  if( rc!=SQLITE_OK ) return rc;
 
   rc = chunkStorePut(cs, buf, WS_TOTAL_SIZE, &wsHash);
   if( rc != SQLITE_OK ) return rc;
@@ -354,6 +269,38 @@ int btreeStoreWorkingSetBlob(
   return rc;
 }
 
+int btreeStoreWorkingSetState(
+  ChunkStore *cs,
+  const char *zBranch,
+  const BtreeBranchState *pState
+){
+  u8 buf[WS_TOTAL_SIZE];
+  int rc = btreeFillWorkingSetState(buf, pState);
+  if( rc!=SQLITE_OK ) return rc;
+  return btreeStoreWorkingSetBlob(cs, zBranch, &pState->headCommit, buf);
+}
+
+void btreeSessionWorkingSetState(
+  const Btree *p,
+  const ProllyHash *pCat,
+  const ProllyHash *pCommit,
+  BtreeBranchState *pOut
+){
+  memset(pOut, 0, sizeof(*pOut));
+  if( pCat ) pOut->catalog = *pCat;
+  if( pCommit ) pOut->headCommit = *pCommit;
+  pOut->stagedCatalog = p->vc.stagedCatalog;
+  pOut->isMerging = p->vc.isMerging;
+  pOut->mergeCommit = p->vc.mergeCommitHash;
+  pOut->conflictsCatalog = p->vc.conflictsCatalogHash;
+  pOut->isRebasing = p->isRebasing;
+  pOut->preRebaseCatalog = p->preRebaseWorkingCat;
+  pOut->rebaseOnto = p->rebaseOntoCommit;
+  pOut->zRebaseOrigBranch = p->zRebaseOrigBranch;
+  pOut->zRebaseReturnBranch = p->zRebaseReturnBranch;
+  pOut->constraintViolations = p->vc.constraintViolationsHash;
+}
+
 static int btreePutRebaseMetadataOnBranch(
   ChunkStore *cs,
   const char *zBranch,
@@ -363,55 +310,49 @@ static int btreePutRebaseMetadataOnBranch(
   const char *zOrig,
   const char *zReturn
 ){
-  ProllyHash cat, commit, staged, mergeC, conflicts, cvs;
-  char *zIgnoreOrig = 0;
-  char *zIgnoreReturn = 0;
-  u8 merging = 0;
-  u8 oldFlags = 0;
+  BtreeBranchState ws;
   int rc;
 
   if( !cs || !zBranch || !zBranch[0] ) return SQLITE_OK;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, &cat, &commit, &staged, &merging,
-                               &mergeC, &conflicts, &oldFlags, 0, 0,
-                               &zIgnoreOrig, &zIgnoreReturn, &cvs);
-  sqlite3_free(zIgnoreOrig);
-  sqlite3_free(zIgnoreReturn);
+  rc = btreeLoadWorkingSetState(cs, zBranch, 0, &ws);
   if( rc==SQLITE_EMPTY ){
-    rc = btreeLoadBranchHeadCatalog(cs, zBranch, &cat, &commit);
+    memset(&ws, 0, sizeof(ws));
+    rc = btreeLoadBranchHeadCatalog(cs, zBranch, &ws.catalog, &ws.headCommit);
     if( rc!=SQLITE_OK ) return rc;
-    memset(&staged, 0, sizeof(staged));
-    memset(&mergeC, 0, sizeof(mergeC));
-    memset(&conflicts, 0, sizeof(conflicts));
-    memset(&cvs, 0, sizeof(cvs));
-    merging = 0;
   }else if( rc!=SQLITE_OK ){
     return rc;
   }
-  return btreeStoreWorkingSetBlob(cs, zBranch, &cat, &commit, &staged, merging,
-                                  &mergeC, &conflicts, rebaseFlags,
-                                  pPreRebaseCat, pRebaseOnto, zOrig, zReturn,
-                                  &cvs);
+  ws.isRebasing = rebaseFlags;
+  if( pPreRebaseCat ){
+    ws.preRebaseCatalog = *pPreRebaseCat;
+  }else{
+    memset(&ws.preRebaseCatalog, 0, sizeof(ws.preRebaseCatalog));
+  }
+  if( pRebaseOnto ){
+    ws.rebaseOnto = *pRebaseOnto;
+  }else{
+    memset(&ws.rebaseOnto, 0, sizeof(ws.rebaseOnto));
+  }
+  ws.zRebaseOrigBranch = (char*)zOrig;
+  ws.zRebaseReturnBranch = (char*)zReturn;
+  return btreeStoreWorkingSetState(cs, zBranch, &ws);
 }
 
 static int btreeClearRebaseMetadataOnBranch(ChunkStore *cs, const char *zBranch){
-  ProllyHash cat, commit, staged, mergeC, conflicts, cvs;
-  char *zIgnoreOrig = 0;
-  char *zIgnoreReturn = 0;
-  u8 merging = 0;
-  u8 oldFlags = 0;
+  BtreeBranchState ws;
   int rc;
 
   if( !cs || !zBranch || !zBranch[0] ) return SQLITE_OK;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, &cat, &commit, &staged, &merging,
-                               &mergeC, &conflicts, &oldFlags, 0, 0,
-                               &zIgnoreOrig, &zIgnoreReturn, &cvs);
-  sqlite3_free(zIgnoreOrig);
-  sqlite3_free(zIgnoreReturn);
+  rc = btreeLoadWorkingSetState(cs, zBranch, 0, &ws);
   if( rc==SQLITE_EMPTY ) return SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
-  if( (oldFlags & WS_REBASE_FLAG_META_MIRROR)==0 ) return SQLITE_OK;
-  return btreeStoreWorkingSetBlob(cs, zBranch, &cat, &commit, &staged, merging,
-                                  &mergeC, &conflicts, 0, 0, 0, 0, 0, &cvs);
+  if( (ws.isRebasing & WS_REBASE_FLAG_META_MIRROR)==0 ) return SQLITE_OK;
+  ws.isRebasing = 0;
+  memset(&ws.preRebaseCatalog, 0, sizeof(ws.preRebaseCatalog));
+  memset(&ws.rebaseOnto, 0, sizeof(ws.rebaseOnto));
+  ws.zRebaseOrigBranch = 0;
+  ws.zRebaseReturnBranch = 0;
+  return btreeStoreWorkingSetState(cs, zBranch, &ws);
 }
 
 int btreeReadWorkingCatalog(
@@ -420,8 +361,10 @@ int btreeReadWorkingCatalog(
   ProllyHash *pCatHash,
   ProllyHash *pCommitHash
 ){
-  int rc = btreeLoadWorkingSetBlob(cs, zBranch, pCatHash, pCommitHash,
-                                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  BtreeBranchState ws;
+  int rc = btreeLoadWorkingSetState(cs, zBranch, 0, &ws);
+  if( pCatHash ) *pCatHash = ws.catalog;
+  if( pCommitHash ) *pCommitHash = ws.headCommit;
   return rc==SQLITE_EMPTY ? SQLITE_NOTFOUND : rc;
 }
 
@@ -467,8 +410,7 @@ int doltliteReadBranchCommitState(
   DoltliteBranchCommitState *pState
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash workingCommit;
-  char *zOrig = 0;
+  BtreeBranchState ws;
   int rc;
   memset(pState, 0, sizeof(*pState));
   rc = btreeLoadBranchHeadCatalog(cs, zBranch,
@@ -477,24 +419,25 @@ int doltliteReadBranchCommitState(
   rc = chunkStoreGetBranchWorkingSet(cs, zBranch, &pState->workingSet);
   if( rc==SQLITE_NOTFOUND ) rc = SQLITE_OK;
   if( rc!=SQLITE_OK ) return rc;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, &pState->working, &workingCommit,
-      &pState->staged, &pState->merging, &pState->merge, &pState->conflicts,
-      &pState->rebaseFlags, 0, 0, &zOrig, 0, &pState->violations);
-  if( rc==SQLITE_OK && pState->rebaseFlags && zOrig ){
-    pState->onRebasePlan = sqlite3_strnicmp(zBranch, "dolt_rebase_", 12)==0
-      && sqlite3_stricmp(zBranch+12, zOrig)==0;
-  }
-  sqlite3_free(zOrig);
-  if( rc==SQLITE_EMPTY || (rc==SQLITE_OK
-   && prollyHashCompare(&workingCommit, &pState->head)!=0) ){
+  rc = btreeLoadWorkingSetState(cs, zBranch, 1, &ws);
+  if( rc==SQLITE_OK
+   && prollyHashCompare(&ws.headCommit, &pState->head)==0 ){
+    pState->working = ws.catalog;
+    pState->staged = ws.stagedCatalog;
+    pState->merging = ws.isMerging;
+    pState->merge = ws.mergeCommit;
+    pState->conflicts = ws.conflictsCatalog;
+    pState->rebaseFlags = ws.isRebasing;
+    pState->violations = ws.constraintViolations;
+    if( ws.isRebasing && ws.zRebaseOrigBranch ){
+      pState->onRebasePlan = sqlite3_strnicmp(zBranch, "dolt_rebase_", 12)==0
+        && sqlite3_stricmp(zBranch+12, ws.zRebaseOrigBranch)==0;
+    }
+  }else if( rc==SQLITE_EMPTY || rc==SQLITE_OK ){
     pState->working = pState->headCatalog;
-    memset(&pState->staged, 0, sizeof(ProllyHash));
-    memset(&pState->merge, 0, sizeof(ProllyHash));
-    memset(&pState->conflicts, 0, sizeof(ProllyHash));
-    memset(&pState->violations, 0, sizeof(ProllyHash));
-    pState->merging = pState->rebaseFlags = pState->onRebasePlan = 0;
     rc = SQLITE_OK;
   }
+  btreeClearBranchState(&ws);
   return rc;
 }
 
@@ -505,19 +448,27 @@ int doltliteWriteBranchCommitState(
   const ProllyHash *pCommit
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyHash preRebase, onto;
-  char *zOrig = 0, *zReturn = 0;
+  BtreeBranchState prev;
   int rc;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, 0, 0, 0, 0, 0, 0, 0,
-      &preRebase, &onto, &zOrig, &zReturn, 0);
-  if( rc==SQLITE_EMPTY ) rc = SQLITE_OK;
-  if( rc==SQLITE_OK ){
-    rc = btreeStoreWorkingSetBlob(cs, zBranch, &pState->working, pCommit,
-        0, 0, 0, 0, pState->rebaseFlags, &preRebase, &onto,
-        zOrig, zReturn, &pState->violations);
+  rc = btreeLoadWorkingSetState(cs, zBranch, 1, &prev);
+  if( rc==SQLITE_EMPTY ){
+    memset(&prev, 0, sizeof(prev));
+    rc = SQLITE_OK;
   }
-  sqlite3_free(zOrig);
-  sqlite3_free(zReturn);
+  if( rc==SQLITE_OK ){
+    BtreeBranchState ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.catalog = pState->working;
+    if( pCommit ) ws.headCommit = *pCommit;
+    ws.isRebasing = pState->rebaseFlags;
+    ws.preRebaseCatalog = prev.preRebaseCatalog;
+    ws.rebaseOnto = prev.rebaseOnto;
+    ws.zRebaseOrigBranch = prev.zRebaseOrigBranch;
+    ws.zRebaseReturnBranch = prev.zRebaseReturnBranch;
+    ws.constraintViolations = pState->violations;
+    rc = btreeStoreWorkingSetState(cs, zBranch, &ws);
+  }
+  btreeClearBranchState(&prev);
   return rc;
 }
 
@@ -527,55 +478,37 @@ int btreeWriteWorkingState(
   const ProllyHash *pCatHash,
   const ProllyHash *pCommitHash
 ){
-  ProllyHash stagedCatalog;
-  ProllyHash mergeCommitHash;
-  ProllyHash conflictsCatalogHash;
-  ProllyHash preRebaseCat;
-  ProllyHash rebaseOnto;
-  ProllyHash constraintViolationsHash;
-  char *zRebaseOrigBranch = 0;
-  char *zRebaseReturnBranch = 0;
-  u8 isMerging = 0;
-  u8 isRebasing = 0;
+  BtreeBranchState ws;
   int rc;
 
   /* NULL pCommitHash writes the empty hash; hard-reset relies on that. */
   assert( cs!=0 && zBranch!=0 && pCatHash!=0 );
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, 0, 0, &stagedCatalog, &isMerging,
-                               &mergeCommitHash, &conflictsCatalogHash,
-                               &isRebasing, &preRebaseCat, &rebaseOnto,
-                               &zRebaseOrigBranch, &zRebaseReturnBranch,
-                               &constraintViolationsHash);
+  rc = btreeLoadWorkingSetState(cs, zBranch, 1, &ws);
   if( rc!=SQLITE_OK && rc!=SQLITE_EMPTY ){
-    sqlite3_free(zRebaseOrigBranch);
-    sqlite3_free(zRebaseReturnBranch);
+    btreeClearBranchState(&ws);
     return rc;
   }
   if( rc==SQLITE_EMPTY ){
-    memset(&stagedCatalog, 0, sizeof(ProllyHash));
-    memset(&mergeCommitHash, 0, sizeof(ProllyHash));
-    memset(&conflictsCatalogHash, 0, sizeof(ProllyHash));
-    memset(&preRebaseCat, 0, sizeof(ProllyHash));
-    memset(&rebaseOnto, 0, sizeof(ProllyHash));
-    memset(&constraintViolationsHash, 0, sizeof(ProllyHash));
-    isMerging = 0;
-    isRebasing = 0;
+    memset(&ws, 0, sizeof(ws));
   }
-
-  rc = btreeStoreWorkingSetBlob(cs, zBranch, pCatHash, pCommitHash,
-                                &stagedCatalog, isMerging,
-                                &mergeCommitHash, &conflictsCatalogHash,
-                                isRebasing, &preRebaseCat, &rebaseOnto,
-                                zRebaseOrigBranch, zRebaseReturnBranch,
-                                &constraintViolationsHash);
-  sqlite3_free(zRebaseOrigBranch);
-  sqlite3_free(zRebaseReturnBranch);
+  ws.catalog = *pCatHash;
+  if( pCommitHash ){
+    ws.headCommit = *pCommitHash;
+  }else{
+    memset(&ws.headCommit, 0, sizeof(ws.headCommit));
+  }
+  rc = btreeStoreWorkingSetState(cs, zBranch, &ws);
+  btreeClearBranchState(&ws);
   return rc;
 }
 
+static int btreeTracksLoadedWorkingSet(Btree *p){
+  return !p->isDetached && p->db && p->db->nDb>=1 && p!=p->db->aDb[0].pBt
+      && doltliteBtreeSameStore(p, p->db->aDb[0].pBt);
+}
+
 static void btreeRememberWorkingSet(Btree *p){
-  if( p->isDetached || !p->db || p->db->nDb<1 || p==p->db->aDb[0].pBt
-   || !doltliteBtreeSameStore(p, p->db->aDb[0].pBt) ) return;
+  if( !btreeTracksLoadedWorkingSet(p) ) return;
   memset(&p->loadedWorkingSet, 0, sizeof(p->loadedWorkingSet));
   chunkStoreGetBranchWorkingSet(p->pBt->pStore,
       p->zBranch ? p->zBranch : "main", &p->loadedWorkingSet);
@@ -584,8 +517,7 @@ static void btreeRememberWorkingSet(Btree *p){
 int btreeWorkingSetMoved(Btree *p){
   ProllyHash workingSet;
   /* Store rollback can readopt peer refs without reloading this handle. */
-  if( p->isDetached || !p->db || p->db->nDb<1 || p==p->db->aDb[0].pBt
-   || !doltliteBtreeSameStore(p, p->db->aDb[0].pBt) ) return 0;
+  if( !btreeTracksLoadedWorkingSet(p) ) return 0;
   memset(&workingSet, 0, sizeof(workingSet));
   chunkStoreGetBranchWorkingSet(p->pBt->pStore,
       p->zBranch ? p->zBranch : "main", &workingSet);
@@ -600,6 +532,34 @@ static void btreeClearReplayState(Btree *p){
   memset(&p->vc.replayViolations, 0, sizeof(ProllyHash));
   memset(&p->vc.replayWorkingSetBasis, 0, sizeof(ProllyHash));
   memset(&p->vc.replaySeries, 0, sizeof(p->vc.replaySeries));
+}
+
+void btreeApplyBranchStateToSession(
+  Btree *p,
+  BtreeBranchState *pState,
+  int bPreserveReplay
+){
+  p->vc.stagedCatalog = pState->stagedCatalog;
+  p->vc.isMerging = pState->isMerging;
+  if( !bPreserveReplay ){
+    btreeClearTrustedClean(p);
+    btreeClearReplayState(p);
+  }
+  p->vc.mergeCommitHash = pState->mergeCommit;
+  p->vc.conflictsCatalogHash = pState->conflictsCatalog;
+  p->isRebasing = pState->isRebasing;
+  p->preRebaseWorkingCat = pState->preRebaseCatalog;
+  p->rebaseOntoCommit = pState->rebaseOnto;
+  sqlite3_free(p->zRebaseOrigBranch);
+  p->zRebaseOrigBranch = pState->zRebaseOrigBranch;
+  pState->zRebaseOrigBranch = 0;
+  sqlite3_free(p->zRebaseReturnBranch);
+  p->zRebaseReturnBranch = pState->zRebaseReturnBranch;
+  pState->zRebaseReturnBranch = 0;
+  p->vc.constraintViolationsHash = pState->constraintViolations;
+  if( (pState->isRebasing & WS_REBASE_FLAG_EDIT)==0 ){
+    memset(&p->rebaseEditCommit, 0, sizeof(p->rebaseEditCommit));
+  }
 }
 
 int btreeReloadBranchWorkingStateInto(
@@ -676,24 +636,7 @@ int btreeReloadBranchWorkingStateInto(
     *pLoadedCatHash = state.catalog;
   }
 
-  p->vc.stagedCatalog = state.stagedCatalog;
-  p->vc.isMerging = state.isMerging;
-  if( !bPreserveReplay ){
-    btreeClearReplayState(p);
-  }
-  p->vc.mergeCommitHash = state.mergeCommit;
-  p->vc.conflictsCatalogHash = state.conflictsCatalog;
-  p->isRebasing = state.isRebasing;
-  p->preRebaseWorkingCat = state.preRebaseCatalog;
-  p->rebaseOntoCommit = state.rebaseOnto;
-  sqlite3_free(p->zRebaseOrigBranch);
-  p->zRebaseOrigBranch = state.zRebaseOrigBranch;
-  sqlite3_free(p->zRebaseReturnBranch);
-  p->zRebaseReturnBranch = state.zRebaseReturnBranch;
-  p->vc.constraintViolationsHash = state.constraintViolations;
-  if( (state.isRebasing & WS_REBASE_FLAG_EDIT)==0 ){
-    memset(&p->rebaseEditCommit, 0, sizeof(p->rebaseEditCommit));
-  }
+  btreeApplyBranchStateToSession(p, &state, bPreserveReplay);
   if( bLoadCatalog ){
     btreeRememberWorkingSet(p);
     p->iLoadedRefreshGen = pBt->pStore->refreshGen;
@@ -935,9 +878,8 @@ int doltliteBtreeHydrateDeferred(Btree *p){
         sqlite3_free(data);
         if( rc!=SQLITE_OK ) return rc;
       }
-      p->headCommit = commit;
-      p->vc.stagedCatalog = loadedCatHash;
-      p->isDetached = 1;
+      p->headCommit = commit; p->vc.stagedCatalog = loadedCatHash;
+      p->isDetached = 1; p->bPresenceSynced = 0;
     }
   }else if( p->bDeferredDefaultBranch ){
     const char *zDef = chunkStoreGetDefaultBranch(cs);
@@ -948,8 +890,7 @@ int doltliteBtreeHydrateDeferred(Btree *p){
   }
   if( rc!=SQLITE_OK ) return rc;
   if( zPrepared ){
-    zOldBranch = p->zBranch;
-    p->zBranch = zPrepared;
+    zOldBranch = p->zBranch; p->zBranch = zPrepared; p->bPresenceSynced = 0;
   }
 
   if( !p->bDeferredRevision || zPrepared ){
@@ -970,6 +911,7 @@ int doltliteBtreeHydrateDeferred(Btree *p){
   p->bDeferredRevision = 0;
   if( p->db && p->db->nDb>0 && p->db->aDb[0].pBt==p ){
     p->bDeferredRegister = 1;
+    p->db->mDoltlitePending |= DOLTLITE_PEND_DEFERRED_WORK;
   }
   btreeMarkWorkingStateChanged(p, 0);
   if( p->db && !p->db->init.busy && p->db->nVdbeExec==0 ){
@@ -993,6 +935,10 @@ int btreeRefreshFromDisk(Btree *p){
   assert( p!=0 && p->pBt!=0 );
   pBt = p->pBt;
   oldRefreshGen = pBt->pStore->refreshGen;
+  if( p->iLoadedRefreshGen==oldRefreshGen
+   && chunkStoreSnapshotUnchangedFast(pBt->pStore) ){
+    return SQLITE_OK;
+  }
   snapshotPinned = pBt->pStore->snapshotPinned;
   bAutocommitBoundary = p->inTrans==TRANS_NONE
     && p->db && p->db->autoCommit && !p->db->pSavepoint
@@ -1073,605 +1019,20 @@ int btreeRefreshFromDisk(Btree *p){
   return SQLITE_OK;
 }
 
-
-const char *doltliteGetSessionBranch(sqlite3 *db){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    return p->zBranch ? p->zBranch : "main";
-  }
-  return "main";
-}
-
-int doltliteBtreePrepareBackupBranch(
-  Btree *p,
-  ChunkStore *cs,
-  char **pzPrepared,
-  ProllyHash *pTip
-){
-  const char *zDef;
-  int rc;
-  if( !pzPrepared ) return SQLITE_MISUSE;
-  *pzPrepared = 0;
-  if( !p || !p->pBt || !cs || p->isDetached ) return SQLITE_OK;
-  rc = chunkStoreFindBranch(cs, p->zBranch ? p->zBranch : "main", pTip);
-  if( rc==SQLITE_OK ) return SQLITE_OK;
-  if( rc!=SQLITE_NOTFOUND ) return rc;
-  zDef = chunkStoreGetDefaultBranch(cs);
-  if( !zDef ) zDef = "main";
-  if( sqlite3FaultSim(962) ) return SQLITE_NOMEM;
-  *pzPrepared = sqlite3_mprintf("%s", zDef);
-  if( !*pzPrepared ) return SQLITE_NOMEM;
-  if( !pTip ) return SQLITE_OK;
-  rc = chunkStoreFindBranch(cs, zDef, pTip);
-  if( rc==SQLITE_NOTFOUND && refsTableBranchCount(&cs->refs)==0 ){
-    memset(pTip, 0, sizeof(*pTip));
-    return SQLITE_OK;
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(*pzPrepared);
-    *pzPrepared = 0;
-  }
-  return rc;
-}
-
-void doltliteBtreeInstallBackupBranch(Btree *p, char *zPrepared){
-  if( !p || !zPrepared ) return;
-  sqlite3_free(p->zBranch);
-  p->zBranch = zPrepared;
-}
-
-int doltliteIsDetached(sqlite3 *db){
-  return db && db->nDb>0 && db->aDb[0].pBt
-      && db->aDb[0].pBt->isDetached;
-}
-
-void doltliteSetSessionDetached(sqlite3 *db, int isDetached){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    db->aDb[0].pBt->isDetached = isDetached!=0;
-  }
-}
-
-static int replaceSessionString(char **pzDest, const char *zValue){
-  char *zNew = 0;
-  if( zValue ){
-    if( sqlite3FaultSim(955) ) return SQLITE_NOMEM;
-    zNew = sqlite3_mprintf("%s", zValue);
-    if( !zNew ) return SQLITE_NOMEM;
-  }
-  sqlite3_free(*pzDest);
-  *pzDest = zNew;
-  return SQLITE_OK;
-}
-
-int doltlitePrepareSessionBranch(
-  sqlite3 *db,
-  const char *zBranch,
-  char **pzPrepared
-){
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt
-   || !zBranch || !pzPrepared ){
-    return SQLITE_MISUSE;
-  }
-  *pzPrepared = 0;
-  if( strcmp(doltliteGetSessionBranch(db), zBranch)==0 ){
-    return SQLITE_OK;
-  }
-  if( sqlite3FaultSim(955) ) return SQLITE_NOMEM;
-  *pzPrepared = sqlite3_mprintf("%s", zBranch);
-  return *pzPrepared ? SQLITE_OK : SQLITE_NOMEM;
-}
-
-void doltliteInstallPreparedSessionBranch(
-  sqlite3 *db,
-  char *zPrepared
-){
-  Btree *p;
-  assert( db!=0 && db->nDb>0 && db->aDb[0].pBt!=0 );
-  assert( zPrepared!=0 );
-  p = db->aDb[0].pBt;
-  if( !p->zBranch || strcmp(p->zBranch, zPrepared)!=0 ) p->nBranchInstall++;
-  if( p->bCommandTxn && !p->bCommandBranchSaved
-   && p->nBranchInstall!=p->nCommandBranchInstall ){
-    p->bCommandBranchSaved = 1;
-    p->zCommandBranch = p->zBranch;
-  }else{
-    sqlite3_free(p->zBranch);
-  }
-  p->zBranch = zPrepared;
-  chunkStoreFollowWorkingSetBasis(p->pBt->pStore, zPrepared);
-}
-
-int doltliteSetSessionBranch(sqlite3 *db, const char *zBranch){
-  char *zPrepared = 0;
-  int rc = doltlitePrepareSessionBranch(db, zBranch, &zPrepared);
-  if( rc==SQLITE_OK && zPrepared ){
-    doltliteInstallPreparedSessionBranch(db, zPrepared);
-  }
-  return rc;
-}
-
-const char *doltliteGetAuthorName(sqlite3 *db){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    return p->zAuthorName ? p->zAuthorName : "doltlite";
-  }
-  return "doltlite";
-}
-
-int doltliteSetAuthorName(sqlite3 *db, const char *zName){
-  Btree *p;
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ){
-    return SQLITE_MISUSE;
-  }
-  p = db->aDb[0].pBt;
-  if( (p->zAuthorName==0 && zName==0)
-   || (p->zAuthorName && zName && strcmp(p->zAuthorName, zName)==0) ){
-    return SQLITE_OK;
-  }
-  return replaceSessionString(&p->zAuthorName, zName);
-}
-
-const char *doltliteGetAuthorEmail(sqlite3 *db){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    return p->zAuthorEmail ? p->zAuthorEmail : "";
-  }
-  return "";
-}
-
-int doltliteSetAuthorEmail(sqlite3 *db, const char *zEmail){
-  Btree *p;
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ){
-    return SQLITE_MISUSE;
-  }
-  p = db->aDb[0].pBt;
-  if( (p->zAuthorEmail==0 && zEmail==0)
-   || (p->zAuthorEmail && zEmail && strcmp(p->zAuthorEmail, zEmail)==0) ){
-    return SQLITE_OK;
-  }
-  return replaceSessionString(&p->zAuthorEmail, zEmail);
-}
-
-void doltliteBtreeGetHead(Btree *p, ProllyHash *pHead){
-  if( p && sqlite3BtreeIsDoltliteFormat(p) ){
-    memcpy(pHead, &p->headCommit, sizeof(ProllyHash));
-  }else{
-    memset(pHead, 0, sizeof(ProllyHash));
-  }
-}
-
-int doltliteBtreeGetHeadCatalogHash(Btree *p, ProllyHash *pCatHash){
-  ChunkStore *cs;
-  ProllyHash headHash;
-  u8 *data = 0;
-  int nData = 0;
-  int rc;
-  DoltliteCommit commit;
-
-  if( !p || !sqlite3BtreeIsDoltliteFormat(p) ) return SQLITE_ERROR;
-  cs = doltliteBtreeChunkStore(p);
-  if( !cs ) return SQLITE_ERROR;
-
-  memcpy(&headHash, &p->headCommit, sizeof(ProllyHash));
-  if( prollyHashIsEmpty(&headHash) ){
-    memset(pCatHash, 0, sizeof(ProllyHash));
-    return SQLITE_OK;
-  }
-
-  rc = chunkStoreGet(cs, &headHash, &data, &nData);
-  if( rc==SQLITE_NOTFOUND && !p->isDetached ){
-    rc = chunkStoreEnsureRefsFresh(cs);
-    if( rc!=SQLITE_OK ) return rc;
-    if( chunkStoreFindBranch(cs, p->zBranch ? p->zBranch : "main", 0)
-        ==SQLITE_NOTFOUND ){
-      sqlite3_free(chunkStoreSourceTakeError(cs, 0));
-      doltliteBtreeNoteMissingWriteBranch(p);
-      return SQLITE_BUSY;
-    }
-    return SQLITE_NOTFOUND;
-  }
-  if( rc!=SQLITE_OK ) return rc;
-
-  rc = doltliteCommitDeserialize(data, nData, &commit);
-  sqlite3_free(data);
-  if( rc!=SQLITE_OK ) return rc;
-
-  memcpy(pCatHash, &commit.catalogHash, sizeof(ProllyHash));
-  doltliteCommitClear(&commit);
-  return SQLITE_OK;
-}
-
-int doltliteGetHeadCatalogHash(sqlite3 *db, ProllyHash *pCatHash){
-  if( !db || db->nDb<=0 ) return SQLITE_ERROR;
-  return doltliteBtreeGetHeadCatalogHash(db->aDb[0].pBt, pCatHash);
-}
-
-void doltliteGetSessionHead(sqlite3 *db, ProllyHash *pHead){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    doltliteBtreeGetHead(db->aDb[0].pBt, pHead);
-  }else{
-    memset(pHead, 0, sizeof(ProllyHash));
-  }
-}
-
-void doltliteSetSessionHead(sqlite3 *db, const ProllyHash *pHead){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    memcpy(&db->aDb[0].pBt->headCommit, pHead, sizeof(ProllyHash));
-  }
-}
-
-void doltliteInvalidateSessionWorkingState(sqlite3 *db){
-  if( db && db->nDb>0 ){
-    Btree *p = db->aDb[0].pBt;
-    if( p && sqlite3BtreeIsDoltliteFormat(p) && p->pBt && !p->isDetached ){
-      p->iLoadedWorkingStateVersion = p->pBt->iWorkingStateVersion - 1;
-      /* A refresh may have advanced committedCatalogHash to the peer's catalog
-      ** while the live one stayed stale; the reload must not skip it as equal. */
-      p->bForceCatalogReload = 1;
-    }
-  }
-}
-
-void doltliteInvalidateStoreWorkingState(sqlite3 *db, ChunkStore *cs){
-  int i;
-  if( !db || !cs ) return;
-  for(i=0; i<db->nDb; i++){
-    Btree *p = db->aDb[i].pBt;
-    if( !p || !sqlite3BtreeIsDoltliteFormat(p) || !p->pBt ) continue;
-    if( p->pBt->pStore!=cs || p->isDetached ) continue;
-    p->iLoadedWorkingStateVersion = p->pBt->iWorkingStateVersion - 1;
-    /* A refresh may have advanced committedCatalogHash to the peer's catalog
-    ** while the live one stayed stale; the reload must not skip it as equal. */
-    p->bForceCatalogReload = 1;
-  }
-}
-
-int doltliteReloadSessionWorkingState(sqlite3 *db){
-  if( !db || db->nDb<1 || !db->aDb[0].pBt ) return SQLITE_OK;
-  return btreeRefreshSharedWorkingState(db->aDb[0].pBt);
-}
-
-int doltliteRefreshAutocommitWorkingState(sqlite3 *db){
-  Btree *p;
-  int rc;
-  if( !db || db->nDb<1 || !db->aDb[0].pBt ) return SQLITE_OK;
-  p = db->aDb[0].pBt;
-  if( !db->autoCommit || db->pSavepoint || p->inTrans!=TRANS_NONE ){
-    return SQLITE_OK;
-  }
-  do {
-    rc = btreeRefreshFromDisk(p);
-  }while( rc==SQLITE_BUSY && prollyInvokeBusyHandler(p->pBt) );
-  if( rc!=SQLITE_OK ) return rc;
-  return btreeRefreshSharedWorkingState(p);
-}
-
-int doltliteBeginReadSnapshot(sqlite3 *db){
-  Btree *p = db->aDb[0].pBt;
-  int rc = SQLITE_OK;
-  if( p->inTrans==TRANS_NONE ) rc = sqlite3BtreeBeginTrans(p, 0, 0);
-  if( rc==SQLITE_OK ) p->nReadSnapshot++;
-  return rc;
-}
-
-void doltliteEndReadSnapshot(sqlite3 *db){
-  Btree *p = db->aDb[0].pBt;
-  assert( p->nReadSnapshot>0 );
-  p->nReadSnapshot--;
-}
-
-void doltliteGetSessionStaged(sqlite3 *db, ProllyHash *pStaged){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    memcpy(pStaged, &db->aDb[0].pBt->vc.stagedCatalog, sizeof(ProllyHash));
-  }else{
-    memset(pStaged, 0, sizeof(ProllyHash));
-  }
-}
-
-/* VC mutations are writes; push lazy savepoints first so ROLLBACK TO restores. */
-static int sessionStateSyncSavepoints(Btree *p){
-  if( p->inTrans==TRANS_WRITE ) return syncBtreeSavepoints(p);
-  return SQLITE_OK;
-}
-
-int doltliteSetSessionStaged(sqlite3 *db, const ProllyHash *pStaged){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    memcpy(&p->vc.stagedCatalog, pStaged, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-void doltliteGetSessionMergeState(sqlite3 *db, u8 *pIsMerging,
-                                   ProllyHash *pMergeCommit,
-                                   ProllyHash *pConflictsCatalog){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    if( pIsMerging ) *pIsMerging = p->vc.isMerging;
-    if( pMergeCommit ) memcpy(pMergeCommit, &p->vc.mergeCommitHash, sizeof(ProllyHash));
-    if( pConflictsCatalog ) memcpy(pConflictsCatalog, &p->vc.conflictsCatalogHash, sizeof(ProllyHash));
-  }else{
-    if( pIsMerging ) *pIsMerging = 0;
-    if( pMergeCommit ) memset(pMergeCommit, 0, sizeof(ProllyHash));
-    if( pConflictsCatalog ) memset(pConflictsCatalog, 0, sizeof(ProllyHash));
-  }
-}
-
-int doltliteSetSessionMergeState(sqlite3 *db, u8 isMerging,
-                                  const ProllyHash *pMergeCommit,
-                                  const ProllyHash *pConflictsCatalog){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    p->vc.isMerging = isMerging;
-    if( pMergeCommit ) memcpy(&p->vc.mergeCommitHash, pMergeCommit, sizeof(ProllyHash));
-    else memset(&p->vc.mergeCommitHash, 0, sizeof(ProllyHash));
-    if( pConflictsCatalog ) memcpy(&p->vc.conflictsCatalogHash, pConflictsCatalog, sizeof(ProllyHash));
-    else memset(&p->vc.conflictsCatalogHash, 0, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-int doltliteClearSessionMergeState(sqlite3 *db){
-  return doltliteSetSessionMergeState(db, 0, 0, 0);
-}
-
-int doltliteSetSessionPendingReplayCommit(sqlite3 *db, u8 pending){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    if( !pending || !p->vc.pendingReplayCommit ){
-      p->vc.replayKind = 0;
-      memset(&p->vc.replaySnapshot, 0, sizeof(ProllyHash));
-      memset(&p->vc.replayStaged, 0, sizeof(ProllyHash));
-      memset(&p->vc.replayViolations, 0, sizeof(ProllyHash));
-      memset(&p->vc.replayWorkingSetBasis, 0, sizeof(ProllyHash));
-    }
-    if( !pending ) memset(&p->vc.replaySeries, 0, sizeof(p->vc.replaySeries));
-    p->vc.pendingReplayCommit = pending ? 1 : 0;
-  }
-  return SQLITE_OK;
-}
-
-int doltliteSessionHasPendingReplayCommit(sqlite3 *db){
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return 0;
-  return db->aDb[0].pBt->vc.pendingReplayCommit!=0;
-}
-
-void doltliteGetSessionReplayState(
-  sqlite3 *db, u8 *pKind, ProllyHash *pSnapshot,
-  ProllyHash *pStaged, ProllyHash *pViolations, ProllyHash *pWorkingSetBasis
-){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( pKind ) *pKind = p && p->vc.pendingReplayCommit ? p->vc.replayKind : 0;
-  if( pSnapshot ){
-    memset(pSnapshot, 0, sizeof(*pSnapshot));
-    if( p && p->vc.pendingReplayCommit ) *pSnapshot = p->vc.replaySnapshot;
-  }
-  if( pStaged ){
-    memset(pStaged, 0, sizeof(*pStaged));
-    if( p && p->vc.pendingReplayCommit ) *pStaged = p->vc.replayStaged;
-  }
-  if( pViolations ){
-    memset(pViolations, 0, sizeof(*pViolations));
-    if( p && p->vc.pendingReplayCommit ) *pViolations = p->vc.replayViolations;
-  }
-  if( pWorkingSetBasis ){
-    memset(pWorkingSetBasis, 0, sizeof(*pWorkingSetBasis));
-    if( p && p->vc.pendingReplayCommit ){
-      *pWorkingSetBasis = p->vc.replayWorkingSetBasis;
-    }
-  }
-}
-
-int doltliteSetSessionReplayState(
-  sqlite3 *db, u8 kind, const ProllyHash *pSnapshot,
-  const ProllyHash *pStaged, const ProllyHash *pViolations,
-  const ProllyHash *pWorkingSetBasis
-){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  int rc;
-  if( !p ) return SQLITE_ERROR;
-  rc = sessionStateSyncSavepoints(p);
-  if( rc!=SQLITE_OK ) return rc;
-  p->vc.pendingReplayCommit = kind!=0;
-  p->vc.replayKind = kind;
-  memset(&p->vc.replaySnapshot, 0, sizeof(ProllyHash));
-  memset(&p->vc.replayStaged, 0, sizeof(ProllyHash));
-  memset(&p->vc.replayViolations, 0, sizeof(ProllyHash));
-  memset(&p->vc.replayWorkingSetBasis, 0, sizeof(ProllyHash));
-  if( kind ){
-    if( pSnapshot ) p->vc.replaySnapshot = *pSnapshot;
-    if( pStaged ) p->vc.replayStaged = *pStaged;
-    if( pViolations ) p->vc.replayViolations = *pViolations;
-    if( pWorkingSetBasis ) p->vc.replayWorkingSetBasis = *pWorkingSetBasis;
-  }
-  return SQLITE_OK;
-}
-
-void doltliteGetSessionReplaySeries(sqlite3 *db, DoltliteReplaySeries *pSeries){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  memset(pSeries, 0, sizeof(*pSeries));
-  if( p ) *pSeries = p->vc.replaySeries;
-}
-
-int doltliteSetSessionReplaySeries(sqlite3 *db, const DoltliteReplaySeries *pSeries){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  int rc;
-  if( !p ) return SQLITE_ERROR;
-  rc = sessionStateSyncSavepoints(p);
-  if( rc!=SQLITE_OK ) return rc;
-  if( pSeries ) p->vc.replaySeries = *pSeries;
-  else memset(&p->vc.replaySeries, 0, sizeof(p->vc.replaySeries));
-  return SQLITE_OK;
-}
-
-int doltliteSetSessionMergeSourceSpec(sqlite3 *db, const char *zSpec,
-                                      const ProllyHash *pMergeCommit){
-  Btree *p;
-  char *zNew = 0;
-  if( !db || db->nDb<=0 || db->aDb[0].pBt==0 ) return SQLITE_OK;
-  p = db->aDb[0].pBt;
-  if( zSpec && pMergeCommit ){
-    zNew = sqlite3_mprintf("%s", zSpec);
-    if( !zNew ) return SQLITE_NOMEM;
-  }
-  sqlite3_free(p->zMergeSourceSpec);
-  p->zMergeSourceSpec = zNew;
-  if( zNew ){
-    memcpy(&p->mergeSourceSpecCommit, pMergeCommit, sizeof(ProllyHash));
-  }else{
-    memset(&p->mergeSourceSpecCommit, 0, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-const char *doltliteGetSessionMergeSourceSpec(sqlite3 *db,
-                                              const ProllyHash *pMergeCommit){
-  Btree *p;
-  if( !db || db->nDb<=0 || db->aDb[0].pBt==0 || !pMergeCommit ) return 0;
-  p = db->aDb[0].pBt;
-  if( !p->zMergeSourceSpec ) return 0;
-  if( prollyHashCompare(&p->mergeSourceSpecCommit, pMergeCommit)!=0 ) return 0;
-  return p->zMergeSourceSpec;
-}
-
-void doltliteGetSessionRebaseState(sqlite3 *db, u8 *pIsRebasing,
-                                    ProllyHash *pPreRebaseCat,
-                                    ProllyHash *pRebaseOnto,
-                                    const char **pzOrigBranch,
-                                    const char **pzReturnBranch){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    /* Callers want a boolean; META_MIRROR is persist-mode only. */
-    if( pIsRebasing ) *pIsRebasing = p->isRebasing & WS_REBASE_FLAG_ACTIVE;
-    if( pPreRebaseCat ) memcpy(pPreRebaseCat, &p->preRebaseWorkingCat, sizeof(ProllyHash));
-    if( pRebaseOnto ) memcpy(pRebaseOnto, &p->rebaseOntoCommit, sizeof(ProllyHash));
-    if( pzOrigBranch ) *pzOrigBranch = p->zRebaseOrigBranch;
-    if( pzReturnBranch ) *pzReturnBranch = p->zRebaseReturnBranch;
-  }else{
-    if( pIsRebasing ) *pIsRebasing = 0;
-    if( pPreRebaseCat ) memset(pPreRebaseCat, 0, sizeof(ProllyHash));
-    if( pRebaseOnto ) memset(pRebaseOnto, 0, sizeof(ProllyHash));
-    if( pzOrigBranch ) *pzOrigBranch = 0;
-    if( pzReturnBranch ) *pzReturnBranch = 0;
-  }
-}
-
-u8 doltliteGetSessionRebaseFlags(sqlite3 *db){
-  if( db && db->nDb>0 && db->aDb[0].pBt ) return db->aDb[0].pBt->isRebasing;
-  return 0;
-}
-
-/* True on dolt_rebase_<orig>, where dolt_rebase is the plan rather than a
-** user table of the same name. */
-int doltliteSessionOnRebasePlan(sqlite3 *db){
-  u8 rebasing = 0;
-  const char *zOrig = 0;
-  const char *zBranch;
-  char *zWorking;
-  int onPlan = 0;
-
-  doltliteGetSessionRebaseState(db, &rebasing, 0, 0, &zOrig, 0);
-  if( !rebasing || !zOrig || !zOrig[0] ) return 0;
-  zBranch = doltliteGetSessionBranch(db);
-  if( !zBranch || !zBranch[0] ) return 0;
-  zWorking = sqlite3_mprintf("dolt_rebase_%s", zOrig);
-  if( !zWorking ) return 0;
-  onPlan = sqlite3_stricmp(zBranch, zWorking)==0;
-  sqlite3_free(zWorking);
-  return onPlan;
-}
-
-int doltliteSetSessionRebaseState(sqlite3 *db, u8 isRebasing,
-                                   const ProllyHash *pPreRebaseCat,
-                                   const ProllyHash *pRebaseOnto,
-                                   const char *zOrigBranch,
-                                   const char *zReturnBranch){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    char *zNewOrigBranch = 0;
-    char *zNewReturnBranch = 0;
-    int rc;
-    if( (zOrigBranch && strlen(zOrigBranch)>=WS_REBASE_BRANCH_LEN)
-     || (zReturnBranch && strlen(zReturnBranch)>=WS_REBASE_BRANCH_LEN) ){
-      return SQLITE_TOOBIG;
-    }
-    if( zOrigBranch ){
-      zNewOrigBranch = sqlite3_mprintf("%s", zOrigBranch);
-      if( !zNewOrigBranch ) return SQLITE_NOMEM;
-    }
-    if( zReturnBranch ){
-      zNewReturnBranch = sqlite3_mprintf("%s", zReturnBranch);
-      if( !zNewReturnBranch ){
-        sqlite3_free(zNewOrigBranch);
-        return SQLITE_NOMEM;
-      }
-    }
-    rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ){
-      sqlite3_free(zNewOrigBranch);
-      sqlite3_free(zNewReturnBranch);
-      return rc;
-    }
-    p->isRebasing = isRebasing;
-    if( (isRebasing & WS_REBASE_FLAG_EDIT)==0 ){
-      memset(&p->rebaseEditCommit, 0, sizeof(p->rebaseEditCommit));
-    }
-    if( pPreRebaseCat ) memcpy(&p->preRebaseWorkingCat, pPreRebaseCat, sizeof(ProllyHash));
-    else memset(&p->preRebaseWorkingCat, 0, sizeof(ProllyHash));
-    if( pRebaseOnto ) memcpy(&p->rebaseOntoCommit, pRebaseOnto, sizeof(ProllyHash));
-    else memset(&p->rebaseOntoCommit, 0, sizeof(ProllyHash));
-    sqlite3_free(p->zRebaseOrigBranch);
-    p->zRebaseOrigBranch = zNewOrigBranch;
-    sqlite3_free(p->zRebaseReturnBranch);
-    p->zRebaseReturnBranch = zNewReturnBranch;
-  }
-  return SQLITE_OK;
-}
-
-int doltliteClearSessionRebaseState(sqlite3 *db){
-  return doltliteSetSessionRebaseState(db, 0, 0, 0, 0, 0);
-}
-
-void doltliteGetSessionRebaseEditCommit(sqlite3 *db, ProllyHash *pCommit){
-  if( db && db->nDb>0 && db->aDb[0].pBt && pCommit ){
-    memcpy(pCommit, &db->aDb[0].pBt->rebaseEditCommit, sizeof(ProllyHash));
-  }else if( pCommit ){
-    memset(pCommit, 0, sizeof(ProllyHash));
-  }
-}
-
-void doltliteSetSessionRebaseEditCommit(sqlite3 *db, const ProllyHash *pCommit){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    if( pCommit ){
-      memcpy(&db->aDb[0].pBt->rebaseEditCommit, pCommit, sizeof(ProllyHash));
-    }else{
-      memset(&db->aDb[0].pBt->rebaseEditCommit, 0, sizeof(ProllyHash));
-    }
-  }
-}
-
 int doltliteBranchWorkingSetRebaseFlags(
   sqlite3 *db,
   const char *zBranch,
   u8 *pFlags
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
+  BtreeBranchState ws;
   int rc;
 
   if( pFlags ) *pFlags = 0;
   if( !cs || !zBranch || !zBranch[0] ) return SQLITE_OK;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, 0, 0, 0, 0, 0, 0,
-                               pFlags, 0, 0, 0, 0, 0);
-  if( rc==SQLITE_EMPTY ){
-    if( pFlags ) *pFlags = 0;
-    return SQLITE_OK;
-  }
+  rc = btreeLoadWorkingSetState(cs, zBranch, 0, &ws);
+  if( rc==SQLITE_EMPTY ) return SQLITE_OK;
+  if( rc==SQLITE_OK && pFlags ) *pFlags = ws.isRebasing;
   return rc;
 }
 
@@ -1685,18 +1046,25 @@ int doltliteBranchWorkingSetRebaseOrig(
   char **pzReturn
 ){
   ChunkStore *cs = doltliteGetChunkStore(db);
+  BtreeBranchState ws;
   int rc;
 
   *pFlags = 0;
   *pzOrig = 0;
   if( pzReturn ) *pzReturn = 0;
   if( !cs || !zBranch || !zBranch[0] ) return SQLITE_OK;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, 0, 0, 0, 0, 0, 0,
-                               pFlags, 0, 0, pzOrig, pzReturn, 0);
-  if( rc==SQLITE_EMPTY ){
-    *pFlags = 0;
-    return SQLITE_OK;
+  rc = btreeLoadWorkingSetState(cs, zBranch, 1, &ws);
+  if( rc==SQLITE_EMPTY ) return SQLITE_OK;
+  if( rc==SQLITE_OK ){
+    *pFlags = ws.isRebasing;
+    *pzOrig = ws.zRebaseOrigBranch;
+    ws.zRebaseOrigBranch = 0;
+    if( pzReturn ){
+      *pzReturn = ws.zRebaseReturnBranch;
+      ws.zRebaseReturnBranch = 0;
+    }
   }
+  btreeClearBranchState(&ws);
   return rc;
 }
 
@@ -1744,282 +1112,6 @@ int doltliteConfirmBranchWorkingCatalog(
   return rc;
 }
 
-int doltliteSessionHasUnresolvedConflicts(sqlite3 *db){
-  Btree *p;
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return 0;
-  p = db->aDb[0].pBt;
-  return !prollyHashIsEmpty(&p->vc.conflictsCatalogHash);
-}
-
-int doltliteGetSessionConflictsCatalog(sqlite3 *db, ProllyHash *pHash){
-  Btree *p;
-  ChunkStore *pStore;
-  const char *zBr;
-  u8 isMerging = 0;
-  int rc;
-  if( pHash ) memset(pHash, 0, sizeof(*pHash));
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt || !pHash ){
-    return SQLITE_ERROR;
-  }
-  p = db->aDb[0].pBt;
-  /* Nested SQL can end the B-tree read while an outer reader is still active. */
-  if( db->nVdbeRead>0 || !db->autoCommit
-   || sqlite3_txn_state(db, "main")!=SQLITE_TXN_NONE || db->pSavepoint ){
-    /* Cherry-pick/revert record conflicts without isMerging. */
-    memcpy(pHash, &p->vc.conflictsCatalogHash, sizeof(*pHash));
-    return SQLITE_OK;
-  }
-  if( db->autoCommit && sqlite3_txn_state(db, "main")==SQLITE_TXN_NONE ){
-    /* Idle: refresh so the in-memory read sees the durable working set.
-    ** The graph lock is exclusive, so a read-only connection taking it here
-    ** would stall writers to do a read it never needs to serialize. */
-    pStore = p->pBt->pStore;
-    if( !pStore->readOnly && chunkStoreLockAndRefresh(pStore)==SQLITE_OK ){
-      (void)chunkStoreForceRefresh(pStore);
-      chunkStoreUnlock(pStore);
-    }
-  }
-  zBr = p->zBranch ? p->zBranch : "main";
-  rc = btreeLoadWorkingSetBlob(p->pBt->pStore, zBr,
-                               0, 0, 0, &isMerging,
-                               0, pHash, 0, 0, 0, 0, 0, 0);
-  if( rc==SQLITE_EMPTY ) rc = SQLITE_OK;
-  if( rc!=SQLITE_OK || !isMerging ){
-    memset(pHash, 0, sizeof(*pHash));
-  }
-  return rc;
-}
-
-void *doltliteVirtualBaseMerge(sqlite3 *db){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    return db->aDb[0].pBt->pVirtualBaseMerge;
-  }
-  return 0;
-}
-
-void *doltliteSetVirtualBaseMerge(sqlite3 *db, void *pMerge){
-  void *pPrev = 0;
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    pPrev = db->aDb[0].pBt->pVirtualBaseMerge;
-    db->aDb[0].pBt->pVirtualBaseMerge = pMerge;
-  }
-  return pPrev;
-}
-
-int doltliteSetSessionConflictsCatalog(sqlite3 *db, const ProllyHash *pHash){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    memcpy(&p->vc.conflictsCatalogHash, pHash, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-int doltliteSetSessionConflictsTheirCatalog(sqlite3 *db, const ProllyHash *pHash){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    memcpy(&p->vc.conflictsTheirCatalog, pHash, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-int doltliteSetSessionConflictsBaseCatalog(sqlite3 *db, const ProllyHash *pHash){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    p->vc.conflictsBaseCatalog = *pHash;
-  }
-  return SQLITE_OK;
-}
-
-void doltliteGetSessionConflictsBaseCatalog(sqlite3 *db, ProllyHash *pHash){
-  memset(pHash, 0, sizeof(*pHash));
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    *pHash = db->aDb[0].pBt->vc.conflictsBaseCatalog;
-  }
-}
-
-int doltliteSetSessionConflictsSourceCommit(sqlite3 *db, const ProllyHash *pHash){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    memcpy(&p->vc.conflictsSourceCommit, pHash, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-void doltliteGetSessionConflictsSourceCommit(sqlite3 *db, ProllyHash *pHash){
-  memset(pHash, 0, sizeof(*pHash));
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    memcpy(pHash, &db->aDb[0].pBt->vc.conflictsSourceCommit, sizeof(*pHash));
-  }
-}
-
-void doltliteGetSessionConflictsTheirCatalog(sqlite3 *db, ProllyHash *pHash){
-  memset(pHash, 0, sizeof(*pHash));
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    memcpy(pHash, &db->aDb[0].pBt->vc.conflictsTheirCatalog, sizeof(*pHash));
-  }
-}
-
-void doltliteGetSessionConstraintViolationsCatalog(sqlite3 *db, ProllyHash *pHash){
-  if( pHash ) memset(pHash, 0, sizeof(*pHash));
-  if( db && db->nDb>0 && db->aDb[0].pBt && pHash ){
-    memcpy(pHash, &db->aDb[0].pBt->vc.constraintViolationsHash, sizeof(ProllyHash));
-  }
-}
-
-int doltliteGetSessionTableRoot(
-  sqlite3 *db, Pgno iTable, ProllyHash *pRoot, u8 *pFlags
-){
-  Btree *pBtree;
-  struct TableEntry *pTE;
-  if( pRoot ) memset(pRoot, 0, sizeof(*pRoot));
-  if( pFlags ) *pFlags = 0;
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
-  pBtree = db->aDb[0].pBt;
-  pTE = catFind(&pBtree->cat, iTable);
-  if( !pTE ) return SQLITE_NOTFOUND;
-  if( pRoot ) memcpy(pRoot, &pTE->root, sizeof(ProllyHash));
-  if( pFlags ) *pFlags = pTE->flags;
-  return SQLITE_OK;
-}
-
-int doltliteSetSessionConstraintViolationsCatalog(sqlite3 *db, const ProllyHash *pHash){
-  static const ProllyHash emptyHash = {{0}};
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    Btree *p = db->aDb[0].pBt;
-    int rc = sessionStateSyncSavepoints(p);
-    if( rc!=SQLITE_OK ) return rc;
-    memcpy(&p->vc.constraintViolationsHash,
-           pHash ? pHash : &emptyHash, sizeof(ProllyHash));
-  }
-  return SQLITE_OK;
-}
-
-void doltliteSaveSessionVcSnapshot(
-  sqlite3 *db,
-  DoltliteSessionVcSnapshot *pOut
-){
-  memset(pOut, 0, sizeof(*pOut));
-  doltliteGetSessionStaged(db, &pOut->stagedCatalog);
-  doltliteGetSessionMergeState(db, &pOut->isMerging,
-                               &pOut->mergeCommitHash,
-                               &pOut->conflictsCatalogHash);
-  doltliteGetSessionConstraintViolationsCatalog(
-      db, &pOut->constraintViolationsHash);
-  pOut->pendingReplayCommit = doltliteSessionHasPendingReplayCommit(db)!=0;
-  doltliteGetSessionReplayState(db, &pOut->replayKind,
-                                &pOut->replaySnapshot,
-                                &pOut->replayStaged,
-                                &pOut->replayViolations,
-                                &pOut->replayWorkingSetBasis);
-  doltliteGetSessionReplaySeries(db, &pOut->replaySeries);
-}
-
-int doltliteRestoreSessionVcSnapshot(
-  sqlite3 *db,
-  const DoltliteSessionVcSnapshot *pIn
-){
-  int rc = doltliteSetSessionStaged(db, &pIn->stagedCatalog);
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionMergeState(db, pIn->isMerging,
-                                      &pIn->mergeCommitHash,
-                                      &pIn->conflictsCatalogHash);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConstraintViolationsCatalog(
-        db, &pIn->constraintViolationsHash);
-  }
-  if( rc==SQLITE_OK ){
-    if( pIn->pendingReplayCommit ){
-      if( pIn->replayKind ){
-        rc = doltliteSetSessionReplayState(db, pIn->replayKind,
-                                           &pIn->replaySnapshot,
-                                           &pIn->replayStaged,
-                                           &pIn->replayViolations,
-                                           &pIn->replayWorkingSetBasis);
-      }else{
-        rc = doltliteSetSessionPendingReplayCommit(db, 1);
-      }
-      if( rc==SQLITE_OK ){
-        rc = doltliteSetSessionReplaySeries(db, &pIn->replaySeries);
-      }
-    }else{
-      rc = doltliteSetSessionPendingReplayCommit(db, 0);
-    }
-  }
-  return rc;
-}
-
-int doltliteSessionHasConstraintViolations(sqlite3 *db){
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return 0;
-  return !prollyHashIsEmpty(&db->aDb[0].pBt->vc.constraintViolationsHash);
-}
-
-void *doltliteGetCvBatch(sqlite3 *db){
-  if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return 0;
-  return db->aDb[0].pBt->pCvBatch;
-}
-
-void doltliteSetCvBatch(sqlite3 *db, void *pBatch){
-  if( db && db->nDb>0 && db->aDb[0].pBt ){
-    db->aDb[0].pBt->pCvBatch = pBatch;
-  }
-}
-
-int doltliteSeedSessionHashes(
-  sqlite3 *db,
-  ChunkStore *cs,
-  int (*xPush)(void*, const ProllyHash*),
-  void *pCtx
-){
-  int i, rc = SQLITE_OK;
-  if( !db || !cs || !xPush ) return SQLITE_OK;
-  for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
-    Btree *pBt = db->aDb[i].pBt;
-    if( !pBt || pBt->pOps!=&prollyBtreeOps || !pBt->pBt ) continue;
-    if( pBt->pBt->pStore!=cs ) continue;
-    /* Detached heads are not reachable from any ref. */
-    rc = xPush(pCtx, &pBt->headCommit);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.stagedCatalog);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.mergeCommitHash);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.conflictsCatalogHash);
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(&pBt->vc.conflictsCatalogHash) ){
-      rc = xPush(pCtx, &pBt->vc.conflictsTheirCatalog);
-      if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.conflictsBaseCatalog);
-      if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.conflictsSourceCommit);
-    }
-    if( rc==SQLITE_OK && pBt->vc.pendingReplayCommit && pBt->vc.replayKind ){
-      rc = xPush(pCtx, &pBt->vc.replaySnapshot);
-      if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.replayStaged);
-      if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.replayViolations);
-    }
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.replaySeries.snapshot);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.replaySeries.staged);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.replaySeries.violations);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.replaySeries.remaining);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->preRebaseWorkingCat);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->rebaseOntoCommit);
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->vc.constraintViolationsHash);
-    /* Amend replaces this commit; the session still needs its message. */
-    if( rc==SQLITE_OK ) rc = xPush(pCtx, &pBt->rebaseEditCommit);
-    /* Live catalog roots, including a runtime master root GC would otherwise drop. */
-    {
-      int k;
-      for(k=0; rc==SQLITE_OK && k<pBt->cat.n; k++){
-        rc = xPush(pCtx, &pBt->cat.a[k].root);
-      }
-    }
-  }
-  return rc;
-}
-
 int doltliteSaveWorkingSetWithHash(sqlite3 *db, const ProllyHash *pWorkingCatHash){
   ChunkStore *cs = doltliteGetChunkStore(db);
   Btree *pBtree;
@@ -2057,16 +1149,11 @@ int doltliteSaveWorkingSetWithHash(sqlite3 *db, const ProllyHash *pWorkingCatHas
     pBtree->isRebasing = (u8)(pBtree->isRebasing | WS_REBASE_FLAG_META_MIRROR);
   }
 
-  rc = btreeStoreWorkingSetBlob(cs, zBranch, &workingCatHash,
-                                &pBtree->headCommit, &pBtree->vc.stagedCatalog,
-                                pBtree->vc.isMerging, &pBtree->vc.mergeCommitHash,
-                                &pBtree->vc.conflictsCatalogHash,
-                                pBtree->isRebasing,
-                                &pBtree->preRebaseWorkingCat,
-                                &pBtree->rebaseOntoCommit,
-                                pBtree->zRebaseOrigBranch,
-                                pBtree->zRebaseReturnBranch,
-                                &pBtree->vc.constraintViolationsHash);
+  {
+    BtreeBranchState ws;
+    btreeSessionWorkingSetState(pBtree, &workingCatHash, &pBtree->headCommit, &ws);
+    rc = btreeStoreWorkingSetState(cs, zBranch, &ws);
+  }
   if( rc!=SQLITE_OK ) return rc;
 
   if( mirrorReturn ){
@@ -2115,171 +1202,6 @@ int doltliteCommitWorkingSetWithHash(sqlite3 *db, const ProllyHash *pWorkingCatH
   return doltlitePersistWorkingSetWithHash(db, pWorkingCatHash);
 }
 
-/* The session's branch name does not outlive the checkout that leaves it,
-** and the checkout itself writes. */
-int doltliteNoteTxnLeaving(sqlite3 *db){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( !p ) return SQLITE_OK;
-  sqlite3_free(p->zTxnLeaving);
-  p->bTxnLeavingWrote = (u8)doltliteBtreeTxnWrote(p);
-  p->txnLeavingBase = p->committedCatalogHash;
-  p->zTxnLeaving = sqlite3_mprintf("%s", p->zBranch ? p->zBranch : "main");
-  return p->zTxnLeaving ? SQLITE_OK : SQLITE_NOMEM;
-}
-
-static const char *txnLeftFind(Btree *p, const char *zName){
-  char *zKey;
-  const char *z;
-  if( !p->zTxnLeftDirty ) return 0;
-  zKey = sqlite3_mprintf("\n%s\t", zName);
-  if( !zKey ) return 0;
-  z = strstr(p->zTxnLeftDirty, zKey);
-  if( z ) z += strlen(zKey);
-  sqlite3_free(zKey);
-  return z;
-}
-
-static void txnLeftBase(const char *zHex, ProllyHash *pBase){
-  int i;
-  memset(pBase, 0, sizeof(*pBase));
-  for(i=0; i<PROLLY_HASH_SIZE && zHex[2*i] && zHex[2*i+1]; i++){
-    pBase->data[i] = (u8)((sqlite3HexToInt(zHex[2*i])<<4)
-                          | sqlite3HexToInt(zHex[2*i+1]));
-  }
-}
-
-int doltliteMarkTxnCheckout(
-  sqlite3 *db,
-  const ProllyHash *pLeftCatalog,
-  const ProllyHash *pArrival
-){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  const char *zLeft;
-  const ProllyHash *pBase;
-  int bDirty;
-  if( !p ) return SQLITE_OK;
-  zLeft = p->zTxnLeaving;
-  pBase = p->bTxnCheckout ? &p->txnArrivalCatalog : &p->txnLeavingBase;
-  bDirty = pLeftCatalog
-      ? prollyHashCompare(pLeftCatalog, pBase)!=0
-      : (!p->bTxnCheckout && p->bTxnLeavingWrote);
-  if( bDirty && zLeft && !txnLeftFind(p, zLeft) ){
-    static const char zHexDigits[] = "0123456789abcdef";
-    char zHex[2*PROLLY_HASH_SIZE+1];
-    char *zNew;
-    int i;
-    for(i=0; i<PROLLY_HASH_SIZE; i++){
-      zHex[2*i] = zHexDigits[pBase->data[i]>>4];
-      zHex[2*i+1] = zHexDigits[pBase->data[i]&15];
-    }
-    zHex[2*PROLLY_HASH_SIZE] = 0;
-    zNew = sqlite3_mprintf("%s%s\t%s\n",
-        p->zTxnLeftDirty ? p->zTxnLeftDirty : "\n", zLeft, zHex);
-    if( !zNew ) return SQLITE_NOMEM;
-    sqlite3_free(p->zTxnLeftDirty);
-    p->zTxnLeftDirty = zNew;
-  }
-  p->txnArrivalCatalog = *pArrival;
-  p->txnArrivalStaged = p->vc.stagedCatalog;
-  p->bTxnCheckout = 1;
-  return SQLITE_OK;
-}
-
-/* A branch stays listed after ROLLBACK TO undoes what was written on it.
-** It still holds this transaction's writes only while its working set
-** differs from the catalog it had before them. */
-static int txnLeftStillDirty(Btree *p, const char *zName, int nName,
-                             const char *zHex){
-  ProllyHash base, cur;
-  char *z = sqlite3_mprintf("%.*s", nName, zName);
-  int rc;
-  if( !z ) return 1;
-  txnLeftBase(zHex, &base);
-  rc = btreeReadWorkingCatalog(p->pBt->pStore, z, &cur, 0);
-  sqlite3_free(z);
-  if( rc==SQLITE_NOTFOUND ) return 0;
-  if( rc!=SQLITE_OK ) return 1;
-  return prollyHashCompare(&cur, &base)!=0;
-}
-
-static int txnLeftOtherDirty(Btree *p){
-  const char *zCur = p->zBranch ? p->zBranch : "main";
-  const char *z;
-  int nOther = 0;
-  for(z=p->zTxnLeftDirty+1; *z; ){
-    const char *zTab = strchr(z, '\t');
-    const char *zEnd = zTab ? strchr(zTab, '\n') : 0;
-    if( !zEnd ) break;
-    if( ((size_t)(zTab-z)!=strlen(zCur) || memcmp(z, zCur, zTab-z)!=0)
-     && txnLeftStillDirty(p, z, (int)(zTab-z), zTab+1) ){
-      nOther++;
-    }
-    z = zEnd+1;
-  }
-  return nOther;
-}
-
-/* As in Dolt, dolt_commit commits one branch. True when the transaction
-** checked out and holds uncommitted writes on more than one branch, counting
-** those it left and the one it is on. */
-int doltliteTxnCheckoutSplitsCommit(sqlite3 *db){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  const char *zCurBase;
-  ProllyHash live, base;
-  int nOther;
-  if( !p || !p->bTxnCheckout || !p->zTxnLeftDirty ) return 0;
-  nOther = txnLeftOtherDirty(p);
-  if( nOther==0 ) return 0;
-  if( nOther>1 ) return 1;
-  /* Staging is a write to this branch's working set too. */
-  if( prollyHashCompare(&p->vc.stagedCatalog, &p->txnArrivalStaged)!=0 ){
-    return 1;
-  }
-  {
-    u8 *data = 0;
-    int nData = 0;
-    int rc = doltliteFlushAndSerializeBtreeCatalog(p, &data, &nData);
-    if( rc==SQLITE_OK ){
-      rc = chunkStorePut(p->pBt->pStore, data, nData, &live);
-    }
-    sqlite3_free(data);
-    if( rc!=SQLITE_OK ) return 0;
-  }
-  /* Back on a branch it left dirty, the arrival catalog already holds
-  ** this transaction's writes. */
-  zCurBase = txnLeftFind(p, p->zBranch ? p->zBranch : "main");
-  if( zCurBase ){
-    txnLeftBase(zCurBase, &base);
-    return prollyHashCompare(&live, &base)!=0;
-  }
-  return prollyHashCompare(&live, &p->txnArrivalCatalog)!=0;
-}
-
-/* The transaction left uncommitted writes on a branch other than the one
-** it is on. */
-int doltliteTxnCheckoutLeftOtherDirty(sqlite3 *db){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  if( !p || !p->bTxnCheckout || !p->zTxnLeftDirty ) return 0;
-  return txnLeftOtherDirty(p)>0;
-}
-
-int doltliteTxnCheckoutOwnsGraphLock(sqlite3 *db){
-  Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
-  return p && p->bTxnCheckout && p->inTrans==TRANS_WRITE
-      && p->pBt->bOwnsGraphLock;
-}
-
-void doltliteAdoptRollbackBaseline(
-  sqlite3 *db,
-  const ProllyHash *pCatalogHash
-){
-  Btree *pBtree;
-  if( !db || db->nDb<=0 || !pCatalogHash ) return;
-  pBtree = db->aDb[0].pBt;
-  if( !pBtree ) return;
-  btreeStoreCommittedFromCurrent(pBtree, pCatalogHash);
-}
-
 int doltliteGetPersistedWorkingCatalogHash(sqlite3 *db, ProllyHash *pCatHash){
   ChunkStore *cs = doltliteGetChunkStore(db);
   Btree *pBtree;
@@ -2298,89 +1220,178 @@ int doltliteBranchWorkingSetIsRebasing(
   const char *zBranch,
   int *pActive
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  u8 isRebasing = 0;
-  int rc;
-
-  if( pActive ) *pActive = 0;
-  if( !cs || !zBranch || !zBranch[0] ) return SQLITE_OK;
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, 0, 0, 0, 0, 0, 0,
-                               &isRebasing, 0, 0, 0, 0, 0);
-  if( rc==SQLITE_EMPTY ) return SQLITE_OK;
-  if( rc!=SQLITE_OK ) return rc;
-  if( pActive ) *pActive = isRebasing!=0;
-  return SQLITE_OK;
+  u8 flags = 0;
+  int rc = doltliteBranchWorkingSetRebaseFlags(db, zBranch, &flags);
+  if( pActive ) *pActive = (rc==SQLITE_OK && flags!=0);
+  return rc;
 }
 
 int doltliteLoadWorkingSet(sqlite3 *db, const char *zBranch){
   ChunkStore *cs = doltliteGetChunkStore(db);
   Btree *pBtree;
-  ProllyHash stagedCatalog;
-  ProllyHash mergeCommitHash;
-  ProllyHash conflictsCatalogHash;
-  ProllyHash preRebaseWorkingCat;
-  ProllyHash rebaseOntoCommit;
-  ProllyHash constraintViolationsHash;
-  char *zNewRebaseOrigBranch = 0;
-  char *zNewRebaseReturnBranch = 0;
-  u8 isMerging = 0;
-  u8 isRebasing = 0;
+  BtreeBranchState state;
   int rc;
 
   if( !db || db->nDb<=0 || !db->aDb[0].pBt ) return SQLITE_ERROR;
   pBtree = db->aDb[0].pBt;
   if( !cs ) return SQLITE_ERROR;
 
-  rc = btreeLoadWorkingSetBlob(cs, zBranch, 0, 0,
-                               &stagedCatalog,
-                               &isMerging, &mergeCommitHash,
-                               &conflictsCatalogHash,
-                               &isRebasing,
-                               &preRebaseWorkingCat,
-                               &rebaseOntoCommit,
-                               &zNewRebaseOrigBranch,
-                               &zNewRebaseReturnBranch,
-                               &constraintViolationsHash);
-  if( rc == SQLITE_EMPTY ){
-    memset(&pBtree->vc.stagedCatalog, 0, sizeof(ProllyHash));
-    pBtree->vc.isMerging = 0;
-    btreeClearReplayState(pBtree);
-    memset(&pBtree->vc.mergeCommitHash, 0, sizeof(ProllyHash));
-    memset(&pBtree->vc.conflictsCatalogHash, 0, sizeof(ProllyHash));
-    pBtree->isRebasing = 0;
-    memset(&pBtree->rebaseEditCommit, 0, sizeof(pBtree->rebaseEditCommit));
-    memset(&pBtree->preRebaseWorkingCat, 0, sizeof(ProllyHash));
-    memset(&pBtree->rebaseOntoCommit, 0, sizeof(ProllyHash));
-    sqlite3_free(pBtree->zRebaseOrigBranch);
-    pBtree->zRebaseOrigBranch = 0;
-    sqlite3_free(pBtree->zRebaseReturnBranch);
-    pBtree->zRebaseReturnBranch = 0;
-    memset(&pBtree->vc.constraintViolationsHash, 0, sizeof(ProllyHash));
-    return SQLITE_OK;
-  }
+  rc = btreeLoadWorkingSetState(cs, zBranch, 1, &state);
+  if( rc==SQLITE_EMPTY ) rc = SQLITE_OK;
   if( rc==SQLITE_OK ){
-    pBtree->vc.stagedCatalog = stagedCatalog;
-    pBtree->vc.isMerging = isMerging;
-    pBtree->vc.mergeCommitHash = mergeCommitHash;
-    pBtree->vc.conflictsCatalogHash = conflictsCatalogHash;
-    pBtree->isRebasing = isRebasing;
-    pBtree->preRebaseWorkingCat = preRebaseWorkingCat;
-    pBtree->rebaseOntoCommit = rebaseOntoCommit;
-    pBtree->vc.constraintViolationsHash = constraintViolationsHash;
-    btreeClearReplayState(pBtree);
-    sqlite3_free(pBtree->zRebaseOrigBranch);
-    pBtree->zRebaseOrigBranch = zNewRebaseOrigBranch;
-    sqlite3_free(pBtree->zRebaseReturnBranch);
-    pBtree->zRebaseReturnBranch = zNewRebaseReturnBranch;
-    if( (isRebasing & WS_REBASE_FLAG_EDIT)==0 ){
-      memset(&pBtree->rebaseEditCommit, 0, sizeof(pBtree->rebaseEditCommit));
-    }
+    btreeApplyBranchStateToSession(pBtree, &state, 0);
   }else{
-    sqlite3_free(zNewRebaseOrigBranch);
-    sqlite3_free(zNewRebaseReturnBranch);
+    btreeClearBranchState(&state);
   }
   return rc;
 }
 
+static const char *sharedSeqTableName(
+  Btree *pBtree,
+  const struct TableEntry *pTE
+){
+  sqlite3 *db;
+  int i;
+  if( !pBtree || !pTE || pTE->iTable<=1 ) return 0;
+  db = pBtree->db;
+  if( db ){
+    for(i=0; i<db->nDb; i++){
+      Schema *pSchema;
+      HashElem *k;
+      if( db->aDb[i].pBt!=pBtree ) continue;
+      if( i==1 ) return 0;
+      pSchema = db->aDb[i].pSchema;
+      if( !pSchema ) break;
+      for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
+        Table *pTab = (Table*)sqliteHashData(k);
+        if( pTab && pTab->tnum>0 && pTab->tnum==(Pgno)pTE->iTable ){
+          if( (pTab->tabFlags & TF_Autoincrement)!=0
+           || !HasRowid(pTab) || IsVirtual(pTab) || IsView(pTab)
+           || sqlite3StrNICmp(pTab->zName, "sqlite_", 7)==0 ){
+            return 0;
+          }
+          return pTab->zName;
+        }
+      }
+      break;
+    }
+  }
+  if( pTE->zName && sqlite3StrNICmp(pTE->zName, "sqlite_", 7)!=0 ){
+    return pTE->zName;
+  }
+  return 0;
+}
+
+i64 doltliteBtreeSharedSeqMax(BtCursor *pCur){
+  Btree *pBtree;
+  struct TableEntry *pTE;
+  Schema *pBtreeSchema;
+  ChunkStore *cs;
+  const char *zName;
+  i64 maxSeq = 0;
+  sqlite3 *db;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps || pCur->pgnoRoot<=1 ) return 0;
+  pBtree = pCur->pBtree;
+  pTE = cursorTableEntry(pCur);
+  if( !pTE ) return 0;
+  if( pTE->bHasMaxInsertedRowid ) maxSeq = pTE->iMaxInsertedRowid;
+  pBtreeSchema = (Schema*)pBtree->pSchema;
+  if( pCur->cachedTabValid && pBtreeSchema
+   && pCur->pCachedSchema==pBtreeSchema
+   && pCur->cachedSchemaCookie==pBtreeSchema->schema_cookie
+   && pCur->cachedSchemaGen==pBtreeSchema->iGeneration
+   && pCur->pCachedTab ){
+    zName = pCur->pCachedTab->zName;
+  }else{
+    zName = sharedSeqTableName(pBtree, pTE);
+  }
+  if( zName && sqlite3StrNICmp(zName, "sqlite_", 7)==0 ){
+    return maxSeq;
+  }
+  cs = pCur->pBt ? pCur->pBt->pStore : 0;
+  if( cs && zName ){
+    i64 storeSeq = chunkStoreGetSequenceValue(cs, zName);
+    if( storeSeq > maxSeq ) maxSeq = storeSeq;
+  }
+  db = pBtree->db;
+  if( db && db->nDb>2 && cs && zName ){
+    int i, j;
+    for(i=0; i<db->nDb; i++){
+      Btree *q = db->aDb[i].pBt;
+      if( !q || q==pBtree || !btreeIsProlly(q) || !q->pBt
+       || q->pBt->pStore!=cs ){
+        continue;
+      }
+      for(j=0; j<q->cat.n; j++){
+        const struct TableEntry *pOther = &q->cat.a[j];
+        const char *zOther;
+        if( !pOther->bHasMaxInsertedRowid ) continue;
+        zOther = sharedSeqTableName(q, pOther);
+        if( zOther && sqlite3StrICmp(zOther, zName)==0
+         && pOther->iMaxInsertedRowid > maxSeq ){
+          maxSeq = pOther->iMaxInsertedRowid;
+        }
+      }
+    }
+  }
+  return maxSeq;
+}
+
+void doltliteBtreeNoteSharedSeq(BtCursor *pCur, i64 iRowid){
+  sqlite3 *db;
+  struct TableEntry *pTE;
+  if( !pCur || pCur->pCurOps!=&prollyCursorOps
+   || pCur->pgnoRoot<=1 || iRowid<=0 ){
+    return;
+  }
+  db = pCur->pBtree ? pCur->pBtree->db : 0;
+  if( db && (db->mDbFlags & DBFLAG_Vacuum)!=0 ) return;
+  pTE = cursorTableEntry(pCur);
+  if( pTE && (!pTE->bHasMaxInsertedRowid || iRowid > pTE->iMaxInsertedRowid) ){
+    pTE->iMaxInsertedRowid = iRowid;
+    pTE->bHasMaxInsertedRowid = 1;
+  }
+}
+
+int doltliteBtreeFlushPendingSequences(Btree *pBtree){
+  ChunkStore *cs;
+  int i;
+  if( !pBtree || !btreeIsProlly(pBtree) || !pBtree->pBt ) return SQLITE_OK;
+  cs = pBtree->pBt->pStore;
+  if( !cs ) return SQLITE_OK;
+  for(i=0; i<pBtree->cat.n; i++){
+    struct TableEntry *pTE = &pBtree->cat.a[i];
+    const char *zName;
+    if( !pTE->bHasMaxInsertedRowid ) continue;
+    zName = sharedSeqTableName(pBtree, pTE);
+    if( zName ){
+      int rc = chunkStoreBumpSequence(cs, zName, pTE->iMaxInsertedRowid);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    pTE->bHasMaxInsertedRowid = 0;
+    pTE->iMaxInsertedRowid = 0;
+  }
+  return SQLITE_OK;
+}
+
+void doltliteBtreeClearPendingSequence(Btree *pBtree, const char *zName){
+  int i;
+  if( !pBtree || !btreeIsProlly(pBtree) ) return;
+  for(i=0; i<pBtree->cat.n; i++){
+    struct TableEntry *pTE = &pBtree->cat.a[i];
+    if( !pTE->bHasMaxInsertedRowid ) continue;
+    if( !zName ){
+      pTE->bHasMaxInsertedRowid = 0;
+      pTE->iMaxInsertedRowid = 0;
+    }else{
+      const char *zEntry = sharedSeqTableName(pBtree, pTE);
+      if( (zEntry && sqlite3StrICmp(zEntry, zName)==0)
+       || (pTE->zName && sqlite3StrICmp(pTE->zName, zName)==0) ){
+        pTE->bHasMaxInsertedRowid = 0;
+        pTE->iMaxInsertedRowid = 0;
+      }
+    }
+  }
+}
 
 #endif /* DOLTLITE_PROLLY */

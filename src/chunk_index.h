@@ -70,12 +70,18 @@ struct ChunkIndexLazy {
 struct ChunkIndex {
   ChunkIndexEntry *aIndex;
   int nIndex;
-  void *aIndexMmapBase;
-  i64 aIndexMmapSize;
   int nChunks;
   i64 iIndexOffset;
   i64 nIndexSize;
   ChunkIndexLazy lazy;
+  u64 *aBloom;
+  u32 nBloomMask;
+  const ChunkIndexEntry *pBloomFor;
+  int nBloomFor;
+  u64 bloomTag;
+  u32 *aDir;
+  const ChunkIndexEntry *pDirFor;
+  int nDirFor;
 };
 
 void chunkIndexGetEntries(const ChunkIndex *idx, int *pn, const ChunkIndexEntry **par);
@@ -96,11 +102,14 @@ int csIndexSpoolFinish(ChunkIndexSpool*);
 int csIndexSpoolCount(const ChunkIndexSpool*);
 int csIndexSpoolGet(ChunkIndexSpool*, int, ChunkIndexEntry*);
 int csIndexSpoolFind(ChunkIndexSpool*, const ProllyHash*, int*);
+int csIndexSpoolFromSortedAndRecent(struct ChunkStore*, i64, ChunkIndexSpool**);
 int csIndexSnapshot(struct ChunkStore*, int, ChunkIndexSpool**);
 void csIndexInstallFlat(ChunkIndex*);
 int csReadIndex(struct ChunkStore *cs);
 int csIndexLookup(struct ChunkStore *cs, const ProllyHash *pHash,
                   ChunkIndexEntry *pEntry, int *pFound);
+int csIndexLookupDirect(struct ChunkStore *cs, const ProllyHash *pHash,
+                        ChunkIndexEntry *pEntry, int *pFound);
 void csIndexCacheFree(struct ChunkStore *cs);
 i64 csIndexCacheSetBudget(struct ChunkStore *cs, i64 nByte);
 i64 csIndexCacheBudgetFor(struct ChunkStore *cs, i64 nByte);
@@ -108,6 +117,19 @@ int csMaterializeIndex(struct ChunkStore *cs);
 int csSearchIndex(const ChunkIndexEntry *aIdx, int nIdx, const ProllyHash *pHash);
 int csIndexEntryCmp(const void *a, const void *b);
 int csMergeIndex(struct ChunkStore *cs, ChunkIndexEntry **ppMerged, int *pnMerged);
-void csReleaseIndexBuf(ChunkIndexEntry *aIndex, void *mmapBase, i64 mmapSize);
+int csDeserializeIndexEntry(const u8 *aBuf, ChunkIndexEntry *e);
+int csVerifyIndexPageChunk(struct ChunkStore *cs, i64 iOffset, int nBody,
+                           const ProllyHash *pHash, int bCheckShape, u8 *aOut);
+
+static SQLITE_INLINE int csIndexEntryInBounds(
+  const ChunkIndexEntry *e,
+  i64 iMinOffset,
+  i64 iDataEnd
+){
+  return e->size >= 0
+      && e->offset >= iMinOffset
+      && e->offset <= iDataEnd - 4
+      && (i64)e->size <= iDataEnd - e->offset - 4;
+}
 
 #endif

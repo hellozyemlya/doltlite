@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_merge_int.h"
+#include "doltlite_ancestor.h"
 
 struct VbRow {
   i64 intKey;
@@ -43,7 +44,7 @@ static void vbRowClear(VbRow *pRow){
   memset(pRow, 0, sizeof(*pRow));
 }
 
-VirtualBaseCells *doltliteVirtualBaseCellsNew(void){
+static VirtualBaseCells *doltliteVirtualBaseCellsNew(void){
   VirtualBaseCells *p = sqlite3_malloc(sizeof(*p));
   if( p ) memset(p, 0, sizeof(*p));
   return p;
@@ -177,7 +178,7 @@ const VbRow *mergeVbFindRow(VbTable *pTab, const ThreeWayChange *pChange){
   return 0;
 }
 
-int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc){
+static int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc){
   int i, j, rc = SQLITE_OK;
   if( !pSrc ) return SQLITE_OK;
   if( !*ppDst ){
@@ -195,6 +196,11 @@ int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc
   }
   doltliteVirtualBaseCellsFree(pSrc);
   return rc;
+}
+
+int doltliteVirtualBaseMergeChecks(sqlite3 *db, const char *zTable){
+  VirtualBaseMerge *pVb = (VirtualBaseMerge*)doltliteVirtualBaseMerge(db);
+  return pVb && mergeVbFindTable(pVb->pCheck, zTable)!=0;
 }
 
 int doltliteVirtualBaseMergeTouches(sqlite3 *db, const char *zTable){
@@ -291,10 +297,8 @@ void mergeVbConflictChange(
 }
 
 
-/* Conflicted cells are numbered in the base's layout, so a table whose
-** schema the merge changes cannot be checked against them. */
 int mergeVbBind(
-  sqlite3 *db, const char *zTable, int bSchemaChanged,
+  sqlite3 *db, const char *zTable, int bPreservesBaseFields,
   VbTable **ppCheck, VirtualBaseCells **ppCollect
 ){
   VirtualBaseMerge *pVb = (VirtualBaseMerge*)doltliteVirtualBaseMerge(db);
@@ -304,20 +308,18 @@ int mergeVbBind(
   *ppCollect = pVb->pCollect;
   *ppCheck = mergeVbFindTable(pVb->pCheck, zTable);
   if( !*ppCheck ) return SQLITE_OK;
-  if( bSchemaChanged ){
+  if( !bPreservesBaseFields ){
     pVb->bRefuse = 1;
     return SQLITE_ERROR;
   }
   return mergeVbTableSort(*ppCheck);
 }
 
-#endif
-
 /* A clustered row whose columns outside the key are all NULL is stored with
 ** no value, which the row merge would read as a missing row. Give each such
 ** side the record of its key for the changes the merge compares by cell. */
 int mergeWithKeyRecords(
-  sqlite3 *db, const char *zTable, int bDropPolicy,
+  sqlite3 *db, const char *zTable, int bDropPolicy, int bVbCheck,
   const ThreeWayChange *p, ThreeWayDiffCallback xChange, void *pCtx
 ){
   ThreeWayChange keyed;
@@ -331,7 +333,13 @@ int mergeWithKeyRecords(
                || p->type==THREE_WAY_CONFLICT_DM
                || (bDropPolicy && (p->type==THREE_WAY_LEFT_MODIFY
                                 || p->type==THREE_WAY_RIGHT_MODIFY
-                                || p->type==THREE_WAY_CONVERGENT));
+                                || p->type==THREE_WAY_CONVERGENT))
+               || (bVbCheck && (p->type==THREE_WAY_LEFT_ADD
+                             || p->type==THREE_WAY_LEFT_MODIFY
+                             || p->type==THREE_WAY_LEFT_DELETE
+                             || p->type==THREE_WAY_RIGHT_ADD
+                             || p->type==THREE_WAY_RIGHT_MODIFY
+                             || p->type==THREE_WAY_RIGHT_DELETE));
   if( !zTable || !bEmpty || !bCompared ) return xChange(pCtx, p);
   rc = doltliteRecordFromClusteredKey(db, zTable, p->pKey, p->nKey,
                                       &pRec, &nRec);
@@ -356,3 +364,202 @@ int mergeWithKeyRecords(
   sqlite3_free(pRec);
   return rc;
 }
+
+int mergeWalkSharedRows(
+  sqlite3 *db,
+  const ProllyHash *pAncRoot,
+  const ProllyHash *pSideRoot,
+  u8 ancFlags,
+  u8 sideFlags,
+  int parseMode,
+  MergeSharedRowCb xRow,
+  void *pCtx
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  ProllyCache *pCache = doltliteGetCache(db);
+  ProllyCursor ancCur, sideCur;
+  DoltliteRecordInfo ancInfo, sideInfo;
+  int res = 0, rc;
+
+  if( !cs || !pCache || !pAncRoot || !pSideRoot
+   || prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot)
+   || ((ancFlags ^ sideFlags) & PROLLY_NODE_INTKEY)!=0 ){
+    return SQLITE_OK;
+  }
+  doltliteRecordInfoInit(&ancInfo);
+  doltliteRecordInfoInit(&sideInfo);
+  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
+  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
+  rc = prollyCursorFirst(&ancCur, &res);
+  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
+    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
+    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
+    if( ancFlags & PROLLY_NODE_INTKEY ){
+      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
+    }else{
+      prollyCursorKey(&ancCur, &pKey, &nKey);
+      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
+    }
+    if( rc!=SQLITE_OK ) break;
+    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
+      const DoltliteRecordInfo *pAInfo = 0, *pSInfo = 0;
+      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
+      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
+      if( parseMode!=MERGE_WALK_RAW ){
+        doltliteRecordInfoClear(&ancInfo);
+        doltliteRecordInfoClear(&sideInfo);
+        if( parseMode==MERGE_WALK_PARSE_STRICT ){
+          if( nAncVal>0 ) rc = doltliteParseRecordStrict(pAncVal, nAncVal, &ancInfo);
+          if( rc==SQLITE_OK && nSideVal>0 ){
+            rc = doltliteParseRecordStrict(pSideVal, nSideVal, &sideInfo);
+          }
+          if( rc!=SQLITE_OK ) break;
+        }else{
+          doltliteParseRecord(pAncVal, nAncVal, &ancInfo);
+          doltliteParseRecord(pSideVal, nSideVal, &sideInfo);
+        }
+        pAInfo = &ancInfo;
+        pSInfo = &sideInfo;
+      }
+      rc = xRow(pAncVal, nAncVal, pAInfo, pSideVal, nSideVal, pSInfo, pCtx);
+      if( rc==SQLITE_DONE ){ rc = SQLITE_OK; break; }
+      if( rc!=SQLITE_OK ) break;
+    }
+    rc = prollyCursorNext(&ancCur);
+  }
+  prollyCursorClose(&ancCur);
+  prollyCursorClose(&sideCur);
+  doltliteRecordInfoClear(&ancInfo);
+  doltliteRecordInfoClear(&sideInfo);
+  return rc;
+}
+
+static int mergeRefFoldVirtualBase(
+  sqlite3 *db, const ProllyHash *pLeft, const ProllyHash *pRight,
+  int depth, ProllyHash *pOut, VirtualBaseCells **ppCells, char **pzErr
+){
+  DoltliteCommit left, right, base;
+  DoltliteTxnState saved;
+  ProllyHash ancestor, merged;
+  MergePostActions act = {0};
+  int nConflicts = 0, bSaved = 0, bBegan = 0;
+  int rc, restoreRc;
+  VirtualBaseMerge vb;
+  void *pPrevVb;
+
+  memset(&left, 0, sizeof(left));
+  memset(&right, 0, sizeof(right));
+  memset(&base, 0, sizeof(base));
+  memset(&vb, 0, sizeof(vb));
+  *ppCells = 0;
+  vb.pCollect = doltliteVirtualBaseCellsNew();
+  if( !vb.pCollect ) return SQLITE_NOMEM;
+  rc = mergeRefVirtualBase(db, pLeft, pRight, depth+1, &ancestor,
+                           &vb.pCheck, pzErr);
+  if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, pLeft, &left);
+  if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, pRight, &right);
+  if( rc==SQLITE_OK ) rc = doltliteLoadCommit(db, &ancestor, &base);
+  /* fts5 buffers writes until xSync, outside any catalog: flush the
+  ** caller's into its own tree before switching away, and the fold's into
+  ** the virtual base before it is hashed. */
+  if( rc==SQLITE_OK ) rc = sqlite3VtabSync(db, db->pVcCommand);
+  if( rc==SQLITE_OK ) rc = doltliteSaveTxnState(db, &saved);
+  if( rc!=SQLITE_OK ) goto done;
+  bSaved = 1;
+  rc = doltliteMergeAutocommitTxnBegin(db, &bBegan);
+  if( rc==SQLITE_OK ) rc = doltliteSwitchCatalog(db, &left.catalogHash);
+  if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(db);
+  if( rc==SQLITE_OK ){
+    pPrevVb = doltliteSetVirtualBaseMerge(db, &vb);
+    rc = doltliteMergeCatalogs(db, &base.catalogHash,
+        &left.catalogHash, &right.catalogHash, &merged, &nConflicts, pzErr,
+        &act.aSchema, &act.nSchema, 0, 1, &act.azReindex, &act.nReindex,
+        &act.azRebuild, &act.nRebuild);
+    doltliteSetVirtualBaseMerge(db, pPrevVb);
+  }
+  if( (rc==SQLITE_OK && nConflicts>0) || vb.bRefuse ){
+    sqlite3_free(*pzErr);
+    *pzErr = sqlite3_mprintf(
+        "cannot merge: common ancestors conflict while building virtual merge base");
+    rc = *pzErr ? SQLITE_ERROR : SQLITE_NOMEM;
+  }
+  if( rc==SQLITE_OK ) rc = doltliteSwitchCatalog(db, &merged);
+  if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(db);
+  if( rc==SQLITE_OK ){
+    rc = doltliteApplyPostMergeCatalogActions(db, &base.catalogHash,
+        &right.catalogHash, &merged, act.aSchema, act.nSchema,
+        act.azReindex, act.nReindex, act.azRebuild, act.nRebuild, 0, pzErr);
+  }
+  if( rc==SQLITE_OK ) rc = sqlite3VtabSync(db, db->pVcCommand);
+  if( rc==SQLITE_OK ) rc = doltliteFlushCatalogToHash(db, &merged);
+  if( rc==SQLITE_OK ){
+    i64 timestamp = left.timestamp>right.timestamp
+        ? left.timestamp : right.timestamp;
+    rc = doltliteCreateAndStoreCommitWithTime(db, pLeft, &merged,
+        "virtual merge base", "DoltLite", "virtual-merge-base@dolthub.com",
+        pRight, 1, 1, timestamp, pOut);
+  }
+done:
+  doltliteVirtualBaseCellsFree(vb.pCheck);
+  mergePostActionsClear(&act);
+  if( bSaved ){
+    restoreRc = doltliteRestoreTxnState(db, &saved);
+    doltliteTxnStateClear(&saved);
+    if( restoreRc!=SQLITE_OK ) rc = restoreRc;
+    /* Restore clears the parsed schema. The caller's merge binds secondary
+    ** indexes from it, so reload it before returning. */
+    else if( rc==SQLITE_OK ) rc = doltlitePrimeSchemaCache(db);
+    rc = doltliteMergeAutocommitTxnEnd(db, bBegan, rc);
+  }
+  if( rc==SQLITE_OK ){
+    *ppCells = vb.pCollect;
+    vb.pCollect = 0;
+  }
+  doltliteVirtualBaseCellsFree(vb.pCollect);
+  doltliteCommitClear(&left);
+  doltliteCommitClear(&right);
+  doltliteCommitClear(&base);
+  return rc;
+}
+
+int mergeRefVirtualBase(
+  sqlite3 *db, const ProllyHash *pLeft, const ProllyHash *pRight,
+  int depth, ProllyHash *pBase, VirtualBaseCells **ppCells, char **pzErr
+){
+  ProllyHash *aBase = 0;
+  DoltliteDatedAncestor *aCandidate = 0;
+  int nBase = 0, i, rc;
+
+  *ppCells = 0;
+  if( depth>128 ){
+    *pzErr = sqlite3_mprintf("cannot merge: virtual merge base recursion limit");
+    return *pzErr ? SQLITE_ERROR : SQLITE_NOMEM;
+  }
+  rc = doltliteFindAncestors(db, pLeft, pRight, &aBase, &nBase);
+  if( rc!=SQLITE_OK ) goto done;
+  if( nBase==1 ){
+    *pBase = aBase[0];
+    goto done;
+  }
+  rc = doltliteSortAncestorsByDate(db, aBase, nBase, 0, &aCandidate);
+  if( rc!=SQLITE_OK ) goto done;
+  *pBase = aCandidate[0].hash;
+  for(i=1; i<nBase && rc==SQLITE_OK; i++){
+    ProllyHash merged;
+    VirtualBaseCells *pFold = 0;
+    rc = mergeRefFoldVirtualBase(db, pBase, &aCandidate[i].hash,
+                                depth, &merged, &pFold, pzErr);
+    if( rc==SQLITE_OK ) rc = doltliteVirtualBaseCellsAdd(ppCells, pFold);
+    if( rc==SQLITE_OK ) *pBase = merged;
+  }
+done:
+  if( rc!=SQLITE_OK ){
+    doltliteVirtualBaseCellsFree(*ppCells);
+    *ppCells = 0;
+  }
+  sqlite3_free(aBase);
+  sqlite3_free(aCandidate);
+  return rc;
+}
+
+#endif

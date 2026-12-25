@@ -4,9 +4,8 @@
 echo "=== DoltLite clustered-PK RETURNING and NEW.rowid ==="
 echo ""
 
-DB=/tmp/test_doltlite_rowid_returning_$$.db
+DB="$DLTEST_TMPDIR/test_doltlite_rowid_returning.db"
 rm -f "$DB"
-trap 'rm -f "$DB"' EXIT
 
 run_test "insert_returning_matches_select" "
 CREATE TABLE t(k TEXT PRIMARY KEY, v INT);
@@ -149,5 +148,39 @@ INSERT INTO t VALUES(1,'x') RETURNING rowid = last_insert_rowid();
 SELECT rowid = last_insert_rowid() FROM t;
 " "1
 1" "$DB"
+
+# Issue #6243: integral REAL PK values (5.0, -0.0) must produce the same
+# synthetic rowid on both the write/record path and the read/sort-key path.
+rm -f "$DB"
+run_test "real_integral_pk_none_affinity_matches_select" "
+CREATE TABLE t(k PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES (5.0, 'a') RETURNING rowid, rowid = last_insert_rowid();
+SELECT rowid, rowid = last_insert_rowid() FROM t;
+SELECT k, v FROM t WHERE rowid = last_insert_rowid();
+" "5|1
+5|1
+5.0|a" "$DB"
+
+rm -f "$DB"
+run_test "real_neg_zero_pk_matches_select" "
+CREATE TABLE t(k REAL PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES (-0.0, 'z') RETURNING rowid, rowid = last_insert_rowid();
+SELECT rowid, rowid = last_insert_rowid() FROM t;
+SELECT v FROM t WHERE rowid = last_insert_rowid();
+" "0|1
+0|1
+z" "$DB"
+
+rm -f "$DB"
+run_test "real_fractional_and_large_pk_match_select" "
+CREATE TABLE t(k PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES (5.5, 'frac') RETURNING rowid = last_insert_rowid();
+SELECT rowid = last_insert_rowid(), v FROM t WHERE k = 5.5;
+INSERT INTO t VALUES (1e20, 'big') RETURNING rowid = last_insert_rowid();
+SELECT rowid = last_insert_rowid(), v FROM t WHERE k = 1e20;
+" "1
+1|frac
+1
+1|big" "$DB"
 
 dltest_finish

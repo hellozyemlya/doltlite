@@ -222,6 +222,12 @@ typedef struct DoltliteFileState DoltliteFileState;
 struct DoltliteFileState {
   sqlite3_int64 iFileSize;
   int bMoved;
+  int bFastFstat;
+  int bHaveMeta;
+  unsigned int iMode;
+  unsigned int iUid;
+  unsigned int iGid;
+  sqlite3_uint64 iIno;
 };
 int sqlite3OsDoltliteFileState(sqlite3_file*, DoltliteFileState*);
 int sqlite3OsDoltliteHasMultipleLinks(sqlite3_file*);
@@ -1711,6 +1717,26 @@ typedef int (*sqlite3_xauth)(void*,int,const char*,const char*,const char*,
 */
 #define SQLITE_MAX_DB (SQLITE_MAX_ATTACHED+2)
 
+#ifdef DOLTLITE_PROLLY
+/* The main schema, as of this cookie and generation, has no nonlocal rules
+** table: the sync each statement pays returns without a lookup. */
+typedef struct DoltliteNoRules DoltliteNoRules;
+struct DoltliteNoRules {
+  Schema *pSchema;
+  int iCookie;
+  int iGen;
+};
+#if defined(__GNUC__) || defined(__clang__)
+# define DOLTLITE_UNLIKELY(X) __builtin_expect(!!(X), 0)
+#else
+# define DOLTLITE_UNLIKELY(X) (X)
+#endif
+#define DOLTLITE_PEND_CHUNK_SRC_ERR     0x01
+#define DOLTLITE_PEND_MISSING_CHUNK_ERR 0x02
+#define DOLTLITE_PEND_DEFERRED_WORK     0x04
+#define DOLTLITE_PEND_NONLOCAL          0x08
+#endif
+
 /*
 ** Each database connection is an instance of the following structure.
 */
@@ -1773,6 +1799,10 @@ struct sqlite3 {
   void *pVcNestedTxn;
   u8 bVcReopenedTxn;
   u8 bVcNestedCommand;
+  u8 mDoltlitePending;
+  u8 bHasDeferredIdxVerify;
+  u8 nLastRowidSortKey;
+  u8 aLastRowidSortKey[64];
 #endif
   int nVdbeExec;                /* Number of nested calls to VdbeExec() */
   int nVDestroy;                /* Number of active OP_VDestroy operations */
@@ -1877,6 +1907,9 @@ struct sqlite3 {
   struct Vdbe *pWorkspaceStatement;
   Table *pInternalRowidTable;
   const char *zInternalRowid;
+  DoltliteNoRules nonlocalNoRules;
+  struct DoltliteStmtCache *pStmtCache;
+  u32 iStmtCacheGen;
 #endif
 };
 
@@ -1977,6 +2010,7 @@ struct sqlite3 {
 #define DBFLAG_DoltliteDump   0x1000
 #define DBFLAG_MergeIndexNoUnique 0x2000 /* Defer UNIQUE check during merge index build */
 #define DBFLAG_CanonicalInternalDml 0x4000
+#define DBFLAG_DoltliteModulesDropped 0x8000 /* sqlite3_drop_modules() was called */
 #endif
 
 /*
@@ -2761,6 +2795,9 @@ struct FKey {
 struct KeyInfo {
   u32 nRef;           /* Number of references to this KeyInfo object */
   u8 enc;             /* Text encoding - one of the SQLITE_UTF* values */
+#ifdef DOLTLITE_PROLLY
+  u8 dlKeyInfoFlags;
+#endif
   u16 nKeyField;      /* Number of key columns in the index */
   u16 nAllField;      /* Total columns, including key plus others */
   sqlite3 *db;        /* The database connection */
@@ -3889,9 +3926,6 @@ struct AutoincInfo {
   Table *pTab;          /* Table this info block refers to */
   int iDb;              /* Index in sqlite3.aDb[] of database holding pTab */
   int regCtr;           /* Memory register holding the rowid counter */
-#ifdef DOLTLITE_PROLLY
-  u8 bSeqOnly;          /* Branch-shared counter only; no sqlite_sequence row */
-#endif
 };
 
 /*
@@ -5624,22 +5658,32 @@ const char *doltliteBtreeMissingWriteBranch(Btree*);
 int doltliteBtreeSameStore(Btree*, Btree*);
 void doltliteBtreeInheritReadonly(Btree*, Btree*);
 const char *doltliteStoreSiblingBranch(sqlite3*, const char*, int);
-int doltliteStoreDirtyBranches(sqlite3*, Btree**);
 void doltliteBtreeSyncPresence(Btree*);
+void doltliteFlushLastRowid(sqlite3*);
 int doltliteBranchInUseElsewhere(sqlite3*, const char*, int*);
 typedef struct DoltliteNonlocal DoltliteNonlocal;
-/* The main schema, as of this cookie and generation, has no nonlocal rules
-** table: the sync each statement pays returns without a lookup. Held in
-** the main Btree so recording it never allocates. */
-typedef struct DoltliteNoRules DoltliteNoRules;
-struct DoltliteNoRules {
-  Schema *pSchema;
-  int iCookie;
-  int iGen;
-};
 DoltliteNoRules *doltliteNonlocalNoRules(sqlite3*);
 void doltliteNonlocalFree(DoltliteNonlocal*);
 int doltliteNonlocalSync(sqlite3*);
+static SQLITE_INLINE int doltliteNeedsNonlocalSync(const sqlite3 *db){
+  Schema *pSchema;
+  if( db->nDb<1 ) return 0;
+  pSchema = db->aDb[0].pSchema;
+  if( !pSchema ) return 0;
+  if( (pSchema->schemaFlags & DB_SchemaLoaded)==0 ){
+    return (db->mDoltlitePending & DOLTLITE_PEND_NONLOCAL)!=0;
+  }
+  if( db->nonlocalNoRules.pSchema==pSchema
+   && db->nonlocalNoRules.iCookie==pSchema->schema_cookie
+   && db->nonlocalNoRules.iGen==pSchema->iGeneration ){
+    return 0;
+  }
+  return 1;
+}
+i64 doltliteBtreeSharedSeqMax(BtCursor*);
+void doltliteBtreeNoteSharedSeq(BtCursor*, i64);
+int doltliteBtreeFlushPendingSequences(Btree*);
+void doltliteBtreeClearPendingSequence(Btree*, const char*);
 void doltliteNonlocalDetached(sqlite3*);
 void doltliteNonlocalYield(sqlite3*, const char*);
 int doltliteNonlocalMatches(sqlite3*, const char*);

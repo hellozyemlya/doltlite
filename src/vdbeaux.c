@@ -14,6 +14,10 @@
 */
 #include "sqliteInt.h"
 #include "vdbeInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
+int doltliteBtreeVerifyAllIdxDeletes(sqlite3*);
+#endif
 
 /* Forward references */
 static void freeEphemeralFunction(sqlite3 *db, FuncDef *pDef);
@@ -928,6 +932,9 @@ static void resolveP2Values(Vdbe *p, int *pMaxVtabArgs){
           /* no break */ deliberate_fall_through
         }
         case OP_AutoCommit:
+#ifdef DOLTLITE_PROLLY
+          if( pOp->opcode==OP_AutoCommit && pOp->p1==0 ) p->isBeginTxn = 1;
+#endif
         case OP_Savepoint: {
           p->bIsReader = 1;
           break;
@@ -2693,6 +2700,428 @@ void sqlite3VdbeRewind(Vdbe *p){
 ** Use the sqlite3VdbeRewind() procedure to restore a virtual machine back
 ** to its initial state after it has been run.
 */
+#ifdef DOLTLITE_PROLLY
+/*
+** Return true if pOp is an OP_Function or OP_PureFunc invoking a pure,
+** deterministic built-in scalar function with no cursor or database side
+** effects.
+*/
+static int doltliteIsSafeEphemFunc(const Op *pOp){
+  const FuncDef *pFunc;
+  if( pOp->p4type!=P4_FUNCCTX || pOp->p4.pCtx==0 ) return 0;
+  pFunc = pOp->p4.pCtx->pFunc;
+  if( pFunc==0 || pFunc->xSFunc==0 || pFunc->xFinalize!=0 ) return 0;
+  if( (pFunc->funcFlags & (SQLITE_FUNC_BUILTIN|SQLITE_FUNC_CONSTANT))
+      != (SQLITE_FUNC_BUILTIN|SQLITE_FUNC_CONSTANT) ){
+    return 0;
+  }
+  if( (pFunc->funcFlags & (SQLITE_FUNC_UNSAFE|SQLITE_FUNC_DIRECT
+                           |SQLITE_FUNC_INTERNAL|SQLITE_FUNC_WINDOW
+                           |SQLITE_FUNC_TEST))!=0 ){
+    return 0;
+  }
+  return 1;
+}
+
+/*
+** Return true if pOp is an OP_AggStep invoking a pure built-in 1-argument
+** aggregate (min/max/sum/avg/total/count) that never retains an ephemeral
+** pointer to its input Mem across cursor movement.
+*/
+static int doltliteIsSafeEphemAgg(const Op *pOp){
+  const FuncDef *pFunc;
+  const char *z;
+  if( pOp->p1!=0 || pOp->p5!=1 || pOp->p4type!=P4_FUNCDEF ) return 0;
+  pFunc = pOp->p4.pFunc;
+  if( pFunc==0 || pFunc->xSFunc==0 || pFunc->xFinalize==0 ) return 0;
+  if( (pFunc->funcFlags & SQLITE_FUNC_BUILTIN)==0
+   || (pFunc->funcFlags & (SQLITE_FUNC_UNSAFE|SQLITE_FUNC_DIRECT
+                           |SQLITE_FUNC_INTERNAL|SQLITE_FUNC_TEST))!=0 ){
+    return 0;
+  }
+  z = pFunc->zName;
+  if( z==0 ) return 0;
+  if( (pFunc->funcFlags & SQLITE_FUNC_MINMAX)!=0 ){
+    return strcmp(z, "min")==0 || strcmp(z, "max")==0;
+  }
+  return strcmp(z, "sum")==0 || strcmp(z, "avg")==0
+      || strcmp(z, "total")==0 || strcmp(z, "count")==0;
+}
+
+static void doltliteMarkRegBad(u8 *aRegState, int nReg, int r){
+  if( r>0 && r<nReg ) aRegState[r] = 3;
+}
+
+static void doltliteMarkRegRangeBad(u8 *aRegState, int nReg, int r0, int cnt){
+  int j;
+  for(j=0; j<cnt; j++){
+    doltliteMarkRegBad(aRegState, nReg, r0 + j);
+  }
+}
+
+static int doltliteValidateEphemRange(
+  const Op *aOp,
+  const u8 *aJmpTarget,
+  const u16 *aOnceFrom,
+  int reg,
+  int colPc,
+  int usePc
+){
+  int csr, k;
+  if( usePc<=colPc ) return 0;
+  if( (aOp[colPc].p5 & (OPFLAG_BYTELENARG|OPFLAG_SORTER_DIRECT))!=0 ){
+    return 0;
+  }
+  csr = aOp[colPc].p1;
+  for(k=colPc+1; k<=usePc; k++){
+    if( aJmpTarget[k] ) return 0;
+    if( aOnceFrom[k]!=0 && (int)aOnceFrom[k]-1<=colPc ) return 0;
+    if( k<usePc ){
+      u8 op = aOp[k].opcode;
+      switch( op ){
+        case OP_Column:
+        case OP_Rowid:
+          if( aOp[k].p1!=csr ) return 0;
+          break;
+        case OP_Function:
+        case OP_PureFunc:
+          if( !doltliteIsSafeEphemFunc(&aOp[k]) ) return 0;
+          break;
+        case OP_AggStep:
+          if( !doltliteIsSafeEphemAgg(&aOp[k]) ) return 0;
+          break;
+        case OP_Once:
+          if( aOp[k].p2<=k || aOp[k].p2>usePc ) return 0;
+          break;
+#ifdef SQLITE_DEBUG
+        case OP_ReleaseReg:
+          if( reg>=aOp[k].p1 && reg<aOp[k].p1+aOp[k].p2 ) return 0;
+          break;
+#endif
+        case OP_Noop:
+        case OP_CollSeq:
+        case OP_Integer:
+        case OP_Int64:
+        case OP_Real:
+        case OP_String:
+        case OP_String8:
+        case OP_Blob:
+        case OP_Null:
+        case OP_SoftNull:
+        case OP_Variable:
+        case OP_Copy:
+        case OP_SCopy:
+        case OP_IntCopy:
+        case OP_Add:
+        case OP_Subtract:
+        case OP_Multiply:
+        case OP_Divide:
+        case OP_Remainder:
+        case OP_Concat:
+        case OP_BitAnd:
+        case OP_BitOr:
+        case OP_ShiftLeft:
+        case OP_ShiftRight:
+        case OP_AddImm:
+        case OP_RealAffinity:
+        case OP_Cast:
+        case OP_Affinity:
+        case OP_ClrSubtype:
+        case OP_Not:
+        case OP_BitNot:
+          break;
+        default:
+          return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+/*
+** Linear O(N) pass over finalized VDBE opcodes to mark OP_Column instructions
+** whose destination register R is consumed exclusively by safe pure built-in
+** scalar functions or pure built-in aggregates before any cursor movement,
+** mutation, or external control flow transfer.
+*/
+#define DOLTLITE_EPHEM_MAX_OP  512
+#define DOLTLITE_EPHEM_MAX_REG 256
+static SQLITE_NOINLINE void doltliteMarkEphemColumns(Vdbe *p, int nReg){
+  Op *aOp = p->aOp;
+  int nOp = p->nOp;
+  int k, i;
+  int nCand = 0;
+  u8 aRegState[DOLTLITE_EPHEM_MAX_REG];
+  u16 aColOp[DOLTLITE_EPHEM_MAX_REG];
+  u16 aMaxUse[DOLTLITE_EPHEM_MAX_REG];
+  u8 aJmpTarget[DOLTLITE_EPHEM_MAX_OP];
+  u16 aOnceFrom[DOLTLITE_EPHEM_MAX_OP];
+
+  if( nOp<=1 || nOp>DOLTLITE_EPHEM_MAX_OP ) return;
+  if( nReg<=1 || nReg>DOLTLITE_EPHEM_MAX_REG ) return;
+  {
+    int bHasCol = 0, bHasUse = 0;
+    for(k=0; k<nOp; k++){
+      u8 op = aOp[k].opcode;
+      if( op==OP_Column ){
+        bHasCol = 1;
+      }else if( op==OP_Function || op==OP_PureFunc || op==OP_AggStep ){
+        bHasUse = 1;
+      }
+      if( bHasCol && bHasUse ) break;
+    }
+    if( !bHasCol || !bHasUse ) return;
+  }
+  memset(aRegState, 0, (size_t)nReg);
+  memset(aJmpTarget, 0, (size_t)nOp);
+  memset(aOnceFrom, 0, (size_t)nOp * sizeof(aOnceFrom[0]));
+
+  /* Collect all jump targets first (including backward edges) so reused temp
+  ** registers can safely close an earlier OP_Column->use span on overwrite. */
+  for(k=0; k<nOp; k++){
+    const Op *pOp = &aOp[k];
+    u8 op = pOp->opcode;
+    u8 prop = sqlite3OpcodeProperty[op];
+    if( op==OP_Once && pOp->p2>k && pOp->p2<nOp ){
+      if( aOnceFrom[pOp->p2]==0 ){
+        aOnceFrom[pOp->p2] = (u16)(k + 1);
+      }else{
+        aJmpTarget[pOp->p2] = 1;
+      }
+    }else if( op==OP_Jump ){
+      if( pOp->p1>=0 && pOp->p1<nOp ) aJmpTarget[pOp->p1] = 1;
+      if( pOp->p2>=0 && pOp->p2<nOp ) aJmpTarget[pOp->p2] = 1;
+      if( pOp->p3>=0 && pOp->p3<nOp ) aJmpTarget[pOp->p3] = 1;
+    }else{
+      if( (prop & (OPFLG_JUMP|OPFLG_JUMP0))!=0 && pOp->p2>=0 && pOp->p2<nOp ){
+        aJmpTarget[pOp->p2] = 1;
+      }
+      if( op==OP_InitCoroutine && pOp->p3>=0 && pOp->p3<nOp ){
+        aJmpTarget[pOp->p3] = 1;
+      }
+    }
+  }
+
+  for(k=0; k<nOp; k++){
+    const Op *pOp = &aOp[k];
+    u8 op = pOp->opcode;
+    u8 prop = sqlite3OpcodeProperty[op];
+
+    switch( op ){
+      case OP_Column: {
+        int r = pOp->p3;
+        if( r>0 && r<nReg ){
+          if( aRegState[r]==0 ){
+            aRegState[r] = 1;
+            aColOp[r] = (u16)k;
+            aMaxUse[r] = 0;
+            nCand++;
+          }else if( aRegState[r]==2
+                 && k==(int)aMaxUse[r]+1
+                 && !aJmpTarget[k] && aOnceFrom[k]==0 ){
+            if( doltliteValidateEphemRange(aOp, aJmpTarget, aOnceFrom,
+                                           r, (int)aColOp[r], (int)aMaxUse[r]) ){
+              aOp[aColOp[r]].p5 |= OPFLAG_EPHEM_OK;
+            }
+            aRegState[r] = 1;
+            aColOp[r] = (u16)k;
+            aMaxUse[r] = 0;
+          }else{
+            aRegState[r] = 3;
+          }
+        }
+        break;
+      }
+      case OP_Function:
+      case OP_PureFunc: {
+        int argc = (pOp->p4type==P4_FUNCCTX && pOp->p4.pCtx)
+                   ? pOp->p4.pCtx->argc : 0;
+        if( doltliteIsSafeEphemFunc(pOp) ){
+          int j;
+          for(j=0; j<argc; j++){
+            int r = pOp->p2 + j;
+            if( r>0 && r<nReg ){
+              if( aRegState[r]==1 || aRegState[r]==2 ){
+                aRegState[r] = 2;
+                aMaxUse[r] = (u16)k;
+              }else{
+                aRegState[r] = 3;
+              }
+            }
+          }
+        }else{
+          doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2, argc);
+        }
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      }
+#ifdef SQLITE_DEBUG
+      case OP_ReleaseReg:
+        break;
+#endif
+      case OP_Program:
+      case OP_Param:
+      case OP_VFilter:
+      case OP_VUpdate:
+      case OP_IntegrityCk:
+      case OP_SeekScan:
+      case OP_DoltliteSeqDrop:
+        return;
+      case OP_Null:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2,
+            pOp->p3>pOp->p2 ? (pOp->p3 - pOp->p2 + 1) : 1);
+        break;
+      case OP_Copy:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p1, pOp->p3 + 1);
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2, pOp->p3 + 1);
+        break;
+      case OP_Move:
+      case OP_Compare:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p1, pOp->p3);
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2, pOp->p3);
+        break;
+      case OP_MakeRecord:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p1, pOp->p2);
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      case OP_ResultRow:
+      case OP_Affinity:
+      case OP_TypeCheck:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p1, pOp->p2);
+        break;
+      case OP_AggStep: {
+        if( doltliteIsSafeEphemAgg(pOp) ){
+          int r = pOp->p2;
+          if( r>0 && r<nReg ){
+            if( aRegState[r]==1 || aRegState[r]==2 ){
+              aRegState[r] = 2;
+              aMaxUse[r] = (u16)k;
+            }else{
+              aRegState[r] = 3;
+            }
+          }
+        }else{
+          doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2, pOp->p5);
+        }
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      }
+      case OP_AggInverse:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2, pOp->p5);
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      case OP_IdxDelete:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p2, pOp->p5);
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      case OP_IdxInsert:
+        doltliteMarkRegBad(aRegState, nReg, pOp->p2);
+        if( pOp->p3>0 ){
+          doltliteMarkRegRangeBad(aRegState, nReg, pOp->p3,
+              pOp->p4type==P4_INT32 ? pOp->p4.i : nReg);
+        }
+        break;
+      case OP_SeekLT:
+      case OP_SeekLE:
+      case OP_SeekGE:
+      case OP_SeekGT:
+      case OP_Found:
+      case OP_NotFound:
+      case OP_NoConflict:
+      case OP_IdxLT:
+      case OP_IdxLE:
+      case OP_IdxGT:
+      case OP_IdxGE:
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p3,
+            pOp->p4type==P4_INT32 ? pOp->p4.i : 1);
+        break;
+      case OP_FilterAdd:
+      case OP_Filter:
+        doltliteMarkRegBad(aRegState, nReg, pOp->p1);
+        doltliteMarkRegRangeBad(aRegState, nReg, pOp->p3,
+            pOp->p4type==P4_INT32 ? pOp->p4.i : 1);
+        break;
+      case OP_OpenRead:
+      case OP_OpenWrite:
+      case OP_ReopenIdx:
+        if( pOp->p5 & OPFLAG_P2ISREG ){
+          doltliteMarkRegBad(aRegState, nReg, pOp->p2);
+        }
+        break;
+      case OP_Integer:
+      case OP_Int64:
+      case OP_Real:
+      case OP_String:
+      case OP_String8:
+      case OP_Blob:
+      case OP_Variable:
+        doltliteMarkRegBad(aRegState, nReg, pOp->p2);
+        if( op==OP_String ) doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      case OP_Init:
+      case OP_Goto:
+      case OP_Once:
+      case OP_Noop:
+      case OP_Explain:
+      case OP_CollSeq:
+      case OP_Transaction:
+      case OP_Jump:
+      case OP_Rewind:
+      case OP_Next:
+      case OP_Prev:
+      case OP_Last:
+      case OP_Close:
+      case OP_IfEmpty:
+      case OP_NullRow:
+      case OP_Stale:
+      case OP_ResetCount:
+      case OP_SeekHit:
+      case OP_SorterSort:
+      case OP_Sort:
+      case OP_SorterNext:
+      case OP_DeferredSeek:
+      case OP_FinishSeek:
+      case OP_SorterOpen:
+        break;
+      case OP_OpenAutoindex:
+      case OP_OpenEphemeral:
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      case OP_Rowid:
+      case OP_IdxRowid:
+      case OP_NewRowid:
+      case OP_RowData:
+      case OP_SorterData:
+      case OP_Sequence:
+      case OP_Insert:
+      case OP_Delete:
+      case OP_SorterInsert:
+      case OP_OpenPseudo:
+        doltliteMarkRegBad(aRegState, nReg, pOp->p2);
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+      default:
+        doltliteMarkRegBad(aRegState, nReg, pOp->p1);
+        if( (prop & (OPFLG_JUMP|OPFLG_JUMP0))==0 ){
+          doltliteMarkRegBad(aRegState, nReg, pOp->p2);
+        }
+        doltliteMarkRegBad(aRegState, nReg, pOp->p3);
+        break;
+    }
+  }
+
+  if( nCand==0 ) return;
+
+  for(i=1; i<nReg; i++){
+    if( aRegState[i]!=2 ) continue;
+    if( doltliteValidateEphemRange(aOp, aJmpTarget, aOnceFrom,
+                                   i, (int)aColOp[i], (int)aMaxUse[i]) ){
+      aOp[aColOp[i]].p5 |= OPFLAG_EPHEM_OK;
+    }
+  }
+}
+#endif
+
 void sqlite3VdbeMakeReady(
   Vdbe *p,                       /* The VDBE */
   Parse *pParse                  /* Parsing context */
@@ -2740,6 +3169,11 @@ void sqlite3VdbeMakeReady(
   assert( EIGHT_BYTE_ALIGNMENT(&x.pSpace[x.nFree]) );
 
   resolveP2Values(p, &nArg);
+#ifdef DOLTLITE_PROLLY
+  if( !pParse->explain && !db->mallocFailed ){
+    doltliteMarkEphemColumns(p, pParse->nMem + 1);
+  }
+#endif
   p->usesStmtJournal = (u8)(pParse->isMultiWrite && 
             (pParse->mayAbort || OptimizationDisabled(db,SQLITE_OmitStmtJrnl)));
   if( pParse->explain ){
@@ -2869,6 +3303,9 @@ int sqlite3VdbeFrameRestore(VdbeFrame *pFrame){
   v->apCsr = pFrame->apCsr;
   v->nCursor = pFrame->nCursor;
   v->db->lastRowid = pFrame->lastRowid;
+#ifdef DOLTLITE_PROLLY
+  v->db->nLastRowidSortKey = 0;
+#endif
   v->nChange = pFrame->nChange;
   v->db->nChange = pFrame->nDbChange;
   sqlite3VdbeDeleteAuxData(v->db, &v->pAuxData, -1, 0);
@@ -2976,6 +3413,7 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
 #ifdef DOLTLITE_PROLLY
   int nFileWrite = 0;
   int hasDoltliteWrite = 0;
+  u64 readMask = 0;
 #endif
 
 #ifdef SQLITE_OMIT_VIRTUALTABLE
@@ -2991,7 +3429,13 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   ** required, as an xSync() callback may add an attached database
   ** to the transaction.
   */
+#if defined(DOLTLITE_PROLLY) && !defined(SQLITE_OMIT_VIRTUALTABLE)
+  if( db->nVTrans ){
+    rc = sqlite3VtabSync(db, p);
+  }
+#else
   rc = sqlite3VtabSync(db, p);
+#endif
 
   /* This loop determines (a) if the commit hook should be invoked and
   ** (b) how many database files have open write transactions, not
@@ -3001,7 +3445,18 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   */
   for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
+#ifdef DOLTLITE_PROLLY
+    int txn;
+    if( pBt==0 ) continue;
+    txn = sqlite3BtreeTxnState(pBt);
+    if( txn==SQLITE_TXN_READ ){
+      if( i<64 ) readMask |= ((u64)1 << i);
+      continue;
+    }
+    if( txn==SQLITE_TXN_WRITE ){
+#else
     if( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ){
+#endif
       /* Whether or not a database might need a super-journal depends upon
       ** its journal mode (among other things).  This matrix determines which
       ** journal modes use a super-journal and which do not */
@@ -3055,6 +3510,24 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
     return rc;
   }
 #ifdef DOLTLITE_PROLLY
+  if( !needXcommit ){
+    if( readMask || db->nDb>64 ){
+      for(i=0; rc==SQLITE_OK && i<db->nDb; i++){
+        Btree *pBt = db->aDb[i].pBt;
+        if( pBt && ((i<64) ? ((readMask & ((u64)1<<i))!=0)
+                           : (sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_NONE)) ){
+          assert( sqlite3BtreeTxnState(pBt)==SQLITE_TXN_READ );
+          rc = sqlite3BtreeCommitPhaseTwo(pBt, 0);
+        }
+      }
+    }
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    if( rc==SQLITE_OK && db->aVTrans ){
+      sqlite3VtabCommit(db);
+    }
+#endif
+    return rc;
+  }
   if( nFileWrite>1 && hasDoltliteWrite ){
     sqlite3VdbeError(p,
         "atomic commit across multiple file-backed databases is not supported");
@@ -3083,12 +3556,16 @@ static int vdbeCommit(sqlite3 *db, Vdbe *p){
   ** that case we do not support atomic multi-file commits, so use the
   ** simple case then too.
   */
+#ifdef DOLTLITE_PROLLY
+  if( nTrans<=1
+   || hasDoltliteWrite
+   || 0==sqlite3Strlen30(sqlite3BtreeGetFilename(db->aDb[0].pBt))
+  ){
+#else
   if( 0==sqlite3Strlen30(sqlite3BtreeGetFilename(db->aDb[0].pBt))
    || nTrans<=1
-#ifdef DOLTLITE_PROLLY
-   || hasDoltliteWrite
-#endif
   ){
+#endif
 #ifdef DOLTLITE_PROLLY
     if( needXcommit ) doltliteJoinStoreCommits(db);
     if( hasDoltliteWrite || nFileWrite==0 ){
@@ -3548,6 +4025,20 @@ int sqlite3VdbeCheckFkDeferred(Vdbe *p){
 ** lock contention, return SQLITE_BUSY.  If SQLITE_BUSY is returned, it
 ** means the close did not happen and needs to be repeated.
 */
+#ifdef DOLTLITE_PROLLY
+/* True if any attached database currently holds an active write transaction. */
+static int vdbeHasWriteTxn(sqlite3 *db){
+  int i;
+  for(i=0; i<db->nDb; i++){
+    Btree *pBt = db->aDb[i].pBt;
+    if( pBt && sqlite3BtreeTxnState(pBt)==SQLITE_TXN_WRITE ){
+      return 1;
+    }
+  }
+  return 0;
+}
+#endif
+
 int sqlite3VdbeHalt(Vdbe *p){
   int rc;                         /* Used to store transient return codes */
   sqlite3 *db = p->db;
@@ -3613,6 +4104,35 @@ int sqlite3VdbeHalt(Vdbe *p){
     }else{
       mrc = isSpecialError = 0;
     }
+#ifdef DOLTLITE_PROLLY
+    if( !p->readOnly
+     && DOLTLITE_UNLIKELY(db->bHasDeferredIdxVerify)
+     && (p->rc==SQLITE_OK
+         || (!isSpecialError
+             && (p->errorAction==OE_Fail
+                 || (p->rc&0xff)==SQLITE_CONSTRAINT))) ){
+      int vrc = doltliteBtreeVerifyAllIdxDeletes(db);
+      if( vrc!=SQLITE_OK ){
+        if( vrc==SQLITE_CORRUPT_INDEX ){
+          vrc = sqlite3ReportError(
+              SQLITE_CORRUPT_INDEX, __LINE__, "index corruption");
+        }
+        p->rc = vrc;
+        p->errorAction = OE_Abort;
+        sqlite3SystemError(db, vrc);
+        if( vrc!=SQLITE_IOERR_NOMEM ){
+          sqlite3VdbeError(p, "%s", sqlite3ErrStr(vrc));
+        }
+        mrc = p->rc & 0xff;
+        isSpecialError = mrc==SQLITE_NOMEM
+                      || mrc==SQLITE_IOERR
+                      || mrc==SQLITE_INTERRUPT
+                      || mrc==SQLITE_FULL
+                      || mrc==SQLITE_TOOBIG;
+      }
+    }
+    p->hasDeferredIdxDel = 0;
+#endif
     if( isSpecialError ){
       /* If the query was read-only and the error code is SQLITE_INTERRUPT
       ** or SQLITE_TOOBIG, no rollback is necessary. Otherwise, at least a
@@ -3666,6 +4186,9 @@ int sqlite3VdbeHalt(Vdbe *p){
      && db->nVdbeWrite==(p->readOnly==0)
     ){
       if( p->rc==SQLITE_OK || (p->errorAction==OE_Fail && !isSpecialError) ){
+#ifdef DOLTLITE_PROLLY
+        int hadWriteTxn = 0;
+#endif
         rc = sqlite3VdbeCheckFkDeferred(p);
         if( rc!=SQLITE_OK ){
           if( NEVER(p->readOnly) ){
@@ -3681,15 +4204,27 @@ int sqlite3VdbeHalt(Vdbe *p){
           ** or hit an 'OR FAIL' constraint and there are no deferred foreign
           ** key constraints to hold up the transaction. This means a commit
           ** is required. */
+#ifdef DOLTLITE_PROLLY
+          hadWriteTxn = vdbeHasWriteTxn(db);
+#endif
           rc = vdbeCommit(db, p);
         }
         if( rc==SQLITE_BUSY && p->readOnly ){
           sqlite3VdbeLeave(p);
           return SQLITE_BUSY;
         }else if( rc!=SQLITE_OK ){
+#ifdef DOLTLITE_PROLLY
+          int needRollbackHook = hadWriteTxn && !vdbeHasWriteTxn(db);
+#endif
           sqlite3SystemError(db, rc);
           p->rc = rc;
           sqlite3RollbackAll(db, SQLITE_OK);
+#ifdef DOLTLITE_PROLLY
+          if( needRollbackHook && db->xRollbackCallback
+           && !doltliteInCommandTxn(db) ){
+            db->xRollbackCallback(db->pRollbackArg);
+          }
+#endif
           p->nChange = 0;
         }else{
 #ifdef DOLTLITE_PROLLY
@@ -3989,6 +4524,11 @@ int sqlite3VdbeFinalize(Vdbe *p){
     rc = sqlite3VdbeReset(p);
     assert( (rc & p->db->errMask)==rc );
   }
+#ifdef DOLTLITE_PROLLY
+  if( p->pStmtCacheSlot && doltliteStmtCacheRelease(p, rc) ){
+    return rc;
+  }
+#endif
   sqlite3VdbeDelete(p);
   return rc;
 }
@@ -4088,6 +4628,11 @@ void sqlite3VdbeDelete(Vdbe *p){
   db = p->db;
   assert( db!=0 );
   assert( sqlite3_mutex_held(db->mutex) );
+#ifdef DOLTLITE_PROLLY
+  if( db->pnBytesFreed==0 && p->pStmtCacheSlot ){
+    doltliteStmtCacheDetach(p);
+  }
+#endif
   sqlite3VdbeClearObject(db, p);
   if( db->pnBytesFreed==0 ){
     assert( p->ppVPrev!=0 );
@@ -4124,6 +4669,7 @@ static int vdbeFinishPkMovetoDecoded(
   u32 j;
 
   nPayload = sqlite3BtreePayloadSize(pIdx->uc.pCursor);
+  if( nPayload==0 ) return SQLITE_CORRUPT_BKPT;
   sqlite3VdbeMemInit(&m, db, 0);
   rc = sqlite3VdbeMemFromBtreeZeroOffset(pIdx->uc.pCursor, nPayload, &m);
   /* The seek can flush the pending map this payload points into. */
@@ -4149,7 +4695,7 @@ static int vdbeFinishPkMovetoDecoded(
   pPk->default_rc = 0;
   pPk->eqSeen = 0;
   for(j=0; j<aMap[0]; j++){
-    if( aMap[j+1]>=pIdxInfo->nAllField ){
+    if( aMap[j+1]>=pIdxRec->nField ){
       rc = SQLITE_CORRUPT_BKPT;
       break;
     }
@@ -5736,6 +6282,12 @@ void sqlite3ExpirePreparedStatements(sqlite3 *db, int iCode){
   for(p = db->pVdbe; p; p=p->pVNext){
     p->expired = iCode+1;
   }
+#ifdef DOLTLITE_PROLLY
+  db->iStmtCacheGen++;
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
 }
 
 /*
@@ -5753,6 +6305,12 @@ void sqlite3ExpireStmtsUsingSchema(
     if( !DbMaskTest(p->btreeMask, iDb) ) continue;
     p->expired = 1;
   }
+#ifdef DOLTLITE_PROLLY
+  db->iStmtCacheGen++;
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
 }
 
 /*

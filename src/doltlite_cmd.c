@@ -5,6 +5,8 @@
 #include "prolly_hash.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_cmd.h"
+#include "doltlite_branch_int.h"
 #include "prolly_btree_int.h"
 
 #include <string.h>
@@ -73,15 +75,46 @@ static void doltliteCommandFuncShield(
   doltliteInvokeShieldedFunc(ctx, argc, argv, db->pVcCommand==0);
 }
 
-int doltliteCreateShieldedFunc(
-  sqlite3 *db,
+void doltliteRegisterBuiltinScalarFunc(
+  FuncDef *pDef,
+  const char *zName,
+  int nArg,
+  int eTextRep,
+  u32 extraInternalFlags,
+  void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
+){
+  u32 extraFlags = (u32)(eTextRep & (SQLITE_DETERMINISTIC|SQLITE_DIRECTONLY|
+                                     SQLITE_SUBTYPE|SQLITE_INNOCUOUS|
+                                     SQLITE_RESULT_SUBTYPE|SQLITE_SELFORDER1));
+  extraFlags ^= SQLITE_FUNC_UNSAFE;
+  memset(pDef, 0, sizeof(*pDef));
+  pDef->nArg = (i16)nArg;
+  pDef->funcFlags = SQLITE_FUNC_BUILTIN | (u32)(eTextRep & SQLITE_FUNC_ENCMASK)
+                  | extraFlags | extraInternalFlags;
+  pDef->xSFunc = xFunc;
+  pDef->zName = zName;
+  sqlite3InsertBuiltinFuncs(pDef, 1);
+}
+
+void doltliteRegisterBuiltinShieldedFunc(
+  FuncDef *pDef,
   const char *zName,
   int nArg,
   int eTextRep,
   void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
 ){
-  return sqlite3_create_function(db, zName, nArg, eTextRep,
-                                 (void*)xFunc, doltliteCommandFuncShield, 0, 0);
+  u32 extraFlags = (u32)(eTextRep & (SQLITE_DETERMINISTIC|SQLITE_DIRECTONLY|
+                                     SQLITE_SUBTYPE|SQLITE_INNOCUOUS|
+                                     SQLITE_RESULT_SUBTYPE|SQLITE_SELFORDER1));
+  extraFlags ^= SQLITE_FUNC_UNSAFE;
+  memset(pDef, 0, sizeof(*pDef));
+  pDef->nArg = (i16)nArg;
+  pDef->funcFlags = SQLITE_FUNC_BUILTIN | (u32)(eTextRep & SQLITE_FUNC_ENCMASK)
+                  | extraFlags;
+  pDef->pUserData = (void*)xFunc;
+  pDef->xSFunc = doltliteCommandFuncShield;
+  pDef->zName = zName;
+  sqlite3InsertBuiltinFuncs(pDef, 1);
 }
 
 int doltliteVcInterruptDeferred(sqlite3 *db, Vdbe *p){
@@ -96,13 +129,32 @@ void doltliteVcCommandInstalled(sqlite3 *db){
   }
 }
 
-typedef struct AtomicJoinedCommand AtomicJoinedCommand;
-struct AtomicJoinedCommand {
-  DoltliteTxnState state;
+typedef struct DoltliteSavedBaseline DoltliteSavedBaseline;
+struct DoltliteSavedBaseline {
   ProllyHash committedCatalogHash;
   ProllyHash committedCatalogShape;
   DoltVcState committedVc;
   u32 committedAMeta[16];
+};
+
+static void cmdSaveBaseline(const Btree *p, DoltliteSavedBaseline *pOut){
+  pOut->committedCatalogHash = p->committedCatalogHash;
+  pOut->committedCatalogShape = p->committedCatalogShape;
+  pOut->committedVc = p->committedVc;
+  memcpy(pOut->committedAMeta, p->committedAMeta, sizeof(pOut->committedAMeta));
+}
+
+static void cmdRestoreBaseline(Btree *p, const DoltliteSavedBaseline *pIn){
+  p->committedCatalogHash = pIn->committedCatalogHash;
+  p->committedCatalogShape = pIn->committedCatalogShape;
+  p->committedVc = pIn->committedVc;
+  memcpy(p->committedAMeta, pIn->committedAMeta, sizeof(p->committedAMeta));
+}
+
+typedef struct AtomicJoinedCommand AtomicJoinedCommand;
+struct AtomicJoinedCommand {
+  DoltliteTxnState state;
+  DoltliteSavedBaseline baseline;
   u8 bTopLevelSavepoint;
   u8 bUserSavepoint;
   u8 bReleaseSavepoints;
@@ -110,6 +162,15 @@ struct AtomicJoinedCommand {
   u8 bSealOnError;
   u8 bSealTopLevelOnError;
 };
+
+static int cmdExecShielded(sqlite3 *db, const char *zSql){
+  DoltliteAuthShield shield;
+  int rc;
+  doltliteAuthShieldEnter(db, &shield);
+  rc = sqlite3_exec(db, zSql, 0, 0, 0);
+  doltliteAuthShieldLeave(&shield);
+  return rc;
+}
 
 static int cmdBeginAtomicJoined(Btree *p){
   AtomicJoinedCommand *s;
@@ -136,7 +197,7 @@ static int cmdBeginAtomicJoined(Btree *p){
   ** for earlier statements. The saved state must hold those rows, or a
   ** failed command would restore a catalog without them. */
   db->nVcInterruptMask++;
-  rc = sqlite3_exec(db, "SAVEPOINT doltlite_command", 0, 0, 0);
+  rc = cmdExecShielded(db, "SAVEPOINT doltlite_command");
   db->nVcInterruptMask--;
   if( rc!=SQLITE_OK ){
     sqlite3_free(s);
@@ -150,7 +211,7 @@ static int cmdBeginAtomicJoined(Btree *p){
   }
   if( rc!=SQLITE_OK ){
     db->nVcInterruptMask++;
-    (void)sqlite3_exec(db, "RELEASE doltlite_command", 0, 0, 0);
+    (void)cmdExecShielded(db, "RELEASE doltlite_command");
     db->nVcInterruptMask--;
     doltliteTxnStateClear(&s->state);
     sqlite3_free(s);
@@ -159,10 +220,7 @@ static int cmdBeginAtomicJoined(Btree *p){
   if( !s->bSqlWrite ){
     btreeStoreCommittedFromCurrent(p, &s->state.sessionCatalogHash);
   }
-  s->committedCatalogHash = p->committedCatalogHash;
-  s->committedCatalogShape = p->committedCatalogShape;
-  s->committedVc = p->committedVc;
-  memcpy(s->committedAMeta, p->committedAMeta, sizeof(s->committedAMeta));
+  cmdSaveBaseline(p, &s->baseline);
   p->pAtomicCommand = s;
   p->bAtomicCommandSeal = 0;
   p->bCommandTxn = 1;
@@ -204,6 +262,13 @@ int doltlitePrepareJoinedCommit(sqlite3 *db){
   return rc;
 }
 
+void doltliteKeepJoinedTxnOnError(sqlite3 *db){
+  Btree *p = db->aDb[0].pBt;
+  if( p && p->pAtomicCommand ){
+    ((AtomicJoinedCommand*)p->pAtomicCommand)->bSealOnError = 0;
+  }
+}
+
 int doltliteInAtomicCommand(sqlite3 *db){
   Btree *p = db->nDb>0 ? db->aDb[0].pBt : 0;
   return p && p->pAtomicCommand;
@@ -215,24 +280,13 @@ int doltliteAtomicCommandIsTopLevelSavepoint(sqlite3 *db){
       && ((AtomicJoinedCommand*)p->pAtomicCommand)->bTopLevelSavepoint;
 }
 
-typedef struct DoltliteSavedBaseline DoltliteSavedBaseline;
-struct DoltliteSavedBaseline {
-  ProllyHash committedCatalogHash;
-  ProllyHash committedCatalogShape;
-  DoltVcState committedVc;
-  u32 committedAMeta[16];
-};
-
 void *doltliteSaveRollbackBaseline(sqlite3 *db){
   Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
   DoltliteSavedBaseline *s;
   if( !p ) return 0;
   s = sqlite3_malloc64(sizeof(*s));
   if( !s ) return 0;
-  s->committedCatalogHash = p->committedCatalogHash;
-  s->committedCatalogShape = p->committedCatalogShape;
-  s->committedVc = p->committedVc;
-  memcpy(s->committedAMeta, p->committedAMeta, sizeof(s->committedAMeta));
+  cmdSaveBaseline(p, s);
   return s;
 }
 
@@ -240,12 +294,7 @@ void doltliteRestoreRollbackBaseline(sqlite3 *db, void *pSaved){
   Btree *p = db && db->nDb>0 ? db->aDb[0].pBt : 0;
   DoltliteSavedBaseline *s = (DoltliteSavedBaseline*)pSaved;
   if( !s ) return;
-  if( p ){
-    p->committedCatalogHash = s->committedCatalogHash;
-    p->committedCatalogShape = s->committedCatalogShape;
-    p->committedVc = s->committedVc;
-    memcpy(p->committedAMeta, s->committedAMeta, sizeof(p->committedAMeta));
-  }
+  if( p ) cmdRestoreBaseline(p, s);
   sqlite3_free(s);
 }
 
@@ -322,7 +371,7 @@ int doltliteVcSealPrecheck(sqlite3_context *ctx, int *pbHookApproved){
   if( rc!=SQLITE_OK ) return rc;
   if( !cmdHasSqlWrite(db) || !db->xCommitCallback ) return SQLITE_OK;
   if( db->xCommitCallback(db->pCommitArg) ){
-    (void)sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+    (void)cmdExecShielded(db, "ROLLBACK");
     sqlite3_result_error(ctx, sqlite3ErrStr(SQLITE_CONSTRAINT), -1);
     sqlite3_result_error_code(ctx, SQLITE_CONSTRAINT_COMMITHOOK);
     return SQLITE_CONSTRAINT_COMMITHOOK;
@@ -400,17 +449,17 @@ static int cmdEndAtomicJoined(
   ** bookkeeping, or the savepoint outlives the command. */
   db->nVcInterruptMask++;
   if( !installed && ((ctx->isError && !p->bCommandKeep) || rc!=SQLITE_OK) ){
+    DoltliteAuthShield shield;
+    doltliteAuthShieldEnter(db, &shield);
     restoreRc = sqlite3_exec(db, "ROLLBACK TO doltlite_command", 0, 0, 0);
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
     restoreRc = doltliteRestoreTxnState(db, &s->state);
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
-    p->committedCatalogHash = s->committedCatalogHash;
-    p->committedCatalogShape = s->committedCatalogShape;
-    p->committedVc = s->committedVc;
-    memcpy(p->committedAMeta, s->committedAMeta, sizeof(p->committedAMeta));
+    doltliteAuthShieldLeave(&shield);
+    cmdRestoreBaseline(p, &s->baseline);
   }
   if( !installed ){
-    restoreRc = sqlite3_exec(db, "RELEASE doltlite_command", 0, 0, 0);
+    restoreRc = cmdExecShielded(db, "RELEASE doltlite_command");
     if( restoreRc!=SQLITE_OK ) rc = restoreRc;
   }
   db->nVcInterruptMask--;
@@ -420,11 +469,14 @@ static int cmdEndAtomicJoined(
   cs->bDeferPublish = 0;
   cs->bPublishDeferred = 0;
   if( s->bReleaseSavepoints && !ctx->isError && rc==SQLITE_OK ){
+    DoltliteAuthShield shield;
+    doltliteAuthShieldEnter(db, &shield);
     rc = doltliteVcSealActiveSavepoints(db);
+    doltliteAuthShieldLeave(&shield);
   }
   if( s->bSealTopLevelOnError && !installed && rc==SQLITE_OK
    && doltliteSavepointIsTopLevelTxn(db) ){
-    int sealRc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
+    int sealRc = cmdExecShielded(db, "COMMIT");
     if( sealRc!=SQLITE_OK ){
       int extRc = sqlite3_extended_errcode(db);
       if( (extRc&0xff)==(sealRc&0xff) ) sealRc = extRc;
@@ -435,7 +487,7 @@ static int cmdEndAtomicJoined(
       }
     }
   }
-  if( vetoed ) (void)sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+  if( vetoed ) (void)cmdExecShielded(db, "ROLLBACK");
   doltliteTxnStateClear(&s->state);
   sqlite3_free(s);
   doltliteEndBranchCommits(db, installed);
@@ -457,7 +509,7 @@ int doltliteCheckpointCommand(sqlite3_context *context){
   if( p->pAtomicCommand ){
     rc = cmdEndAtomicJoined(p, context, 0);
     if( rc==SQLITE_OK && context->isError ) rc = context->isError;
-    if( rc==SQLITE_OK && db->autoCommit ) rc = sqlite3_exec(db, "BEGIN", 0, 0, 0);
+    if( rc==SQLITE_OK && db->autoCommit ) rc = cmdExecShielded(db, "BEGIN");
     if( rc==SQLITE_OK ) rc = cmdBeginAtomicJoined(p);
   }else if( p->bCommandTxn ){
     rc = doltliteBtreeEndCommandTxn(p, 0, 0);
@@ -495,7 +547,7 @@ static int cmdScopeBegin(
   int rc;
   memset(pScope, 0, sizeof(*pScope));
   if( pbProbe ) *pbProbe = 0;
-  if( eScope==DOLTLITE_CMD_UNSCOPED || !cs || doltliteIsDetached(db) ){
+  if( eScope==DOLTLITE_CMD_UNSCOPED || !pMain || !cs || doltliteIsDetached(db) ){
     return SQLITE_OK;
   }
   if( db->autoCommit && !db->pSavepoint ){
@@ -551,7 +603,7 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   Btree *pMain = db->nDb>0 ? db->aDb[0].pBt : 0;
   ChunkStore *cs = doltliteGetChunkStore(db);
   int bAtomicInstalled = 0;
-  if( pScope->bAtomic ){
+  if( pScope->bAtomic && pMain ){
     int rc = cmdEndAtomicJoined(pMain, ctx, &bAtomicInstalled);
     if( rc!=SQLITE_OK && !ctx->isError ){
       sqlite3_result_error(ctx, sqlite3ErrStr(rc), -1);
@@ -576,7 +628,7 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   ** reopen a transaction when an error or commit-hook veto rolled it back. */
   if( pScope->bInBegin && db->autoCommit
    && (!ctx->isError || bAtomicInstalled) ){
-    int rc = sqlite3_exec(db, "BEGIN", 0, 0, 0);
+    int rc = cmdExecShielded(db, "BEGIN");
     if( rc==SQLITE_OK ) db->bVcReopenedTxn = 1;
     if( rc!=SQLITE_OK && !ctx->isError ){
       sqlite3_result_error(ctx, sqlite3_errmsg(db), -1);
@@ -590,12 +642,13 @@ static void cmdScopeEnd(sqlite3_context *ctx, DoltliteCmdScope *pScope){
 ** without the lock: the rest runs as a scoped command would. */
 int doltliteCommandScopeEnter(sqlite3_context *ctx, DoltliteCmdScope *pScope){
   sqlite3 *db = sqlite3_context_db_handle(ctx);
+  int eScope = db->nVdbeWrite>0 ? DOLTLITE_CMD_SCOPED : DOLTLITE_CMD_ATOMIC;
   int rc;
   if( db->bVcNestedCommand ){
     memset(pScope, 0, sizeof(*pScope));
     return SQLITE_OK;
   }
-  rc = cmdScopeBegin(db, DOLTLITE_CMD_SCOPED, pScope, 0);
+  rc = cmdScopeBegin(db, eScope, pScope, 0);
   if( rc!=SQLITE_OK ) cmdScopeResultBeginError(ctx, rc);
   return rc;
 }
@@ -616,16 +669,8 @@ static void doltliteRunCommand(
   ChunkStore *cs = doltliteGetChunkStore(db);
   u8 bWasNested = db->bVcNestedCommand;
   DoltliteCmdScope scope;
-  Btree *pDirty;
   int bProbe = 0;
   int rcBegin;
-  if( !pOuter && sqlite3_stricmp(ctx->pFunc->zName, "dolt_commit")==0
-   && (doltliteStoreDirtyBranches(db, &pDirty)>1
-    || doltliteTxnCheckoutSplitsCommit(db)) ){
-    sqlite3_result_error(ctx,
-        "Cannot commit changes on more than one branch / database", -1);
-    return;
-  }
   db->pVcCommand = ctx->pVdbe;
   db->bVcNestedCommand = pOuter!=0;
   rcBegin = cmdScopeBegin(db, pOuter ? DOLTLITE_CMD_UNSCOPED : eScope,
@@ -747,37 +792,42 @@ static int doltliteCommandScope(const char *zName){
     "dolt_clone",
   };
   static const char *const azNoWait[] = { "dolt_clean", "dolt_reset" };
+  static const char *const azAtomic[] = {
+    "dolt_commit", "dolt_commit_all", "dolt_checkout",
+    "dolt_merge", "dolt_cherry_pick", "dolt_revert",
+  };
   if( doltliteNameIn(zName, azUnscoped, ArraySize(azUnscoped)) ){
     return DOLTLITE_CMD_UNSCOPED;
   }
   if( doltliteNameIn(zName, azNoWait, ArraySize(azNoWait)) ){
     return DOLTLITE_CMD_NOWAIT;
   }
-  if( sqlite3_stricmp(zName, "dolt_commit")==0
-   || sqlite3_stricmp(zName, "dolt_commit_all")==0
-   || sqlite3_stricmp(zName, "dolt_checkout")==0
-   || sqlite3_stricmp(zName, "dolt_merge")==0
-   || sqlite3_stricmp(zName, "dolt_cherry_pick")==0
-   || sqlite3_stricmp(zName, "dolt_revert")==0 ){
+  if( doltliteNameIn(zName, azAtomic, ArraySize(azAtomic)) ){
     return DOLTLITE_CMD_ATOMIC;
   }
   return DOLTLITE_CMD_SCOPED;
 }
 
-int doltliteCreateCommandFunc(
-  sqlite3 *db,
+void doltliteRegisterBuiltinCommandFunc(
+  FuncDef *pDef,
   const char *zName,
   int nArg,
   void (*xFunc)(sqlite3_context*,int,sqlite3_value**)
 ){
   int eScope = doltliteCommandScope(zName);
-  int flags = DOLTLITE_COMMAND_FUNC_FLAGS;
+  u32 flags = SQLITE_FUNC_BUILTIN | SQLITE_UTF8 | SQLITE_DIRECTONLY
+            | SQLITE_FUNC_UNSAFE;
   if( sqlite3_stricmp(zName, "dolt_merge")==0 ) flags |= SQLITE_RESULT_SUBTYPE;
-  return sqlite3_create_function(db, zName, nArg, flags, (void*)xFunc,
-      eScope==DOLTLITE_CMD_UNSCOPED ? doltliteUnscopedCommandFunc
-      : eScope==DOLTLITE_CMD_NOWAIT ? doltliteNoWaitCommandFunc
-      : eScope==DOLTLITE_CMD_ATOMIC ? doltliteAtomicCommandFunc
-      : doltliteCommandFunc, 0, 0);
+  memset(pDef, 0, sizeof(*pDef));
+  pDef->nArg = (i16)nArg;
+  pDef->funcFlags = flags;
+  pDef->pUserData = (void*)xFunc;
+  pDef->xSFunc = eScope==DOLTLITE_CMD_UNSCOPED ? doltliteUnscopedCommandFunc
+               : eScope==DOLTLITE_CMD_NOWAIT ? doltliteNoWaitCommandFunc
+               : eScope==DOLTLITE_CMD_ATOMIC ? doltliteAtomicCommandFunc
+               : doltliteCommandFunc;
+  pDef->zName = zName;
+  sqlite3InsertBuiltinFuncs(pDef, 1);
 }
 
 /* Every method of a version-control virtual table runs internal SQL on the
@@ -797,200 +847,96 @@ struct ShieldedModule {
 #define SM_ENTER(p) DoltliteAuthShield shield; doltliteAuthShieldEnter((p)->db, &shield)
 #define SM_LEAVE() doltliteAuthShieldLeave(&shield)
 
-static int smCreate(sqlite3 *db, void *pAux, int argc, const char *const*argv,
-                    sqlite3_vtab **ppVtab, char **pzErr){
-  ShieldedModule *p = (ShieldedModule*)pAux;
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xCreate(db, p->pAux, argc, argv, ppVtab, pzErr);
-  SM_LEAVE();
-  return rc;
+#define SM_DEFINE_CONNECT(fn, method) \
+static int fn(sqlite3 *db, void *pAux, int argc, const char *const*argv, \
+              sqlite3_vtab **ppVtab, char **pzErr){ \
+  ShieldedModule *p = (ShieldedModule*)pAux; \
+  int rc; \
+  SM_ENTER(p); \
+  rc = p->pInner->method(db, p->pAux, argc, argv, ppVtab, pzErr); \
+  SM_LEAVE(); \
+  return rc; \
 }
-static int smConnect(sqlite3 *db, void *pAux, int argc, const char *const*argv,
-                     sqlite3_vtab **ppVtab, char **pzErr){
-  ShieldedModule *p = (ShieldedModule*)pAux;
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xConnect(db, p->pAux, argc, argv, ppVtab, pzErr);
-  SM_LEAVE();
-  return rc;
+
+#define SM_DEFINE_VTAB(fn, method, params, args) \
+static int fn params { \
+  ShieldedModule *p = SM_VTAB(pVtab); \
+  int rc; \
+  SM_ENTER(p); \
+  rc = p->pInner->method args; \
+  SM_LEAVE(); \
+  return rc; \
 }
-static int smBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xBestIndex(pVtab, pInfo);
-  SM_LEAVE();
-  return rc;
+
+#define SM_DEFINE_VTAB_READ(fn, method, params, args) \
+static int fn params { \
+  ShieldedModule *p = SM_VTAB(pVtab); \
+  int rc; \
+  SM_ENTER(p); \
+  rc = p->db->pVcCommand ? SQLITE_OK : doltliteBeginSessionRead(p->db); \
+  if( rc==SQLITE_OK ) rc = p->pInner->method args; \
+  SM_LEAVE(); \
+  return rc; \
 }
-static int smDisconnect(sqlite3_vtab *pVtab){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xDisconnect(pVtab);
-  SM_LEAVE();
-  return rc;
+
+#define SM_DEFINE_CUR(fn, method, params, args) \
+static int fn params { \
+  ShieldedModule *p = SM_CUR(pCur); \
+  int rc; \
+  SM_ENTER(p); \
+  rc = p->pInner->method args; \
+  SM_LEAVE(); \
+  return rc; \
 }
-static int smDestroy(sqlite3_vtab *pVtab){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xDestroy(pVtab);
-  SM_LEAVE();
-  return rc;
-}
-static int smOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->db->pVcCommand ? SQLITE_OK : doltliteBeginSessionRead(p->db);
-  if( rc==SQLITE_OK ) rc = p->pInner->xOpen(pVtab, ppCursor);
-  SM_LEAVE();
-  return rc;
-}
-static int smClose(sqlite3_vtab_cursor *pCur){
-  ShieldedModule *p = SM_CUR(pCur);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xClose(pCur);
-  SM_LEAVE();
-  return rc;
-}
-static int smFilter(sqlite3_vtab_cursor *pCur, int idxNum, const char *idxStr,
-                    int argc, sqlite3_value **argv){
-  ShieldedModule *p = SM_CUR(pCur);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xFilter(pCur, idxNum, idxStr, argc, argv);
-  SM_LEAVE();
-  return rc;
-}
-static int smNext(sqlite3_vtab_cursor *pCur){
-  ShieldedModule *p = SM_CUR(pCur);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xNext(pCur);
-  SM_LEAVE();
-  return rc;
-}
-static int smEof(sqlite3_vtab_cursor *pCur){
-  ShieldedModule *p = SM_CUR(pCur);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xEof(pCur);
-  SM_LEAVE();
-  return rc;
-}
-static int smColumn(sqlite3_vtab_cursor *pCur, sqlite3_context *ctx, int i){
-  ShieldedModule *p = SM_CUR(pCur);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xColumn(pCur, ctx, i);
-  SM_LEAVE();
-  return rc;
-}
-static int smRowid(sqlite3_vtab_cursor *pCur, sqlite3_int64 *pRowid){
-  ShieldedModule *p = SM_CUR(pCur);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xRowid(pCur, pRowid);
-  SM_LEAVE();
-  return rc;
-}
-static int smUpdate(sqlite3_vtab *pVtab, int argc, sqlite3_value **argv,
-                    sqlite3_int64 *pRowid){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->db->pVcCommand ? SQLITE_OK : doltliteBeginSessionRead(p->db);
-  if( rc==SQLITE_OK ) rc = p->pInner->xUpdate(pVtab, argc, argv, pRowid);
-  SM_LEAVE();
-  return rc;
-}
-static int smBegin(sqlite3_vtab *pVtab){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->db->pVcCommand ? SQLITE_OK : doltliteBeginSessionRead(p->db);
-  if( rc==SQLITE_OK ) rc = p->pInner->xBegin(pVtab);
-  SM_LEAVE();
-  return rc;
-}
-static int smSync(sqlite3_vtab *pVtab){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xSync(pVtab);
-  SM_LEAVE();
-  return rc;
-}
-static int smCommit(sqlite3_vtab *pVtab){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xCommit(pVtab);
-  SM_LEAVE();
-  return rc;
-}
-static int smRollback(sqlite3_vtab *pVtab){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xRollback(pVtab);
-  SM_LEAVE();
-  return rc;
-}
-static int smFindFunction(sqlite3_vtab *pVtab, int nArg, const char *zName,
-                          void (**pxFunc)(sqlite3_context*,int,sqlite3_value**),
-                          void **ppArg){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xFindFunction(pVtab, nArg, zName, pxFunc, ppArg);
-  SM_LEAVE();
-  return rc;
-}
-static int smRename(sqlite3_vtab *pVtab, const char *zNew){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xRename(pVtab, zNew);
-  SM_LEAVE();
-  return rc;
-}
-static int smSavepoint(sqlite3_vtab *pVtab, int iSavepoint){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xSavepoint(pVtab, iSavepoint);
-  SM_LEAVE();
-  return rc;
-}
-static int smRelease(sqlite3_vtab *pVtab, int iSavepoint){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xRelease(pVtab, iSavepoint);
-  SM_LEAVE();
-  return rc;
-}
-static int smRollbackTo(sqlite3_vtab *pVtab, int iSavepoint){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xRollbackTo(pVtab, iSavepoint);
-  SM_LEAVE();
-  return rc;
-}
-static int smIntegrity(sqlite3_vtab *pVtab, const char *zSchema,
-                       const char *zTabName, int mFlags, char **pzErr){
-  ShieldedModule *p = SM_VTAB(pVtab);
-  int rc;
-  SM_ENTER(p);
-  rc = p->pInner->xIntegrity(pVtab, zSchema, zTabName, mFlags, pzErr);
-  SM_LEAVE();
-  return rc;
-}
+
+SM_DEFINE_CONNECT(smCreate, xCreate)
+SM_DEFINE_CONNECT(smConnect, xConnect)
+SM_DEFINE_VTAB(smBestIndex, xBestIndex,
+    (sqlite3_vtab *pVtab, sqlite3_index_info *pInfo), (pVtab, pInfo))
+SM_DEFINE_VTAB(smDisconnect, xDisconnect, (sqlite3_vtab *pVtab), (pVtab))
+SM_DEFINE_VTAB(smDestroy, xDestroy, (sqlite3_vtab *pVtab), (pVtab))
+SM_DEFINE_VTAB_READ(smOpen, xOpen,
+    (sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor), (pVtab, ppCursor))
+SM_DEFINE_CUR(smClose, xClose, (sqlite3_vtab_cursor *pCur), (pCur))
+SM_DEFINE_CUR(smFilter, xFilter,
+    (sqlite3_vtab_cursor *pCur, int idxNum, const char *idxStr,
+     int argc, sqlite3_value **argv),
+    (pCur, idxNum, idxStr, argc, argv))
+SM_DEFINE_CUR(smNext, xNext, (sqlite3_vtab_cursor *pCur), (pCur))
+SM_DEFINE_CUR(smEof, xEof, (sqlite3_vtab_cursor *pCur), (pCur))
+SM_DEFINE_CUR(smColumn, xColumn,
+    (sqlite3_vtab_cursor *pCur, sqlite3_context *ctx, int i), (pCur, ctx, i))
+SM_DEFINE_CUR(smRowid, xRowid,
+    (sqlite3_vtab_cursor *pCur, sqlite3_int64 *pRowid), (pCur, pRowid))
+SM_DEFINE_VTAB_READ(smUpdate, xUpdate,
+    (sqlite3_vtab *pVtab, int argc, sqlite3_value **argv,
+     sqlite3_int64 *pRowid),
+    (pVtab, argc, argv, pRowid))
+SM_DEFINE_VTAB_READ(smBegin, xBegin, (sqlite3_vtab *pVtab), (pVtab))
+SM_DEFINE_VTAB(smSync, xSync, (sqlite3_vtab *pVtab), (pVtab))
+SM_DEFINE_VTAB(smCommit, xCommit, (sqlite3_vtab *pVtab), (pVtab))
+SM_DEFINE_VTAB(smRollback, xRollback, (sqlite3_vtab *pVtab), (pVtab))
+SM_DEFINE_VTAB(smFindFunction, xFindFunction,
+    (sqlite3_vtab *pVtab, int nArg, const char *zName,
+     void (**pxFunc)(sqlite3_context*,int,sqlite3_value**), void **ppArg),
+    (pVtab, nArg, zName, pxFunc, ppArg))
+SM_DEFINE_VTAB(smRename, xRename,
+    (sqlite3_vtab *pVtab, const char *zNew), (pVtab, zNew))
+SM_DEFINE_VTAB(smSavepoint, xSavepoint,
+    (sqlite3_vtab *pVtab, int iSavepoint), (pVtab, iSavepoint))
+SM_DEFINE_VTAB(smRelease, xRelease,
+    (sqlite3_vtab *pVtab, int iSavepoint), (pVtab, iSavepoint))
+SM_DEFINE_VTAB(smRollbackTo, xRollbackTo,
+    (sqlite3_vtab *pVtab, int iSavepoint), (pVtab, iSavepoint))
+SM_DEFINE_VTAB(smIntegrity, xIntegrity,
+    (sqlite3_vtab *pVtab, const char *zSchema, const char *zTabName,
+     int mFlags, char **pzErr),
+    (pVtab, zSchema, zTabName, mFlags, pzErr))
+
+#undef SM_DEFINE_CONNECT
+#undef SM_DEFINE_VTAB
+#undef SM_DEFINE_VTAB_READ
+#undef SM_DEFINE_CUR
 
 const sqlite3_module *doltliteShieldInner(Module *pMod){
   ShieldedModule *p;
@@ -1054,16 +1000,29 @@ int doltliteCreateShieldedModule(
   }
   if( pInner->iVersion>=3 ) m->xShadowName = pInner->xShadowName;
   if( pInner->iVersion>=4 && pInner->xIntegrity ) m->xIntegrity = smIntegrity;
-  return sqlite3_create_module_v2(db, zName, m, p, sqlite3_free);
+  sqlite3_mutex_enter(db->mutex);
+  if( sqlite3VtabCreateModule(db, zName, m, p, sqlite3_free)==0 ){
+    sqlite3_free(p);
+    sqlite3_mutex_leave(db->mutex);
+    return SQLITE_NOMEM;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return SQLITE_OK;
 }
 
-static void doltliteCmdResultUnknownOption(sqlite3_context *ctx, const char *zOpt);
-static void doltliteCmdResultMissingOptionValue(
-  sqlite3_context *ctx, const char *zOptName
-);
-static void doltliteCmdResultDuplicateOption(
-  sqlite3_context *ctx, const char *zOptName
-);
+static void cmdResultOptionError(
+  sqlite3_context *ctx,
+  const char *zFmt,
+  const char *zArg
+){
+  char *zErr = sqlite3_mprintf(zFmt, zArg ? zArg : "");
+  if( zErr ){
+    sqlite3_result_error(ctx, zErr, -1);
+    sqlite3_free(zErr);
+  }else{
+    sqlite3_result_error_nomem(ctx);
+  }
+}
 
 static DoltliteCmdOption *cmdFindLongOption(
   DoltliteCmdOption *aOption,
@@ -1140,7 +1099,7 @@ static int cmdSetOption(
   const char *zValue;
   int rc;
   if( cmdOptionAlreadyProvided(pOption) ){
-    doltliteCmdResultDuplicateOption(ctx, zOpt);
+    cmdResultOptionError(ctx, "error: multiple values provided for `%s'", zOpt);
     return SQLITE_ERROR;
   }
   if( pOption->eType==DOLTLITE_CMD_OPTION_FLAG ){
@@ -1153,11 +1112,10 @@ static int cmdSetOption(
     rc = cmdValueText(ctx, argv[++*pI], &zValue);
     if( rc!=SQLITE_OK ) return rc;
   }else{
-    doltliteCmdResultMissingOptionValue(ctx, zOpt);
-    return SQLITE_ERROR;
+    zValue = 0;
   }
   if( !zValue ){
-    doltliteCmdResultMissingOptionValue(ctx, zOpt);
+    cmdResultOptionError(ctx, "no value for option `%s'", zOpt);
     return SQLITE_ERROR;
   }
   if( pOption->pSeen ) *pOption->pSeen = 1;
@@ -1225,7 +1183,7 @@ int doltliteCmdParseArgs(
       int nName = zEquals ? (int)(zEquals-zName) : sqlite3Strlen30(zName);
       pOption = cmdFindLongOption(aOption, nOption, zName, nName);
       if( !pOption || (zEquals && pOption->eType!=DOLTLITE_CMD_OPTION_VALUE) ){
-        doltliteCmdResultUnknownOption(ctx, zArg);
+        cmdResultOptionError(ctx, "unknown option `%s`", zArg);
         doltliteCmdArgsClear(pArgs);
         return SQLITE_ERROR;
       }
@@ -1242,7 +1200,7 @@ int doltliteCmdParseArgs(
       int nShort = (flags & DOLTLITE_CMD_PARSE_SHORT_GROUPS)
                  ? sqlite3Strlen30(zArg)-1 : 1;
       if( !(flags & DOLTLITE_CMD_PARSE_SHORT_GROUPS) && zArg[2] ){
-        doltliteCmdResultUnknownOption(ctx, zArg);
+        cmdResultOptionError(ctx, "unknown option `%s`", zArg);
         doltliteCmdArgsClear(pArgs);
         return SQLITE_ERROR;
       }
@@ -1251,7 +1209,7 @@ int doltliteCmdParseArgs(
         pOption = cmdFindShortOption(aOption, nOption, zArg[j]);
         if( !pOption ){
           char zUnknown[3] = { '-', zArg[j], 0 };
-          doltliteCmdResultUnknownOption(ctx, zUnknown);
+          cmdResultOptionError(ctx, "unknown option `%s`", zUnknown);
           doltliteCmdArgsClear(pArgs);
           return SQLITE_ERROR;
         }
@@ -1298,44 +1256,6 @@ int doltliteCmdRejectInWriteStatement(sqlite3_context *ctx, const char *zVerb){
   sqlite3_result_error(ctx, zErr ? zErr : "write statement is active", -1);
   sqlite3_free(zErr);
   return 1;
-}
-
-static void doltliteCmdResultUnknownOption(sqlite3_context *ctx, const char *zOpt){
-  char *zErr = sqlite3_mprintf("unknown option `%s`", zOpt ? zOpt : "");
-  if( zErr ){
-    sqlite3_result_error(ctx, zErr, -1);
-    sqlite3_free(zErr);
-  }else{
-    sqlite3_result_error_nomem(ctx);
-  }
-}
-
-static void doltliteCmdResultDuplicateOption(
-  sqlite3_context *ctx,
-  const char *zOptName
-){
-  char *zErr = sqlite3_mprintf("error: multiple values provided for `%s'",
-                               zOptName ? zOptName : "");
-  if( zErr ){
-    sqlite3_result_error(ctx, zErr, -1);
-    sqlite3_free(zErr);
-  }else{
-    sqlite3_result_error_nomem(ctx);
-  }
-}
-
-static void doltliteCmdResultMissingOptionValue(
-  sqlite3_context *ctx,
-  const char *zOptName
-){
-  char *zErr = sqlite3_mprintf("no value for option `%s'",
-                               zOptName ? zOptName : "");
-  if( zErr ){
-    sqlite3_result_error(ctx, zErr, -1);
-    sqlite3_free(zErr);
-  }else{
-    sqlite3_result_error_nomem(ctx);
-  }
 }
 
 int doltliteCmdParseAuthor(
@@ -1474,45 +1394,32 @@ static int persistPendingAndError(
   return SQLITE_OK;
 }
 
-static int cmdReportConflicts(
+static int cmdReportProblems(
   sqlite3 *db,
   sqlite3_context *ctx,
   int nConflicts,
-  const char *zOp
-){
-  char msg[256];
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s has %d conflict(s). Resolve and then commit with dolt_commit.",
-    zOp, nConflicts);
-  return persistPendingAndError(db, ctx, 1, msg);
-}
-
-static int cmdReportConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  const char *zOp
-){
-  char msg[256];
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s resulted in constraint violations. Resolve the rows in "
-    "dolt_constraint_violations and then commit with dolt_commit.",
-    zOp);
-  return persistPendingAndError(db, ctx, 0, msg);
-}
-
-static int cmdReportConflictsAndConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  int nConflicts,
+  int bHasViolations,
   const char *zOp
 ){
   char msg[384];
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s has %d conflict(s) and constraint violations. Resolve "
-    "dolt_conflicts and dolt_constraint_violations, then commit with "
-    "dolt_commit.",
-    zOp ? zOp : "Operation", nConflicts);
-  return persistPendingAndError(db, ctx, 1, msg);
+  const char *zLabel = zOp ? zOp : "Operation";
+  if( nConflicts>0 && bHasViolations ){
+    sqlite3_snprintf(sizeof(msg), msg,
+      "%s has %d conflict(s) and constraint violations. Resolve "
+      "dolt_conflicts and dolt_constraint_violations, then commit with "
+      "dolt_commit.",
+      zLabel, nConflicts);
+  }else if( bHasViolations ){
+    sqlite3_snprintf(sizeof(msg), msg,
+      "%s resulted in constraint violations. Resolve the rows in "
+      "dolt_constraint_violations and then commit with dolt_commit.",
+      zLabel);
+  }else{
+    sqlite3_snprintf(sizeof(msg), msg,
+      "%s has %d conflict(s). Resolve and then commit with dolt_commit.",
+      zLabel, nConflicts);
+  }
+  return persistPendingAndError(db, ctx, !bHasViolations || nConflicts>0, msg);
 }
 
 static int cmdFinishPlainAfterReport(
@@ -1540,26 +1447,11 @@ static int cmdFinishPlainAfterReport(
   return SQLITE_OK;
 }
 
-static int cmdPersistRestored(sqlite3 *db, const ProllyHash *pCatalog){
-  int rc = doltlitePersistWorkingSetWithHash(db, pCatalog);
-  if( rc==SQLITE_OK ) doltliteAdoptRollbackBaseline(db, pCatalog);
-  return rc;
-}
-
 static int cmdRollbackAutocommitConflict(
   sqlite3 *db,
-  sqlite3_context *ctx,
   DoltliteTxnState *pSaved
 ){
   int rc;
-  if( doltliteSavepointIsTopLevelTxn(db) ){
-    /* The saved catalog holds the savepoint's own unflushed writes;
-    ** RollbackAll would drop their chunks and then publish a catalog
-    ** that names them. Undo the merge inside the transaction instead. */
-    rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
-    if( rc==SQLITE_OK ) rc = doltliteVcSealTopLevelSavepointTxn(db);
-    goto report;
-  }
   sqlite3RollbackAll(db, SQLITE_OK);
   rc = doltliteRestoreTxnState(db, pSaved);
   /* Restore merge markers even if the catalog restore failed; pSaved is
@@ -1575,18 +1467,12 @@ static int cmdRollbackAutocommitConflict(
     if( rc==SQLITE_OK ) rc = rc2;
   }
   if( rc==SQLITE_OK ){
-    rc = cmdPersistRestored(db, &pSaved->sessionCatalogHash);
+    rc = doltlitePersistWorkingSetWithHash(db, &pSaved->sessionCatalogHash);
+    if( rc==SQLITE_OK ){
+      doltliteAdoptRollbackBaseline(db, &pSaved->sessionCatalogHash);
+    }
   }
   doltliteTxnStateClear(pSaved);
-report:
-  if( rc==SQLITE_OK ){
-    sqlite3_result_error(ctx,
-      "cannot merge: conflicts detected, autocommit transaction rolled back. "
-      "Run the merge inside BEGIN/COMMIT to inspect dolt_conflicts and "
-      "dolt_schema_conflicts, resolve with dolt_conflicts_resolve(), then commit "
-      "with dolt_commit(). Conflicts are never committed as conflicts",
-      -1);
-  }
   return rc;
 }
 
@@ -1595,128 +1481,91 @@ static int cmdRollbackAutocommitToSaved(
   DoltliteTxnState *pSaved
 ){
   int rc;
-  /* The saved catalog holds the writes a top-level savepoint made before
-  ** the command. Persisting it would make them durable inside a
-  ** transaction that can still roll back, so end the transaction. */
-  if( doltliteSavepointIsTopLevelTxn(db) ){
-    rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
-    if( rc==SQLITE_OK ) rc = doltliteVcSealTopLevelSavepointTxn(db);
-    return rc;
-  }
   /* One durable write: persisting the catalog before the merge and
   ** violation state are restored would leave them paired on a crash. */
   rc = doltliteApplyHardReset(db, &pSaved->sessionCatalogHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionBranch(db, pSaved->zSessionBranch);
-  }
-  if( rc==SQLITE_OK ){
-    doltliteSetSessionHead(db, &pSaved->sessionHead);
-    rc = doltliteSetSessionStaged(db, &pSaved->sessionStaged);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionMergeState(
-        db, pSaved->sessionIsMerging,
-        &pSaved->sessionMergeCommit,
-        &pSaved->sessionConflictsCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConflictsBaseCatalog(
-        db, &pSaved->sessionConflictsBaseCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionConstraintViolationsCatalog(
-        db, &pSaved->sessionConstraintViolationsCatalog);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionReplayState(
-        db, pSaved->sessionReplayKind,
-        &pSaved->sessionReplaySnapshot, &pSaved->sessionReplayStaged,
-        &pSaved->sessionReplayViolations,
-        &pSaved->sessionReplayWorkingSetBasis);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionPendingReplayCommit(db, pSaved->sessionPendingReplay);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteSetSessionReplaySeries(db, &pSaved->sessionReplaySeries);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltlitePersistWorkingSet(db);
-  }
+  if( rc==SQLITE_OK ) rc = doltliteRestoreSessionFields(db, pSaved, 0);
+  if( rc==SQLITE_OK ) rc = doltlitePersistWorkingSet(db);
   doltliteTxnStateClear(pSaved);
   return rc;
 }
 
-static int cmdRollbackAutocommitConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved
-){
-  int rc = cmdRollbackAutocommitToSaved(db, pSaved);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(ctx, rc);
-    return rc;
-  }
-  sqlite3_result_error(ctx,
-    "Committing this transaction resulted in a working set with "
-    "constraint violations, transaction rolled back.", -1);
-  return SQLITE_OK;
-}
-
-static int cmdNestedRestoreOrError(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved
-){
-  int rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
-  if( rc!=SQLITE_OK ) sqlite3_result_error_code(ctx, rc);
-  return rc;
-}
-
-int doltliteCmdFinishWithConflicts(
+static int cmdFinishWithProblems(
   sqlite3 *db,
   sqlite3_context *ctx,
   DoltliteTxnState *pSaved,
   int nConflicts,
-  const char *zOp,
-  int bSealOnPlain
-){
-  int rc;
-  switch( doltliteVcTxnMode(db) ){
-  case DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE:
-    rc = cmdRollbackAutocommitConflict(db, ctx, pSaved);
-    if( rc!=SQLITE_OK ) sqlite3_result_error_code(ctx, rc);
-    return rc==SQLITE_OK ? SQLITE_OK : rc;
-  case DOLTLITE_VC_TXN_PLAIN:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConflicts(db, ctx, nConflicts, zOp), bSealOnPlain);
-  case DOLTLITE_VC_TXN_NESTED_SAVEPOINT:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConflicts(db, ctx, nConflicts, zOp), 0);
-  }
-  return SQLITE_OK;
-}
-
-int doltliteCmdFinishWithConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved,
+  int bHasViolations,
   const char *zOp,
   int bSealOnPlain,
   const char *zNestedMsg
 ){
+  char msg[384];
+  const char *zLabel = zOp ? zOp : "Operation";
+  int mode = doltliteVcTxnMode(db);
   int rc;
-  switch( doltliteVcTxnMode(db) ){
-  case DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE:
-    return cmdRollbackAutocommitConstraintViolations(db, ctx, pSaved);
-  case DOLTLITE_VC_TXN_PLAIN:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConstraintViolations(db, ctx, zOp), bSealOnPlain);
-  case DOLTLITE_VC_TXN_NESTED_SAVEPOINT:
-    rc = cmdNestedRestoreOrError(db, ctx, pSaved);
-    if( rc!=SQLITE_OK ) return rc;
+
+  if( mode==DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE ){
+    if( doltliteSavepointIsTopLevelTxn(db) ){
+      /* The saved catalog holds the top-level savepoint's own unflushed
+      ** writes; RollbackAll would drop their chunks and persisting would
+      ** make them durable inside a transaction that can still roll back. */
+      rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
+      if( rc==SQLITE_OK ) rc = doltliteVcSealTopLevelSavepointTxn(db);
+    }else if( !bHasViolations ){
+      rc = cmdRollbackAutocommitConflict(db, pSaved);
+    }else{
+      rc = cmdRollbackAutocommitToSaved(db, pSaved);
+    }
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return rc;
+    }
+    if( !bHasViolations ){
+      sqlite3_result_error(ctx,
+        "cannot merge: conflicts detected, autocommit transaction rolled back. "
+        "Run the merge inside BEGIN/COMMIT to inspect dolt_conflicts and "
+        "dolt_schema_conflicts, resolve with dolt_conflicts_resolve(), then commit "
+        "with dolt_commit(). Conflicts are never committed as conflicts",
+        -1);
+    }else if( nConflicts>0 ){
+      sqlite3_snprintf(sizeof(msg), msg,
+        "%s has %d conflict(s) and constraint violations; transaction "
+        "rolled back. Run inside BEGIN/COMMIT to inspect dolt_conflicts and "
+        "dolt_constraint_violations.",
+        zLabel, nConflicts);
+      sqlite3_result_error(ctx, msg, -1);
+    }else{
+      sqlite3_result_error(ctx,
+        "Committing this transaction resulted in a working set with "
+        "constraint violations, transaction rolled back.", -1);
+    }
+    return SQLITE_OK;
+  }
+
+  if( mode==DOLTLITE_VC_TXN_PLAIN
+   || (mode==DOLTLITE_VC_TXN_NESTED_SAVEPOINT && !bHasViolations) ){
+    int reportRc = cmdReportProblems(db, ctx, nConflicts, bHasViolations, zOp);
+    return cmdFinishPlainAfterReport(db, ctx, pSaved, reportRc,
+        mode==DOLTLITE_VC_TXN_PLAIN ? bSealOnPlain : 0);
+  }
+
+  if( mode==DOLTLITE_VC_TXN_NESTED_SAVEPOINT ){
+    rc = doltliteRestoreTxnStateOnFailure(db, pSaved, SQLITE_OK);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(ctx, rc);
+      return rc;
+    }
     if( zNestedMsg ){
       sqlite3_result_error(ctx, zNestedMsg, -1);
+    }else if( nConflicts>0 ){
+      sqlite3_snprintf(sizeof(msg), msg,
+        "%s has %d conflict(s) and constraint violations. The merge and "
+        "would-be violations have been rolled back with the enclosing "
+        "savepoint. Re-run inside BEGIN/COMMIT (no nested SAVEPOINT) to "
+        "inspect dolt_conflicts and dolt_constraint_violations.",
+        zLabel, nConflicts);
+      sqlite3_result_error(ctx, msg, -1);
     }else{
       sqlite3_result_error(ctx,
         "Merge aborted: would have introduced constraint violations. "
@@ -1726,74 +1575,32 @@ int doltliteCmdFinishWithConstraintViolations(
         "inspect the violations in dolt_constraint_violations.",
         -1);
     }
-    return SQLITE_OK;
   }
   return SQLITE_OK;
 }
 
-static int cmdRollbackAutocommitConflictsAndCVs(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved,
-  int nConflicts,
-  const char *zOp
+int doltliteCmdFinishWithConflicts(
+  sqlite3 *db, sqlite3_context *ctx, DoltliteTxnState *pSaved,
+  int nConflicts, const char *zOp, int bSealOnPlain
 ){
-  char msg[384];
-  int rc = cmdRollbackAutocommitToSaved(db, pSaved);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(ctx, rc);
-    return rc;
-  }
-  sqlite3_snprintf(sizeof(msg), msg,
-    "%s has %d conflict(s) and constraint violations; transaction "
-    "rolled back. Run inside BEGIN/COMMIT to inspect dolt_conflicts and "
-    "dolt_constraint_violations.",
-    zOp ? zOp : "Operation", nConflicts);
-  sqlite3_result_error(ctx, msg, -1);
-  return SQLITE_OK;
+  return cmdFinishWithProblems(db, ctx, pSaved, nConflicts, 0,
+                               zOp, bSealOnPlain, 0);
+}
+
+int doltliteCmdFinishWithConstraintViolations(
+  sqlite3 *db, sqlite3_context *ctx, DoltliteTxnState *pSaved,
+  const char *zOp, int bSealOnPlain, const char *zNestedMsg
+){
+  return cmdFinishWithProblems(db, ctx, pSaved, 0, 1,
+                               zOp, bSealOnPlain, zNestedMsg);
 }
 
 int doltliteCmdFinishWithConflictsAndConstraintViolations(
-  sqlite3 *db,
-  sqlite3_context *ctx,
-  DoltliteTxnState *pSaved,
-  int nConflicts,
-  const char *zOp,
-  int bSealOnPlain,
-  const char *zNestedMsg
+  sqlite3 *db, sqlite3_context *ctx, DoltliteTxnState *pSaved,
+  int nConflicts, const char *zOp, int bSealOnPlain, const char *zNestedMsg
 ){
-  int rc;
-  if( nConflicts<=0 ){
-    return doltliteCmdFinishWithConstraintViolations(
-        db, ctx, pSaved, zOp, bSealOnPlain, zNestedMsg);
-  }
-  switch( doltliteVcTxnMode(db) ){
-  case DOLTLITE_VC_TXN_AUTOCOMMIT_LIKE:
-    return cmdRollbackAutocommitConflictsAndCVs(
-        db, ctx, pSaved, nConflicts, zOp);
-  case DOLTLITE_VC_TXN_PLAIN:
-    return cmdFinishPlainAfterReport(db, ctx, pSaved,
-        cmdReportConflictsAndConstraintViolations(
-            db, ctx, nConflicts, zOp),
-        bSealOnPlain);
-  case DOLTLITE_VC_TXN_NESTED_SAVEPOINT:
-    rc = cmdNestedRestoreOrError(db, ctx, pSaved);
-    if( rc!=SQLITE_OK ) return rc;
-    if( zNestedMsg ){
-      sqlite3_result_error(ctx, zNestedMsg, -1);
-    }else{
-      char msg[384];
-      sqlite3_snprintf(sizeof(msg), msg,
-        "%s has %d conflict(s) and constraint violations. The merge and "
-        "would-be violations have been rolled back with the enclosing "
-        "savepoint. Re-run inside BEGIN/COMMIT (no nested SAVEPOINT) to "
-        "inspect dolt_conflicts and dolt_constraint_violations.",
-        zOp ? zOp : "Operation", nConflicts);
-      sqlite3_result_error(ctx, msg, -1);
-    }
-    return SQLITE_OK;
-  }
-  return SQLITE_OK;
+  return cmdFinishWithProblems(db, ctx, pSaved, nConflicts>0 ? nConflicts : 0,
+                               1, zOp, bSealOnPlain, zNestedMsg);
 }
 
 int doltliteCmdSourceResultError(

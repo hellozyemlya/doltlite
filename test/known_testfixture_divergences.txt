@@ -35,10 +35,6 @@
 # freelist, headers). On a chunk-store repo the same offsets hit CTLD
 # manifest/hash/journal bytes. Architectural — not a missing integrity
 # detector, and not message-parity work if the store reports differently.
-corrupt corrupt-3.3 @linux unstable class=harness issue=1963  # outcome varies run to run on identical commits (4 of 6 observed runs passed); fixture is deterministic, cause unknown
-corrupt corrupt-3.4 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
-corrupt corrupt-3.5 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
-corrupt corrupt-3.6 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.1 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 corrupt corrupt-8.2 class=intentional  # hexio lands on CTLD bytes, not btree cells (architectural)
 
@@ -85,7 +81,6 @@ fts3fault2 fts3fault2-8.0 class=intentional issue=1852  # canonical adoption: sq
 fts3matchinfo fts3matchinfo-1.0 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 fts4langid fts4langid-1.2 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 insert insert-5.4 class=intentional  # test asserts literal rootpage numbers; doltlite raw format differs
-istrue istrue-841 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 select1 select1-2.23 class=intentional  # NULL into non-integer PRIMARY KEY (WITHOUT ROWID clustering key) rejected
 
 
@@ -94,8 +89,6 @@ table table-1.1 class=intentional issue=1852  # canonical adoption: canonicalize
 table table-3.1 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 table table-8.1.1 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
 table table-8.10 class=intentional issue=1852  # canonical adoption: canonicalized SQL text after schema commit
-tkt3810 tkt3810-3 class=intentional  # isolation model: peer connection's committed DROP is visible immediately; no orphaned trigger survives
-tkt3810 tkt3810-4 class=intentional  # isolation model: peer connection's committed DROP is visible immediately; no orphaned trigger survives
 trigger1 trigger1-6.1 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 trigger1 trigger1-6.2 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
 trigger1 trigger1-6.5 class=intentional issue=1852  # canonical adoption: sqlite_master row order after schema commit
@@ -620,18 +613,13 @@ misc7 misc7-22.4 class=intentional issue=1840  # same: SQLITE_OK, not SQLITE_REA
 # the original whitespace, so the multi-line CHECK error diverges from stock's
 # verbatim source. check-4.6 (same error string) passes because it runs before the
 # reload that check-4.8's integrity_check/ignore_check_constraints forces.
-collate4 collate4-2.1.2 class=intentional  # sqlite_search_count plan metric; rows match
 enc enc-12.1 class=unsupported issue=1838  # doltlite-format ignores non-UTF-8 database encodings
 enc enc-12.3 class=unsupported issue=1838  # doltlite-format ignores non-UTF-8 database encodings
 enc enc-12.8 class=unsupported issue=1838  # doltlite-format ignores non-UTF-8 database encodings
-intpkey intpkey-3.2 class=intentional  # sqlite_search_count metric; row (5|hello|world) matches stock
-intpkey intpkey-3.6 class=intentional  # sqlite_search_count metric; row (5|hello|world) matches stock
 # minmax/minmax2/minmax3: all assert sqlite_search_count (the internal btree
 # seek counter) or, in minmax3, also poke the file format via hexio_write. The
 # min()/max() query results match stock exactly; only the seek-count metric (and
 # raw page bytes) differ — doltlite's prolly engine drives different VDBE probes.
-minmax minmax-1.6 class=intentional  # minmax/minmax2/minmax3: all assert sqlite_search_count (the internal btree seek counter) or, in minmax3, also poke the file format via hexio_write. The min()/max() query results match stock exactly; only the seek-count metric (and raw page bytes) differ — doltlite's prolly engine drives different VDBE probes.
-minmax2 minmax2-1.6 class=intentional  # minmax/minmax2/minmax3: all assert sqlite_search_count (the internal btree seek counter) or, in minmax3, also poke the file format via hexio_write. The min()/max() query results match stock exactly; only the seek-count metric (and raw page bytes) differ — doltlite's prolly engine drives different VDBE probes.
 minmax3 minmax3-1.0 class=intentional  # minmax/minmax2/minmax3: all assert sqlite_search_count (the internal btree seek counter) or, in minmax3, also poke the file format via hexio_write. The min()/max() query results match stock exactly; only the seek-count metric (and raw page bytes) differ — doltlite's prolly engine drives different VDBE probes.
 minmax3 minmax3-1.1.1 class=intentional
 minmax3 minmax3-1.1.2 class=intentional
@@ -679,26 +667,28 @@ minmax3 minmax3-4.4 class=intentional
 minmax3 minmax3-4.5 class=intentional
 minmax3 minmax3-4.6 class=intentional
 quote quote-2.5 class=intentional  # regenerated schema-text whitespace only ("CHECK (" -> "CHECK(", trailing space); DQS handling matches stock
-rowid rowid-4.5 class=intentional  # sqlite_search_count metric; joined row result (4) matches stock
 
 # Multi-client tests that assert stock rollback-journal lock failures.
 # DoltLite lets the write/release complete, so the following rollback/transaction
 # labels see different savepoint state.
-select2 select2-3.3 class=intentional  # sqlite_search_count metric; SELECT f1 WHERE f2==2000 returns 1000 on both
 # trigger1-6.*: assert the unordered scan order of sqlite_master rows. After
 # DROP TABLE t1 leaves a rowid gap, doltlite compacts schema rowids (t2,v1) while
 # stock keeps original rowids (v1,t2), so the rows come back in a different order.
 # Row contents and all trigger side-effects (RAISE(ABORT) blocks the delete, data
 # intact) are identical to stock — rowid-order artifact only.
-where where-1.1.1 class=intentional issue=1840  # sqlite_search_count metric; SELECT x,y,w WHERE w=10 returns 3|121|10 on both
 
 # DoltLite writes no rollback journal, so crashsql -file test.db-journal
-# never injects a crash. A torn commit sync can recover either consistent state.
+# never injects a crash. A torn commit sync can recover either consistent state,
+# and coalesced single-write commits can survive intact across test.db atomic
+# crashsql runs (where crash3's randstr row sets res2={n/a}).
 crash3 crash3-1.41.3 class=intentional  # Crash recovery setup and fault indices exercise SQLite pager journals rather than chunk-store transactions.
 crash3 crash3-1.43.3 class=intentional
 crash3 crash3-1.45.3 class=intentional
+crash3 crash3-1.46.3 class=intentional
 crash3 crash3-1.47.3 class=intentional
+crash3 crash3-1.48.3 class=intentional
 crash3 crash3-1.49.3 class=intentional
+index5 index5-1.3 class=intentional  # Content-addressed CREATE INDEX after DROP INDEX plus coalesced single-write commit issues 1 xWrite, so nForward=0 fails nForward > 2*(nBackward+nNoncont).
 e_expr e_expr-27.4.4 class=intentional  # doltlite-format ignores non-UTF-8 database encodings
 e_expr e_expr-27.4.5 class=intentional  # doltlite-format ignores non-UTF-8 database encodings
 e_expr e_expr-27.4.6 class=intentional  # doltlite-format ignores non-UTF-8 database encodings
@@ -1015,7 +1005,6 @@ altercons altercons-9.2.4 class=intentional issue=1852  # canonical adoption: ca
 # rows. sqlite_search_count is an internal scan-count metric DoltLite's prolly
 # cursor does not increment the same way; the query RESULTS are correct
 # (limit2-110.1/110.2 pass). Internal-counter divergence.
-limit2 limit2-110.3 class=intentional  # sqlite_search_count scan-count metric; prolly cursor counts differently
 
 # notnull — notnull-6.5 (do_uses_op_next_test) checks whether the plan for
 # `SELECT * FROM t5 WHERE a IS ?` uses OP_Next, expecting yes for t5(a PRIMARY
@@ -1461,7 +1450,6 @@ temptable2 temptable2-8.6 class=intentional  # sqlite3_backup_init: page-image b
 # stock keeps it lazy) and the memory-highwater bound assumes that laziness.
 # Value semantics are correct (indexed/unindexed lookups, UNIQUE, BLOB
 # round-trip all match stock).
-zeroblob zeroblob-1.1.1 class=intentional  # sqlite3_max_blobsize allocation metric (zeroblob materialized)
 
 # echo-vtab cluster — the echo test module (src/test8.c) reads its backing
 # table via "SELECT rowid, * FROM <real-table>". Any echo vtab over a table
@@ -1578,7 +1566,6 @@ shared7 shared7-1.3 class=unsupported issue=1837  # shared-cache ATTACH restrict
 shared7 shared7-1.4 class=unsupported issue=1837  # shared-cache ATTACH restrictions not applicable
 sharedlock sharedlock-2.4 class=unsupported issue=1837  # shared-cache table lock not raised; snapshot read proceeds
 unixexcl unixexcl-1.1.4.multiproc class=intentional issue=2493  # multiproc locking model; wal_checkpoint frame counters zero (no-op checkpoint); data assertions pass
-unixexcl unixexcl-3.1.1.multiproc class=intentional issue=2493  # multiproc locking model; wal_checkpoint frame counters zero (no-op checkpoint); data assertions pass
 unixexcl unixexcl-3.2.3 class=intentional issue=2493  # multiproc locking model; wal_checkpoint frame counters zero (no-op checkpoint); data assertions pass
 unixexcl unixexcl-3.2.7 class=intentional issue=2493  # multiproc locking model; wal_checkpoint frame counters zero (no-op checkpoint); data assertions pass
 wal64k wal64k-1.1 class=unsupported issue=1836  # reads test.db-shm: no shm sidecar
@@ -1934,7 +1921,6 @@ nolock nolock-3.12 class=intentional  # VFS xLock call counts differ under chunk
 nolock nolock-4.1 class=intentional  # VFS xLock call counts differ under chunk-store locking
 nolock nolock-4.3 class=intentional  # VFS xLock call counts differ under chunk-store locking
 nolock nolock-5.2 class=intentional  # immutable hot-journal behavior does not apply to the chunk store
-pager4 pager4-1.4 unstable class=engine-gap issue=1884  # passes when the two databases land in different seconds; two databases created in the same second are byte-identical, so a same-second stranger at the vacated path carries our own seed commit and passes the tip proof; any database with a real commit is protected
 pager4 pager4-1.7 class=intentional issue=2493  # journal_mode is fixed at wal and the PRAGMA is a no-op reporting 'wal', so OFF cannot grant stock's moved-file write exception; the write is refused
 pager4 pager4-1.8 class=intentional issue=2493  # journal_mode is fixed at wal and the PRAGMA is a no-op reporting 'wal', so MEMORY cannot grant stock's moved-file write exception; the write is refused
 resetdb resetdb-100 class=intentional  # sqlite_dbpage writes rejected; page counts/journal-mode reporting differ
@@ -3335,8 +3321,6 @@ subjournal subjournal-2.1 class=intentional  # backup step count derived from PR
 # performs different syscalls at each fault index, so some fault points
 # surface "disk I/O error" / "attempt to write a readonly database" where
 # the test only allows its own short error list; later indexes recover.
-sysfault sysfault-1.2.1-vfsfault-transient.11 class=intentional  # sections 1/1.2.x: open/getcwd/fstat fault injection — the chunk store performs different syscalls at each fault index, so some fault points surface "disk I/O error" / "attempt to write a readonly database" where the test only allows its own short error list; later indexes recover.
-sysfault sysfault-1.2.2-vfsfault-transient.11 class=intentional
 # sections 2.1/2.2: the body runs PRAGMA journal_mode=truncate, which
 # doltlite intentionally rejects ("journal_mode is not configurable on
 # doltlite-format databases"), so every fault index — including the
@@ -3352,21 +3336,6 @@ tclsqlite tcl-10.22 class=intentional
 # post-DDL schema reload under trusted_schema=off re-parses t2's unsafe
 # CHECK and fails schema load (stock fresh-connection behavior, hit
 # mid-session); the rest cascades from tables that were never created
-trustschema1 trustschema1-1.310 class=intentional  # post-DDL schema reload under trusted_schema=off re-parses t2's unsafe CHECK and fails schema load (stock fresh-connection behavior, hit mid-session); the rest cascades from tables that were never created
-trustschema1 trustschema1-1.311 class=intentional
-trustschema1 trustschema1-1.320 class=intentional
-trustschema1 trustschema1-1.400 class=intentional
-trustschema1 trustschema1-1.410 class=intentional
-trustschema1 trustschema1-1.420 class=intentional
-trustschema1 trustschema1-1.421 class=intentional
-trustschema1 trustschema1-1.430 class=intentional
-trustschema1 trustschema1-1.440 class=intentional
-trustschema1 trustschema1-1.500 class=intentional
-trustschema1 trustschema1-1.510 class=intentional
-trustschema1 trustschema1-1.520 class=intentional
-trustschema1 trustschema1-1.521 class=intentional
-trustschema1 trustschema1-1.530 class=intentional
-trustschema1 trustschema1-1.540 class=intentional
 
 # NULL into a (typo-typed) PRIMARY KEY column: PK-keyed storage enforces
 # NOT NULL (stock WITHOUT ROWID semantics) + cascade onto views from 5.1
@@ -5194,12 +5163,6 @@ fts5simple fts5simple-5.5 class=intentional issue=1840  # rowids continue after 
 # climbing after DELETE and rebuild instead of restarting at 1; later steps
 # that address rowid 2 or 3/7 then hit nothing. Shadow-index CREATE text is
 # canonicalized.
-vec1ab vec1ab-1.5.3 unstable class=harness issue=4260  # random vectors put a row in a different bucket than integrity_check recomputes in ~3% of runs, stock SQLite too
-vec1ab vec1ab-1.5.4 unstable class=harness issue=4260  # random vectors put a row in a different bucket than integrity_check recomputes in ~3% of runs, stock SQLite too
-vec1ab vec1ab-1.6.3 unstable class=harness issue=4260  # random vectors put a row in a different bucket than integrity_check recomputes in ~3% of runs, stock SQLite too
-vec1ab vec1ab-1.6.4 unstable class=harness issue=4260  # random vectors put a row in a different bucket than integrity_check recomputes in ~3% of runs, stock SQLite too
-vec1ab vec1ab-1.7.3 unstable class=harness issue=4260  # random vectors put a row in a different bucket than integrity_check recomputes in ~3% of runs, stock SQLite too
-vec1ab vec1ab-1.7.4 unstable class=harness issue=4260  # random vectors put a row in a different bucket than integrity_check recomputes in ~3% of runs, stock SQLite too
 vec1alter vec1alter-1.14 class=intentional  # shadow-index CREATE text is stored with canonical identifier quoting
 vec1flat vec1flat-1.1.6 class=intentional issue=1840  # rowids continue after delete instead of restarting at 1
 vec1flat vec1flat-1.1.8 class=intentional issue=1840  # rowids continue after delete instead of restarting at 1
@@ -5224,7 +5187,6 @@ vec1flat vec1flat-4.5.4 class=intentional issue=1840  # rowids continue after de
 vec1flat vec1flat-4.6.2 class=intentional issue=1840  # rowids continue after delete instead of restarting at 1
 vec1flat vec1flat-4.6.3 class=intentional issue=1840  # rowids continue after delete instead of restarting at 1
 vec1intck vec1intck-3.9 class=intentional issue=1840  # rowids continue after rebuild, so the corrupt %_idx entry is not id=1
-vec1stream vec1stream-1.1 unstable class=harness issue=4604  # random training occasionally leaves the single probed bucket (nprobe 1) with fewer than K=10 rows
 
 # ── rtree, intck, expert, recover and unbucketed upstream files ──
 rtree8 rtree8-1.3.1 class=intentional issue=1840  # %_node ids keep counting after DELETE, so max(nodeno) is higher

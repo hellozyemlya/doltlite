@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_internal.h"
+#include "doltlite_checkout_int.h"
 #include "sqliteInt.h"
 #include "prolly_hash.h"
 #include "chunk_store.h"
@@ -309,9 +310,7 @@ int doltliteCheckoutDot(
 }
 
 static void keptClear(KeptDependents *p){
-  int i;
-  for(i=0; i<p->nTrigger; i++) sqlite3_free(p->azTrigger[i]);
-  sqlite3_free(p->azTrigger);
+  doltliteFreeStringArray(p->azTrigger, p->nTrigger);
   memset(p, 0, sizeof(*p));
 }
 
@@ -368,36 +367,6 @@ static int keepTableDependents(
   return SQLITE_OK;
 }
 
-/* Stored index, view, and trigger DDL omits the schema qualifier. Without
-** main., a TEMP table with the same name causes SQLite to bind the object
-** into temp instead of main. */
-char *doltliteCheckoutQualifyCreateMain(const char *zSql, int wantTok){
-  const char *p = zSql, *q;
-  int tt = 0, n = doltliteAdvanceSqlToken(&p, 0, &tt);
-  if( tt!=TK_CREATE ) return sqlite3_mprintf("%s", zSql);
-  n = doltliteAdvanceSqlToken(&p, n, &tt);
-  if( wantTok==TK_INDEX && tt==TK_UNIQUE ){
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-  }else if( (wantTok==TK_TRIGGER || wantTok==TK_VIEW) && tt==TK_TEMP ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  if( tt!=wantTok ) return sqlite3_mprintf("%s", zSql);
-  n = doltliteAdvanceSqlToken(&p, n, &tt);
-  if( tt==TK_IF ){
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-    if( tt!=TK_NOT ) return sqlite3_mprintf("%s", zSql);
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-    if( tt!=TK_EXISTS ) return sqlite3_mprintf("%s", zSql);
-    n = doltliteAdvanceSqlToken(&p, n, &tt);
-  }
-  if( n<=0 ) return sqlite3_mprintf("%s", zSql);
-  q = p;
-  if( doltliteAdvanceSqlToken(&q, n, &tt)>0 && tt==TK_DOT ){
-    return sqlite3_mprintf("%s", zSql);
-  }
-  return sqlite3_mprintf("%.*smain.%s", (int)(p - zSql), zSql, p);
-}
-
 static int restoreTableDependents(
   sqlite3 *db,
   const char *zName,
@@ -407,7 +376,7 @@ static int restoreTableDependents(
   int i;
   int rc = SQLITE_OK;
   for(i=0; rc==SQLITE_OK && i<p->nTrigger; i++){
-    char *zCreate = doltliteCheckoutQualifyCreateMain(
+    char *zCreate = doltliteQualifyCreateMain(
         p->azTrigger[i], TK_TRIGGER);
     if( !zCreate ) return SQLITE_NOMEM;
     rc = doltliteExecStoredSql(db, zCreate);
@@ -451,8 +420,25 @@ int doltliteResumeForeignKeys(sqlite3 *db, int wasOn, int rc){
   return rc;
 }
 
-int doltliteCheckoutSqlIsVtab(const char *zSql){
-  return doltliteSchemaSqlIsVirtualTable(zSql);
+static void refuseShadowError(
+  sqlite3_context *context,
+  const char *zName,
+  const char *zVtab,
+  int nVtab
+){
+  char *zErr = nVtab>=0
+      ? sqlite3_mprintf(
+          "'%s' is a shadow table of virtual table '%.*s': name '%.*s' instead",
+          zName, nVtab, zVtab, nVtab, zVtab)
+      : sqlite3_mprintf(
+          "'%s' is a shadow table of virtual table '%s': name '%s' instead",
+          zName, zVtab, zVtab);
+  if( zErr ){
+    sqlite3_result_error(context, zErr, -1);
+    sqlite3_free(zErr);
+  }else{
+    sqlite3_result_error_nomem(context);
+  }
 }
 
 static int refuseShadowInCatalog(
@@ -476,15 +462,7 @@ static int refuseShadowInCatalog(
   if( rc!=SQLITE_OK ) return 0;
   for(i=0; i<nSchema; i++){
     if( doltliteVtabShadowNameMatch(db, &aSchema[i], zName) ){
-      char *zErr = sqlite3_mprintf(
-          "'%s' is a shadow table of virtual table '%s': name '%s' instead",
-          zName, aSchema[i].zName, aSchema[i].zName);
-      if( zErr ){
-        sqlite3_result_error(context, zErr, -1);
-        sqlite3_free(zErr);
-      }else{
-        sqlite3_result_error_nomem(context);
-      }
+      refuseShadowError(context, zName, aSchema[i].zName, -1);
       refused = 1;
       break;
     }
@@ -502,7 +480,6 @@ static int refuseShadowTableArgImpl(
   const char *zName
 ){
   const char *zTail;
-  char *zErr;
   ChunkStore *cs;
   ProllyHash stagedHash, headHash;
   if( !zName || !strchr(zName, '_') ) return 0;
@@ -515,15 +492,7 @@ static int refuseShadowTableArgImpl(
   }
   if( sqlite3ShadowTableName(db, zName, "main") ){
     zTail = strrchr(zName, '_');
-    zErr = sqlite3_mprintf(
-        "'%s' is a shadow table of virtual table '%.*s': name '%.*s' instead",
-        zName, (int)(zTail-zName), zName, (int)(zTail-zName), zName);
-    if( zErr ){
-      sqlite3_result_error(context, zErr, -1);
-      sqlite3_free(zErr);
-    }else{
-      sqlite3_result_error_nomem(context);
-    }
+    refuseShadowError(context, zName, zName, (int)(zTail - zName));
     return 1;
   }
   if( db->nDb>0 && db->aDb[0].pSchema ){
@@ -531,15 +500,7 @@ static int refuseShadowTableArgImpl(
     for(k=sqliteHashFirst(&db->aDb[0].pSchema->tblHash); k; k=sqliteHashNext(k)){
       Table *pTab = sqliteHashData(k);
       if( pTab && IsVirtual(pTab) && sqlite3IsShadowTableOf(db, pTab, zName) ){
-        zErr = sqlite3_mprintf(
-            "'%s' is a shadow table of virtual table '%s': name '%s' instead",
-            zName, pTab->zName, pTab->zName);
-        if( zErr ){
-          sqlite3_result_error(context, zErr, -1);
-          sqlite3_free(zErr);
-        }else{
-          sqlite3_result_error_nomem(context);
-        }
+        refuseShadowError(context, zName, pTab->zName, -1);
         return 1;
       }
     }
@@ -630,7 +591,7 @@ int doltliteCheckoutRebuildTable(
   if( bView ) hasCurrent = 1;
   if( hasCurrent ){
     char *zDrop;
-    if( zSourceSql && !bView && !doltliteCheckoutSqlIsVtab(zSourceSql) ){
+    if( zSourceSql && !bView && !doltliteSchemaSqlIsVirtualTable(zSourceSql) ){
       rc = keepTableDependents(db, zName, &kept);
       if( rc!=SQLITE_OK ) return rc;
     }
@@ -718,7 +679,7 @@ int doltliteCheckoutReconcileTableIndexes(
       if( azNew ) azDrop = azNew;
       if( !azNew || !zOwn ){
         sqlite3_finalize(pStmt);
-        doltliteFreeNameList(azDrop, nDrop);
+        doltliteFreeStringArray(azDrop, nDrop);
         return SQLITE_NOMEM;
       }
       azDrop[nDrop++] = zOwn;
@@ -726,7 +687,7 @@ int doltliteCheckoutReconcileTableIndexes(
   }
   rc = sqlite3_finalize(pStmt);
   if( rc!=SQLITE_OK ){
-    doltliteFreeNameList(azDrop, nDrop);
+    doltliteFreeStringArray(azDrop, nDrop);
     return rc;
   }
 
@@ -736,7 +697,7 @@ int doltliteCheckoutReconcileTableIndexes(
     rc = sqlite3_exec(db, zSql, 0, 0, 0);
     sqlite3_free(zSql);
   }
-  doltliteFreeNameList(azDrop, nDrop);
+  doltliteFreeStringArray(azDrop, nDrop);
   if( rc!=SQLITE_OK ) return rc;
 
   for(j=0; j<nSourceSchema; j++){
@@ -749,7 +710,7 @@ int doltliteCheckoutReconcileTableIndexes(
                                     &exists);
     if( rc!=SQLITE_OK ) return rc;
     if( !exists ){
-      char *zCreate = doltliteCheckoutQualifyCreateMain(
+      char *zCreate = doltliteQualifyCreateMain(
           aSourceSchema[j].zSql, TK_INDEX);
       if( !zCreate ) return SQLITE_NOMEM;
       rc = doltliteExecStoredSql(db, zCreate);

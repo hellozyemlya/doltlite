@@ -1,6 +1,7 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_branch_int.h"
+#include "doltlite_register.h"
 #include "doltlite_vtab_util.h"
 #include "doltlite_commit.h"
 #include "chunk_store.h"
@@ -9,34 +10,31 @@
 #include <string.h>
 
 
-typedef struct BrVtab BrVtab;
-struct BrVtab { sqlite3_vtab base; sqlite3 *db; };
 typedef struct BrCur BrCur;
 struct BrCur {
-  sqlite3_vtab_cursor base;
-  int iRow;
   /* Cursor-owned snapshot at xFilter. Same-statement VC functions may
   ** reallocate cs->refs; commit metadata is immutable and loaded by hash. */
-  int nRows;
+  DoltliteRowCursor row;
   BranchRef *aSnap;
+  u8 hasCommit;
   int iCommitRow;
   DoltliteCommit commit;
 };
 
 static void brClearCommit(BrCur *c){
   doltliteCommitClear(&c->commit);
-  c->iCommitRow = -1;
+  c->hasCommit = 0;
 }
 
 static void brCurClearSnapshot(BrCur *c){
   int i;
-  for(i=0; i<c->nRows; i++){
+  for(i=0; i<c->row.nRows; i++){
     sqlite3_free(c->aSnap[i].zName);
   }
   sqlite3_free(c->aSnap);
   c->aSnap = 0;
-  c->nRows = 0;
-  c->iRow = 0;
+  c->row.nRows = 0;
+  c->row.iRow = 0;
 }
 
 static int brCurSnapshot(BrCur *c, const BranchRef *aBr, int nBr){
@@ -48,7 +46,7 @@ static int brCurSnapshot(BrCur *c, const BranchRef *aBr, int nBr){
   if( !c->aSnap ) return SQLITE_NOMEM;
   memset(c->aSnap, 0, (size_t)nBr*sizeof(BranchRef));
   for(i=0; i<nBr; i++){
-    c->nRows = i+1;
+    c->row.nRows = i+1;
     c->aSnap[i] = aBr[i];
     c->aSnap[i].zName = sqlite3_mprintf("%s", aBr[i].zName ? aBr[i].zName : "");
     if( !c->aSnap[i].zName ){
@@ -59,38 +57,21 @@ static int brCurSnapshot(BrCur *c, const BranchRef *aBr, int nBr){
   return SQLITE_OK;
 }
 
-static int brConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  BrVtab *p; int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db,
-    "CREATE TABLE x("
-      "name TEXT, "
-      "hash TEXT, "
-      "latest_committer TEXT, "
-      "latest_committer_email TEXT, "
-      "latest_commit_date TEXT, "
-      "latest_commit_message TEXT, "
-      "remote TEXT, "
-      "branch TEXT, "
-      "dirty INTEGER"
-    ")",
-    sizeof(*p), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  p = (BrVtab*)*ppVtab;
-  p->db = db;
-  return SQLITE_OK;
-}
-static int brOpen(sqlite3_vtab *v, sqlite3_vtab_cursor **pp){
-  int rc;
-  BrCur *c;
-  (void)v;
-  rc = doltliteVtabOpenCursor(pp, sizeof(BrCur));
-  if( rc!=SQLITE_OK ) return rc;
-  c = (BrCur*)*pp;
-  c->iCommitRow = -1;
-  return SQLITE_OK;
-}
+static const DoltliteSimpleVtabSpec brSpec = {
+  "CREATE TABLE x("
+    "name TEXT, "
+    "hash TEXT, "
+    "latest_committer TEXT, "
+    "latest_committer_email TEXT, "
+    "latest_commit_date TEXT, "
+    "latest_commit_message TEXT, "
+    "remote TEXT, "
+    "branch TEXT, "
+    "dirty INTEGER"
+  ")",
+  sizeof(BrCur)
+};
+
 static int brClose(sqlite3_vtab_cursor *cur){
   BrCur *c = (BrCur*)cur;
   brClearCommit(c);
@@ -99,21 +80,18 @@ static int brClose(sqlite3_vtab_cursor *cur){
   return SQLITE_OK;
 }
 static int brFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3_value **v){
-  BrVtab *pVtab = (BrVtab*)c->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)c->pVtab;
   BrCur *pCur = (BrCur*)c;
   ChunkStore *cs = doltliteGetChunkStore(pVtab->db);
   int nBr = 0;
   const BranchRef *aBr = 0;
+  int rc;
   (void)s;
   (void)a;
   brClearCommit(pCur);
   brCurClearSnapshot(pCur);
-  if( doltliteIsStockSqliteDb(pVtab->db) ){
-    sqlite3_free(c->pVtab->zErrMsg);
-    c->pVtab->zErrMsg = sqlite3_mprintf("%s",
-        doltliteVcUnavailableMessage(pVtab->db));
-    return c->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
+  rc = doltliteVtabRejectStockSqlite(c->pVtab, pVtab->db);
+  if( rc!=SQLITE_OK ) return rc;
   if( !cs ) return SQLITE_OK;
   refsTableGetBranches(&cs->refs, &nBr, &aBr);
   if( n==1 ){
@@ -132,12 +110,8 @@ static int brFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3
 }
 static int brNext(sqlite3_vtab_cursor *c){
   brClearCommit((BrCur*)c);
-  ((BrCur*)c)->iRow++;
+  ((BrCur*)c)->row.iRow++;
   return SQLITE_OK;
-}
-static int brEof(sqlite3_vtab_cursor *c){
-  BrCur *pCur = (BrCur*)c;
-  return pCur->iRow >= pCur->nRows;
 }
 
 int doltliteBranchRefIsDirty(
@@ -191,13 +165,13 @@ int doltliteBranchRefIsDirty(
 }
 
 static int brLoadCommit(
-  BrVtab *v,
+  DoltliteSimpleVtab *v,
   BrCur *c,
   const BranchRef *br,
   DoltliteCommit **ppCommit
 ){
   int rc;
-  if( c->iCommitRow==c->iRow ){
+  if( c->hasCommit && c->iCommitRow==c->row.iRow ){
     *ppCommit = &c->commit;
     return SQLITE_OK;
   }
@@ -207,19 +181,20 @@ static int brLoadCommit(
     brClearCommit(c);
     return rc;
   }
-  c->iCommitRow = c->iRow;
+  c->hasCommit = 1;
+  c->iCommitRow = c->row.iRow;
   *ppCommit = &c->commit;
   return SQLITE_OK;
 }
 
 static int brColumn(sqlite3_vtab_cursor *c, sqlite3_context *ctx, int col){
-  BrVtab *v = (BrVtab*)c->pVtab;
+  DoltliteSimpleVtab *v = (DoltliteSimpleVtab*)c->pVtab;
   BrCur *pCur = (BrCur*)c;
   ChunkStore *cs = doltliteGetChunkStore(v->db);
   const BranchRef *br;
   if(!cs) return SQLITE_OK;
-  if( pCur->iRow >= pCur->nRows ) return SQLITE_OK;
-  br = &pCur->aSnap[pCur->iRow];
+  if( pCur->row.iRow >= pCur->row.nRows ) return SQLITE_OK;
+  br = &pCur->aSnap[pCur->row.iRow];
 
   switch(col){
     case 0:
@@ -284,7 +259,7 @@ static int brColumn(sqlite3_vtab_cursor *c, sqlite3_context *ctx, int col){
 static int brRowid(sqlite3_vtab_cursor *c, sqlite3_int64 *r){
   BrCur *pCur = (BrCur*)c;
   *r = doltliteFnv1aRowid(doltliteFnv1aStr(DOLTLITE_FNV1A_OFFSET,
-                                         pCur->aSnap[pCur->iRow].zName));
+                                         pCur->aSnap[pCur->row.iRow].zName));
   return SQLITE_OK;
 }
 static int brBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
@@ -293,51 +268,39 @@ static int brBestIndex(sqlite3_vtab *v, sqlite3_index_info *p){
   p->estimatedRows=5;
   return doltliteBestIndexEq(p, 0);
 }
-sqlite3_module doltliteBranchesModule = {
-  0,0,brConnect,brBestIndex,doltliteVtabDisconnect,0,
-  brOpen,brClose,brFilter,brNext,brEof,brColumn,brRowid,
+static sqlite3_module doltliteBranchesModule = {
+  0,0,doltliteVtabConnectSpec,brBestIndex,doltliteVtabDisconnect,0,
+  doltliteVtabOpenSpec,brClose,brFilter,brNext,doltliteRowCursorEof,brColumn,brRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
-static int rbConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  BrVtab *p; int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db,
-    "CREATE TABLE x("
-      "name TEXT, "
-      "hash TEXT, "
-      "latest_committer TEXT, "
-      "latest_committer_email TEXT, "
-      "latest_commit_date TEXT, "
-      "latest_commit_message TEXT"
-    ")",
-    sizeof(*p), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  p = (BrVtab*)*ppVtab;
-  p->db = db;
-  return SQLITE_OK;
-}
+static const DoltliteSimpleVtabSpec rbSpec = {
+  "CREATE TABLE x("
+    "name TEXT, "
+    "hash TEXT, "
+    "latest_committer TEXT, "
+    "latest_committer_email TEXT, "
+    "latest_commit_date TEXT, "
+    "latest_commit_message TEXT"
+  ")",
+  sizeof(BrCur)
+};
 
 /* Snapshot name+hash so dolt_remote_branches can share dolt_branches machinery. */
 static int rbFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3_value **v){
-  BrVtab *pVtab = (BrVtab*)c->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)c->pVtab;
   BrCur *pCur = (BrCur*)c;
   ChunkStore *cs = doltliteGetChunkStore(pVtab->db);
   int nTr = 0;
   const TrackingBranch *aTr = 0;
   const char *zName = 0;
-  int i;
+  int i, rc;
   (void)s;
   (void)a;
   brClearCommit(pCur);
   brCurClearSnapshot(pCur);
-  if( doltliteIsStockSqliteDb(pVtab->db) ){
-    sqlite3_free(c->pVtab->zErrMsg);
-    c->pVtab->zErrMsg = sqlite3_mprintf("%s",
-        doltliteVcUnavailableMessage(pVtab->db));
-    return c->pVtab->zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
+  rc = doltliteVtabRejectStockSqlite(c->pVtab, pVtab->db);
+  if( rc!=SQLITE_OK ) return rc;
   if( !cs ) return SQLITE_OK;
   refsTableGetTracking(&cs->refs, &nTr, &aTr);
   if( n==1 ){
@@ -360,18 +323,33 @@ static int rbFilter(sqlite3_vtab_cursor *c, int n, const char *s, int a, sqlite3
       sqlite3_free(z);
       continue;
     }
-    pCur->aSnap[pCur->nRows].zName = z;
-    pCur->aSnap[pCur->nRows].commitHash = aTr[i].commitHash;
-    pCur->nRows++;
+    pCur->aSnap[pCur->row.nRows].zName = z;
+    pCur->aSnap[pCur->row.nRows].commitHash = aTr[i].commitHash;
+    pCur->row.nRows++;
   }
   return SQLITE_OK;
 }
 
-sqlite3_module doltliteRemoteBranchesModule = {
-  0,0,rbConnect,brBestIndex,doltliteVtabDisconnect,0,
-  brOpen,brClose,rbFilter,brNext,brEof,brColumn,brRowid,
+static sqlite3_module doltliteRemoteBranchesModule = {
+  0,0,doltliteVtabConnectSpec,brBestIndex,doltliteVtabDisconnect,0,
+  doltliteVtabOpenSpec,brClose,rbFilter,brNext,doltliteRowCursorEof,brColumn,brRowid,
   0,0,0,0,0,0,0,0,0,0,0,0
 };
 
+int doltliteBranchesRegister(sqlite3 *db){
+  int rc = SQLITE_OK;
+  if( sqlite3HashFind(&db->aModule, "dolt_branches")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_branches",
+                                      &doltliteBranchesModule,
+                                      (void*)&brSpec);
+  }
+  if( rc==SQLITE_OK
+   && sqlite3HashFind(&db->aModule, "dolt_remote_branches")==0 ){
+    rc = doltliteCreateShieldedModule(db, "dolt_remote_branches",
+                                      &doltliteRemoteBranchesModule,
+                                      (void*)&rbSpec);
+  }
+  return rc;
+}
 
 #endif

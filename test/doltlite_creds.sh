@@ -5,8 +5,8 @@ DLTEST_STRIP_CR=1
 . "$(dirname "$0")/lib/doltlite_test_common.sh"
 echo "=== Doltlite credential tests ==="
 echo ""
-export DOLTLITE_CREDS_DIR=/tmp/test_creds_dir_$$; rm -rf "$DOLTLITE_CREDS_DIR"
-DB=/tmp/test_creds_$$.db; rm -f "$DB" "$DB-lock"
+export DOLTLITE_CREDS_DIR="$DLTEST_TMPDIR/test_creds_dir"; rm -rf "$DOLTLITE_CREDS_DIR"
+DB="$DLTEST_TMPDIR/test_creds.db"; rm -f "$DB" "$DB-lock"
 
 run_test_match "creds_none_yet" "SELECT dolt_creds();" "no credentials; run SELECT dolt_creds_new" "$DB"
 run_test_match "creds_new" "SELECT dolt_creds_new();" "Created credential [a-z0-9]+" "$DB"
@@ -60,7 +60,7 @@ run_test_error_match "creds_use_missing" "SELECT dolt_creds_use('missing');" "no
 run_test_error_match "creds_use_null" "SELECT dolt_creds_use(NULL);" "usage:" "$DB"
 run_test_error_match "creds_new_args" "SELECT dolt_creds_new('extra');" "takes no arguments" "$DB"
 run_test_error_match "creds_import_public_only" "SELECT dolt_creds_import('$DOLTLITE_CREDS_DIR/authorized/$KID.jwk');" "valid private JWK" "$DB"
-SRC=$(mktemp)
+SRC=$(mktemp "$DLTEST_TMPDIR/src.XXXXXX")
 cp "$DOLTLITE_CREDS_DIR/$KID.jwk" "$SRC"
 run_test "creds_reimport_private" "SELECT dolt_creds_import('$SRC');" "0" "$DB"
 cp "$DOLTLITE_CREDS_DIR/$KID.jwk" "$SRC.kept"
@@ -93,6 +93,34 @@ run_test "creds_import_full_disk_still_readable" "SELECT error IS NULL AND publi
 LEFT=$(find "$DOLTLITE_CREDS_DIR" \( -name '*.jwk.*' -o -name '*.tmp' \) -print | wc -l | tr -d '[:space:]')
 dltest_assert_equal "creds_import_full_disk_no_temp" "$LEFT" "0"
 rm -f "$SRC"
+# Same zero file-size limit on config update (dolt_creds_use): config must
+# stay intact and no temporary file (config.tmp or config.XXXXXX) may leak.
+cp "$CONFIG" "$CONFIG.kept"
+USE_RC=0
+USE_OUT=$(python3 -c '
+import resource, signal, subprocess, sys
+def pre():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+r = subprocess.run([sys.argv[1], sys.argv[2], sys.argv[3]],
+                   capture_output=True, text=True, preexec_fn=pre)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+raise SystemExit(r.returncode)
+' "$DOLTLITE" "$DB" "SELECT dolt_creds_use('$OTHER');" 2>&1) || USE_RC=$?
+if [ "$USE_RC" -ne 0 ]; then
+  dltest_pass
+else
+  dltest_fail "creds_use_full_disk" "  expected failure, got rc=0: $USE_OUT"
+fi
+if cmp -s "$CONFIG.kept" "$CONFIG"; then
+  dltest_pass
+else
+  dltest_fail "creds_use_full_disk_preserves_config" "  config file changed"
+fi
+rm -f "$CONFIG.kept"
+LEFT_CFG=$(find "$DOLTLITE_CREDS_DIR" -name 'config.*' ! -name 'config.lock' -print | wc -l | tr -d '[:space:]')
+dltest_assert_equal "creds_use_full_disk_no_temp" "$LEFT_CFG" "0"
 "$DOLTLITE" "$DB" "SELECT dolt_creds_new(); SELECT dolt_creds_new();" >/dev/null
 EXTRA=$("$DOLTLITE" "$DB" "SELECT kid FROM dolt_creds_ls() WHERE kid NOT IN ('$KID','$OTHER') ORDER BY kid;")
 EXTRA=${EXTRA//$'\r'/}
@@ -107,10 +135,15 @@ DUP=$("$DOLTLITE" "$DB" "SELECT kid FROM dolt_creds_ls() WHERE kid NOT IN ('$KID
 DUP=${DUP//$'\r'/}
 run_test "creds_rm_duplicate_name" "SELECT dolt_creds_rm('$DUP','$DUP'); SELECT count(*) FROM dolt_creds_ls() WHERE kid='$DUP';" "0
 0" "$DB"
+run_test "creds_bind_leading_zero_port" "SELECT dolt_creds_bind('https://example.com:0443/repo','$KID');" "0" "$DB"
+run_test "creds_bind_at_in_path" "SELECT dolt_creds_bind('https://example.com/@org/repo','$KID');" "0" "$DB"
+run_test_error_match "creds_bind_rejects_userinfo_at" "SELECT dolt_creds_bind('https://trusted.host@evil.example/repo','$KID');" "failed to save remote credential binding" "$DB"
+run_test_error_match "creds_bind_rejects_zero_port" "SELECT dolt_creds_bind('https://example.com:0/repo','$KID');" "failed to save remote credential binding" "$DB"
+run_test_error_match "creds_bind_rejects_overflow_port" "SELECT dolt_creds_bind('https://example.com:99999/repo','$KID');" "failed to save remote credential binding" "$DB"
+run_test_error_match "creds_bind_rejects_nonnumeric_port" "SELECT dolt_creds_bind('https://example.com:abc/repo','$KID');" "failed to save remote credential binding" "$DB"
 run_test "creds_remove_by_public_key" "SELECT dolt_creds_rm('$PUB');" "0" "$DB"
 run_test_match "creds_rm" "SELECT dolt_creds('rm', '$KID');" "Removed credential $KID" "$DB"
 run_test_error_match "creds_rm_unknown" "SELECT dolt_creds('rm', '$KID');" "no such credential" "$DB"
 
 run_test "creds_no_active_after_removal" "SELECT count(*) FROM dolt_creds_ls() WHERE active=true;" "0" "$DB"
-rm -rf "$DOLTLITE_CREDS_DIR" "$DB" "$DB-lock"
 dltest_finish

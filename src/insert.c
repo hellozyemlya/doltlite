@@ -488,16 +488,11 @@ static int rowidTableUsesSharedSeq(Parse *pParse, int iDb, Table *pTab){
       && sqlite3StrNICmp(pTab->zName, "sqlite_", 7)!=0
       && (db->mDbFlags & DBFLAG_Vacuum)==0;
 }
-/* P5 on OP_NewRowid: P3 is this counter, not AUTOINCREMENT. */
-static void markSharedSeqNewRowid(Parse *pParse, Table *pTab){
-  AutoincInfo *p;
-  Parse *pTop = sqlite3ParseToplevel(pParse);
-  if( pTop->usesAinc==0 ) return;
-  for(p=pTop->pAinc; p; p=p->pNext){
-    if( p->pTab==pTab && p->bSeqOnly ){
-      sqlite3VdbeChangeP5(pParse->pVdbe, 1);
-      return;
-    }
+/* P5 on OP_NewRowid: non-AUTOINCREMENT prolly table using the shared counter. */
+static void markSharedSeqNewRowid(Parse *pParse, int iDb, Table *pTab){
+  if( (pTab->tabFlags & TF_Autoincrement)==0
+   && rowidTableUsesSharedSeq(pParse, iDb, pTab) ){
+    sqlite3VdbeChangeP5(pParse->pVdbe, 1);
   }
 }
 #endif
@@ -507,25 +502,10 @@ static int autoIncBegin(
   Table *pTab         /* The table we are writing to */
 ){
   int memId = 0;      /* Register holding maximum rowid */
-#ifdef DOLTLITE_PROLLY
-  int bSeqOnly = 0;
-#endif
   assert( pParse->db->aDb[iDb].pSchema!=0 );
-#ifdef DOLTLITE_PROLLY
-  if( (pTab->tabFlags & TF_Autoincrement)==0 ){
-    bSeqOnly = rowidTableUsesSharedSeq(pParse, iDb, pTab);
-  }
-#endif
-#ifdef DOLTLITE_PROLLY
-  if( bSeqOnly
-   || ((pTab->tabFlags & TF_Autoincrement)!=0
-       && (pParse->db->mDbFlags & DBFLAG_Vacuum)==0)
-  ){
-#else
   if( (pTab->tabFlags & TF_Autoincrement)!=0
    && (pParse->db->mDbFlags & DBFLAG_Vacuum)==0
   ){
-#endif
     Parse *pToplevel = sqlite3ParseToplevel(pParse);
     AutoincInfo *pInfo;
     Table *pSeqTab = pParse->db->aDb[iDb].pSchema->pSeqTab;
@@ -533,20 +513,11 @@ static int autoIncBegin(
     /* Verify that the sqlite_sequence table exists and is an ordinary
     ** rowid table with exactly two columns.
     ** Ticket d8dc2b3a58cd5dc2918a1d4acb 2018-05-23 */
-#ifdef DOLTLITE_PROLLY
-    if( !bSeqOnly
-     && (pSeqTab==0
-         || !HasRowid(pSeqTab)
-         || NEVER(IsVirtual(pSeqTab))
-         || pSeqTab->nCol!=2)
-    ){
-#else
     if( pSeqTab==0
      || !HasRowid(pSeqTab)
      || NEVER(IsVirtual(pSeqTab))
      || pSeqTab->nCol!=2
     ){
-#endif
       pParse->nErr++;
       pParse->rc = SQLITE_CORRUPT_SEQUENCE;
       return 0;
@@ -567,9 +538,6 @@ static int autoIncBegin(
       pToplevel->usesAinc = 1;
       pInfo->pTab = pTab;
       pInfo->iDb = iDb;
-#ifdef DOLTLITE_PROLLY
-      pInfo->bSeqOnly = (u8)bSeqOnly;
-#endif
       pToplevel->nMem++;                  /* Register to hold name of table */
       pInfo->regCtr = ++pToplevel->nMem;  /* Max rowid register */
       pToplevel->nMem +=2;       /* Rowid in sqlite_sequence + orig max val */
@@ -617,15 +585,6 @@ void sqlite3AutoincrementBegin(Parse *pParse){
     pDb = &db->aDb[p->iDb];
     memId = p->regCtr;
     assert( sqlite3SchemaMutexHeld(db, 0, pDb->pSchema) );
-#ifdef DOLTLITE_PROLLY
-    if( p->bSeqOnly ){
-      sqlite3VdbeLoadString(v, memId-1, p->pTab->zName);
-      sqlite3VdbeAddOp2(v, OP_Integer, 0, memId);
-      sqlite3VdbeAddOp3(v, OP_DoltliteSeqMax, memId, memId-1, p->iDb);
-      if( pParse->nTab==0 ) pParse->nTab = 1;
-      continue;
-    }
-#endif
     sqlite3OpenTable(pParse, 0, p->iDb, pDb->pSchema->pSeqTab, OP_OpenRead);
     sqlite3VdbeLoadString(v, memId-1, p->pTab->zName);
     aOp = sqlite3VdbeAddOpList(v, ArraySize(autoInc), autoInc, iLn);
@@ -696,12 +655,6 @@ static SQLITE_NOINLINE void autoIncrementEnd(Parse *pParse){
     int iRec;
     int memId = p->regCtr;
 
-#ifdef DOLTLITE_PROLLY
-    if( p->bSeqOnly ){
-      sqlite3VdbeAddOp3(v, OP_DoltliteSeqBump, memId, memId-1, p->iDb);
-      continue;
-    }
-#endif
     iRec = sqlite3GetTempReg(pParse);
     assert( sqlite3SchemaMutexHeld(db, 0, pDb->pSchema) );
     sqlite3VdbeAddOp3(v, OP_Le, memId+2, sqlite3VdbeCurrentAddr(v)+7, memId);
@@ -1708,7 +1661,7 @@ void sqlite3Insert(
         if( pIpk->op==TK_NULL && !IsVirtual(pTab) ){
           sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
 #ifdef DOLTLITE_PROLLY
-          markSharedSeqNewRowid(pParse, pTab);
+          markSharedSeqNewRowid(pParse, iDb, pTab);
 #endif
           appendFlag = 1;
         }else{
@@ -1724,7 +1677,7 @@ void sqlite3Insert(
           addr1 = sqlite3VdbeAddOp1(v, OP_NotNull, regRowid); VdbeCoverage(v);
           sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
 #ifdef DOLTLITE_PROLLY
-          markSharedSeqNewRowid(pParse, pTab);
+          markSharedSeqNewRowid(pParse, iDb, pTab);
 #endif
           sqlite3VdbeJumpHere(v, addr1);
         }else{
@@ -1739,7 +1692,7 @@ void sqlite3Insert(
     }else{
       sqlite3VdbeAddOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
 #ifdef DOLTLITE_PROLLY
-      markSharedSeqNewRowid(pParse, pTab);
+      markSharedSeqNewRowid(pParse, iDb, pTab);
 #endif
       appendFlag = 1;
     }
@@ -2025,6 +1978,31 @@ static int doltliteIndexKeyIsBinary(Index *pIdx){
   int i;
   for(i=0; i<pIdx->nKeyCol; i++){
     if( sqlite3StrICmp(pIdx->azColl[i], sqlite3StrBINARY)!=0 ) return 0;
+  }
+  return 1;
+}
+static int doltliteCanElideIndexMakeRecord(
+  sqlite3 *db, Table *pTab, Index *pIdx
+){
+  int i;
+  if( doltliteTableUsesOrig(db, pTab) ) return 0;
+  if( IsPrimaryKeyIndex(pIdx) ) return 0;
+  if( pIdx->onError!=OE_None ) return 0;
+  if( pIdx->pPartIdxWhere || pIdx->bHasExpr || pIdx->aColExpr ) return 0;
+  if( pIdx->uniqNotNull ) return 0;
+  for(i=0; i<pIdx->nColumn; i++){
+    int iCol;
+    if( pIdx->aSortOrder[i]!=SQLITE_SO_ASC ) return 0;
+    if( pIdx->azColl[i]!=0
+     && sqlite3StrICmp(pIdx->azColl[i], sqlite3StrBINARY)!=0 ){
+      return 0;
+    }
+    iCol = pIdx->aiColumn[i];
+    if( (pTab->tabFlags & TF_Strict)==0
+     && iCol>=0 && iCol<pTab->nCol
+     && pTab->aCol[iCol].affinity==SQLITE_AFF_REAL ){
+      return 0;
+    }
   }
   return 1;
 }
@@ -2707,20 +2685,30 @@ void sqlite3GenerateConstraintChecks(
         VdbeComment((v, "%s", pTab->aCol[iField].zCnName));
       }
     }
+#ifdef DOLTLITE_PROLLY
+    if( !doltliteCanElideIndexMakeRecord(db, pTab, pIdx) ){
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, regIdx, pIdx->nColumn, aRegIdx[ix]);
+      VdbeComment((v, "for %s", pIdx->zName));
+      /* Store an integral REAL as CREATE INDEX does (an integer), not as the
+      ** float OP_Affinity left in the register. */
+      if( (pTab->tabFlags & TF_Strict)==0 && !doltliteTableUsesOrig(db, pTab) ){
+        doltliteRealAffinityOnly(v, sqlite3IndexAffinityStr(db, pIdx),
+                                 pTab, pIdx);
+      }
+#ifdef SQLITE_ENABLE_NULL_TRIM
+      if( pIdx->idxType==SQLITE_IDXTYPE_PRIMARYKEY ){
+        sqlite3SetMakeRecordP5(v, pIdx->pTable);
+      }
+#endif
+    }
+#else
     sqlite3VdbeAddOp3(v, OP_MakeRecord, regIdx, pIdx->nColumn, aRegIdx[ix]);
     VdbeComment((v, "for %s", pIdx->zName));
-#ifdef DOLTLITE_PROLLY
-    /* Store an integral REAL as CREATE INDEX does (an integer), not as the
-    ** float OP_Affinity left in the register. */
-    if( (pTab->tabFlags & TF_Strict)==0 && !doltliteTableUsesOrig(db, pTab) ){
-      doltliteRealAffinityOnly(v, sqlite3IndexAffinityStr(db, pIdx),
-                               pTab, pIdx);
-    }
-#endif
 #ifdef SQLITE_ENABLE_NULL_TRIM
     if( pIdx->idxType==SQLITE_IDXTYPE_PRIMARYKEY ){
       sqlite3SetMakeRecordP5(v, pIdx->pTable);
     }
+#endif
 #endif
     sqlite3VdbeReleaseRegisters(pParse, regIdx, pIdx->nColumn, 0, 0);
 
@@ -3138,6 +3126,9 @@ void sqlite3CompleteInsertion(
   if( !HasRowid(pTab) ) return;
   if( pParse->nested ){
     pik_flags = 0;
+#ifdef DOLTLITE_PROLLY
+    pik_flags |= (update_flags & OPFLAG_ISUPDATE);
+#endif
   }else{
     pik_flags = OPFLAG_NCHANGE;
     pik_flags |= (update_flags?update_flags:OPFLAG_LASTROWID);
@@ -3657,6 +3648,11 @@ static int xferOptimization(
 #endif
   iDbSrc = sqlite3SchemaToIndex(db, pSrc->pSchema);
 #if defined(DOLTLITE_PROLLY)
+  /* Direct writes into sqlite_sequence must run the row-by-row path so
+  ** OP_DoltliteSeqSet synchronizes the shared chunk-store sequence counter. */
+  if( sqlite3DoltliteSeqTableDb(pParse, pDest)>=0 ){
+    return 0;
+  }
   /* The xfer optimization copies raw btree cells (OP_RowCell + a preformatted
   ** OP_Insert), which is only valid when the source and destination tables
   ** share a storage backend. In doltlite the temp database is not a prolly
@@ -3734,7 +3730,13 @@ static int xferOptimization(
       }
       autoIncStep(pParse, regAutoinc, regRowid);
     }else if( pDest->pIndex==0 && !(db->mDbFlags & DBFLAG_VacuumInto) ){
+#ifdef DOLTLITE_PROLLY
+      addr1 = sqlite3VdbeAddOp3(v, OP_NewRowid, iDest, regRowid, regAutoinc);
+      markSharedSeqNewRowid(pParse, iDbDest, pDest);
+      autoIncStep(pParse, regAutoinc, regRowid);
+#else
       addr1 = sqlite3VdbeAddOp2(v, OP_NewRowid, iDest, regRowid);
+#endif
     }else{
       addr1 = sqlite3VdbeAddOp2(v, OP_Rowid, iSrc, regRowid);
       assert( (pDest->tabFlags & TF_Autoincrement)==0 );

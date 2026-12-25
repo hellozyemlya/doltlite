@@ -2,14 +2,14 @@
 
 #include "doltlite_merge_int.h"
 
-static void mergePass1Free(MergePass1Ctx *c){
+static void mergePass1Free(MergeCatalogCtx *c){
   sqlite3_free(c->aPatches);
   c->aPatches = 0;
   c->nPatches = c->nPatchesAlloc = 0;
 }
 
 static int mergePass1NoteSchemaConflict(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zTable,
   const char *zObject
 ){
@@ -36,7 +36,7 @@ static void mergePass1FreeIdxInfo(MergeIndexInfo *aIdxInfo, int nIdxInfo){
 }
 
 static int mergePass1CollectIndexes(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   MergeIndexInfo **paIdxInfo,
   int *pnIdxInfo
@@ -111,21 +111,24 @@ static int mergePass1CollectIndexes(
   return rc;
 }
 
+static int mergePass1HasIndexPatch(const MergeCatalogCtx *c, Pgno iTable){
+  int ip;
+  for(ip=0; ip<c->nPatches; ip++){
+    if( c->aPatches[ip].iTable==iTable ) return 1;
+  }
+  return 0;
+}
+
 static int mergePass1RecordIndexPatches(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   MergeIndexInfo *aIdxInfo,
   int nIdxInfo
 ){
   int ix;
   for(ix=0; ix<nIdxInfo; ix++){
-    if( c->nPatches >= c->nPatchesAlloc ){
-      int newAlloc = c->nPatchesAlloc ? c->nPatchesAlloc*2 : 4;
-      void *pNew = sqlite3_realloc(c->aPatches,
-          newAlloc * (int)sizeof(IndexMergePatch));
-      if( !pNew ) return SQLITE_NOMEM;
-      c->aPatches = pNew;
-      c->nPatchesAlloc = newAlloc;
-    }
+    int rc = DOLTLITE_GROW_ARRAY(&c->aPatches, &c->nPatchesAlloc,
+                                 c->nPatches + 1, 4);
+    if( rc!=SQLITE_OK ) return rc;
     c->aPatches[c->nPatches].iTable = aIdxInfo[ix].iTable;
     memcpy(&c->aPatches[c->nPatches].mergedRoot,
            &aIdxInfo[ix].mergedRoot, sizeof(ProllyHash));
@@ -134,8 +137,17 @@ static int mergePass1RecordIndexPatches(
   return SQLITE_OK;
 }
 
+int mergePass1TryFastMerge(
+  MergeCatalogCtx *c, const char *zName,
+  struct TableEntry *pOurs, struct TableEntry *pAnc,
+  const ProllyHash *pTheirsRoot, struct TableEntry *pTheirsEntry,
+  int ourSchemaChanged, int theirSchemaChanged,
+  MergeIndexInfo *aIdxInfo, int nIdxInfo,
+  ProllyHash *pMergedTableRoot, int *pHandled
+);
+
 static int mergePass1MergeTableData(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   const char *zLogicalName,
   struct TableEntry *pOurs,
@@ -162,13 +174,11 @@ static int mergePass1MergeTableData(
   rc = mergePass1CollectIndexes(c, zName, &aIdxInfo, &nIdxInfo);
   if( rc!=SQLITE_OK ) return rc;
 
-  if( nIdxInfo==0
-   && !doltliteVirtualBaseMergeTouches(c->db, zName)
-   && canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
-    rc = prollyThreeWayMergeFast(
-      doltliteGetChunkStore(c->db), doltliteGetCache(c->db),
-      &pAnc->root, &pOurs->root, pTheirsRoot,
-      pOurs->flags, &mergedTableRoot, &handled);
+  if( canFastMerge(c->db, zName, !ourSchemaChanged && !theirSchemaChanged) ){
+    rc = mergePass1TryFastMerge(
+        c, zName, pOurs, pAnc, pTheirsRoot, pTheirsEntry,
+        ourSchemaChanged, theirSchemaChanged,
+        aIdxInfo, nIdxInfo, &mergedTableRoot, &handled);
     if( rc!=SQLITE_OK ){
       mergePass1FreeIdxInfo(aIdxInfo, nIdxInfo);
       return rc;
@@ -263,7 +273,7 @@ static int mergePass1MergeTableData(
 }
 
 static int mergePass1ResolveOursEntry(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char **pzName,
   const char **pzLogicalName,
@@ -306,20 +316,22 @@ static int mergePass1ResolveOursEntry(
       return SQLITE_OK;
     }
     *ppAnc = doltliteFindTableByNumber(c->aAnc, c->nAnc, c->aOurs[iOurs].iTable);
+    if( *ppAnc && (*ppAnc)->zName ) *ppAnc = 0;
     *ppTheirs = doltliteFindTableByNumber(
         c->aTheirs, c->nTheirs, c->aOurs[iOurs].iTable);
+    if( *ppTheirs && (*ppTheirs)->zName ) *ppTheirs = 0;
     return SQLITE_OK;
   }
 
-  *ppAnc = doltliteFindTableByName(c->aAnc, c->nAnc, zName);
-  *ppTheirs = doltliteFindTableByName(c->aTheirs, c->nTheirs, zName);
+  *ppAnc = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zName);
+  *ppTheirs = doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, zName);
   if( !c->bBranchMerge && !*ppAnc && !*ppTheirs ){
     int rc = doltliteCatalogRenameMate(c->db, c->aAnc, c->nAnc,
         c->aAnc, c->nAnc, c->aOurs, c->nOurs,
         &c->aOurs[iOurs], 0, ppAnc);
     if( rc!=SQLITE_OK ) return rc;
     if( *ppAnc && !*ppTheirs ){
-      *ppTheirs = doltliteFindTableByName(
+      *ppTheirs = doltliteFindTableByNameNoCase(
           c->aTheirs, c->nTheirs, (*ppAnc)->zName);
       if( !*ppTheirs ){
         rc = doltliteCatalogRenameMate(c->db, c->aAnc, c->nAnc,
@@ -336,13 +348,13 @@ static int mergePass1ResolveOursEntry(
   if( c->bBranchMerge && !*ppAnc ){
     struct TableEntry *pByNo = doltliteFindTableByNumber(
         c->aAnc, c->nAnc, c->aOurs[iOurs].iTable);
-    if( pByNo && pByNo->zName && strcmp(pByNo->zName, zName)!=0
-     && !doltliteFindTableByName(c->aOurs, c->nOurs, pByNo->zName) ){
+    if( pByNo && pByNo->zName && sqlite3_stricmp(pByNo->zName, zName)!=0
+     && !doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pByNo->zName) ){
       struct TableEntry *pTheirsByNo;
       /* Drop plus a dual add: the new name is on both sides and was not
       ** in the ancestor. Reusing the dropped table's number is not a rename. */
-      if( doltliteFindTableByName(c->aTheirs, c->nTheirs, zName)
-       && !doltliteFindTableByName(c->aAnc, c->nAnc, zName) ){
+      if( doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, zName)
+       && !doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zName) ){
         return SQLITE_OK;
       }
       pTheirsByNo = doltliteFindTableByNumber(
@@ -351,8 +363,8 @@ static int mergePass1ResolveOursEntry(
         pTheirsByNo = 0;
         pByNo = 0;
       }else if( pTheirsByNo
-             && strcmp(pTheirsByNo->zName, pByNo->zName)!=0
-             && strcmp(pTheirsByNo->zName, zName)!=0 ){
+             && sqlite3_stricmp(pTheirsByNo->zName, pByNo->zName)!=0
+             && sqlite3_stricmp(pTheirsByNo->zName, zName)!=0 ){
         pTheirsByNo = 0;
         pByNo = 0;
       }
@@ -366,7 +378,7 @@ static int mergePass1ResolveOursEntry(
 }
 
 static int mergePass1AddedSchemaMatches(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zObjectName,
   int iOurs,
   struct TableEntry *theirsEntry
@@ -391,15 +403,15 @@ static int mergePass1AddedSchemaMatches(
 ** affinity, collation or generated expression reaches it not at all, so an
 ** index that has no patches must be rebuilt. */
 static int mergePass1ReindexIfTheirRowsMoved(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zIndex,
   const char *zTable
 ){
   struct TableEntry *pAncTable;
   struct TableEntry *pTheirTable;
   if( !zIndex || !zIndex[0] || !zTable || !zTable[0] ) return SQLITE_OK;
-  pAncTable = doltliteFindTableByName(c->aAnc, c->nAnc, zTable);
-  pTheirTable = doltliteFindTableByName(c->aTheirs, c->nTheirs, zTable);
+  pAncTable = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zTable);
+  pTheirTable = doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, zTable);
   if( !pTheirTable || (pAncTable
    && prollyHashCompare(&pTheirTable->root, &pAncTable->root)==0
    && !schemaEntryChangedByName(c->aAncSchema, c->nAncSchema,
@@ -415,11 +427,13 @@ static int mergeSequenceThreeWay(
   const ProllyHash *pOurs,
   const ProllyHash *pTheirs,
   u8 flags,
+  const SchemaMergeAction *aAct,
+  int nAct,
   ProllyHash *pRoot
 );
 
 static int mergePass1OursAdded(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char *zName,
   const char *zSchemaMergeName,
@@ -434,19 +448,21 @@ static int mergePass1OursAdded(
       return SQLITE_OK;
     }
     if( zName
-     && (strcmp(zName, "sqlite_stat1")==0
-      || strcmp(zName, "sqlite_stat4")==0) ){
+     && (sqlite3_stricmp(zName, "sqlite_stat1")==0
+      || sqlite3_stricmp(zName, "sqlite_stat4")==0) ){
       c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
       return SQLITE_OK;
     }
     /* Each side made its first AUTOINCREMENT table. The counters are for
     ** different tables, so merge them by name from an empty ancestor. */
-    if( zName && strcmp(zName, "sqlite_sequence")==0 ){
+    if( zName && sqlite3_stricmp(zName, "sqlite_sequence")==0 ){
       struct TableEntry seq = c->aOurs[iOurs];
       ProllyHash noAnc;
       memset(&noAnc, 0, sizeof(noAnc));
       rc = mergeSequenceThreeWay(c->db, &noAnc, &c->aOurs[iOurs].root,
-                                 &theirsEntry->root, seq.flags, &seq.root);
+          &theirsEntry->root, seq.flags,
+          c->ppSchemaActions ? *c->ppSchemaActions : 0,
+          c->pnSchemaActions ? *c->pnSchemaActions : 0, &seq.root);
       if( rc!=SQLITE_OK ) return rc;
       c->aMerged[(*c->pnMerged)++] = seq;
       return SQLITE_OK;
@@ -498,7 +514,7 @@ static int mergePass1OursAdded(
 }
 
 static int mergePass1OursModifyTheirsDelete(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   int iOurs,
   const char *zName,
   const char *zSchemaMergeName,
@@ -574,6 +590,7 @@ static int mergePass1AppendSigRow(
 }
 
 int doltliteTablePkSignature(
+  sqlite3 *db,
   const char *zSql,
   const char *zTableName,
   char **pzSig
@@ -585,10 +602,8 @@ int doltliteTablePkSignature(
   int rc;
 
   *pzSig = 0;
-  rc = sqlite3_open(":memory:", &tmp);
+  rc = doltliteOpenSchemaScratchDb(db, &tmp);
   if( rc!=SQLITE_OK ) goto done;
-  /* Bypass stock-SQLite dolt_* rejection on the scratch :memory: db. */
-  tmp->mDbFlags |= DBFLAG_DoltliteDump;
   rc = sqlite3_exec(tmp, zSql, 0, 0, 0);
   if( rc!=SQLITE_OK ) goto done;
   /* Force schema load into tmp->aDb[0].pSchema before sqlite3FindTable(). */
@@ -636,7 +651,7 @@ done:
 
 /* Different PKs are different keyspaces; refuse, as Dolt does. */
 static int mergePass1CheckPrimaryKeysMatch(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   struct TableEntry *pOurs,
   struct TableEntry *pAnc,
@@ -655,10 +670,12 @@ static int mergePass1CheckPrimaryKeysMatch(
     return SQLITE_OK;
   }
 
-  rc = doltliteTablePkSignature(ancSE->zSql, zName, &zAncSig);
-  if( rc==SQLITE_OK ) rc = doltliteTablePkSignature(ourSE->zSql, zName, &zOursSig);
+  rc = doltliteTablePkSignature(c->db, ancSE->zSql, zName, &zAncSig);
   if( rc==SQLITE_OK ){
-    rc = doltliteTablePkSignature(theirSE->zSql, zName, &zTheirsSig);
+    rc = doltliteTablePkSignature(c->db, ourSE->zSql, zName, &zOursSig);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteTablePkSignature(c->db, theirSE->zSql, zName, &zTheirsSig);
   }
   if( rc==SQLITE_OK ){
     vsTheirs = sqlite3_stricmp(zOursSig, zTheirsSig)!=0
@@ -691,7 +708,7 @@ static int mergePass1SchemaAddsColumns(
 ** changed. zOtherSql is that side's layout, not always the schema array
 ** (adopting theirs overwrites our SQL). */
 static int mergePass1RelayoutToMergedSchema(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   const char *zName,
   const char *zAncSql,
   const char *zMergedSql,
@@ -751,33 +768,66 @@ static int mergePass1SchemaAddsColumns(
   return rc;
 }
 
-/* One side changed columns: that layout wins; move the other and ancestor. */
-static int mergePass1RelayoutOneSidedSchema(
-  MergePass1Ctx *c,
+/* Relayout the off-layout side and ancestor onto the winning schema and
+** patch the merge pointers. When zOursPrevSql is non-NULL, ours was
+** overwritten with the merged SQL and zOursPrevSql holds our old layout. */
+static int mergePass1ApplyRelayout(
+  MergeCatalogCtx *c,
   const char *zName,
   int bMergedIsOurs,
+  const char *zOursPrevSql,
+  int bTheirsFromAnc,
   struct TableEntry *pOurs,
   struct TableEntry *pAnc,
   struct TableEntry *pTheirs,
-  ProllyHash *pOtherOut,
-  ProllyHash *pAncOut,
+  struct TableEntry *pOursAdj,
+  struct TableEntry *pAncAdj,
+  ProllyHash *pOtherNormRoot,
+  ProllyHash *pAncNormRoot,
+  struct TableEntry **ppMergeOurs,
+  struct TableEntry **ppMergeAnc,
+  const ProllyHash **ppMergeTheirsRoot,
   int *pbRelaid
 ){
-  SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-  SchemaEntry *theirSE = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
   SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
+  SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
+  SchemaEntry *theirSE = zOursPrevSql
+      ? 0 : findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
+  const char *zMergedSql, *zOtherSql;
+  int bRelaid = 0, rc;
 
-  *pbRelaid = 0;
-  if( !ancSE || !ourSE || !theirSE ) return SQLITE_OK;
-
-  return mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
-      bMergedIsOurs ? ourSE->zSql : theirSE->zSql,
-      bMergedIsOurs ? theirSE->zSql : ourSE->zSql,
+  if( pbRelaid ) *pbRelaid = 0;
+  if( zOursPrevSql ){
+    if( !ancSE || !ourSE ) return SQLITE_OK;
+    zMergedSql = ourSE->zSql;
+    zOtherSql = zOursPrevSql;
+  }else{
+    if( !ancSE || !ourSE || !theirSE ) return SQLITE_OK;
+    zMergedSql = bMergedIsOurs ? ourSE->zSql : theirSE->zSql;
+    zOtherSql = bMergedIsOurs ? theirSE->zSql : ourSE->zSql;
+  }
+  rc = mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
+      zMergedSql, zOtherSql,
       pOurs->flags, bMergedIsOurs ? pTheirs->flags : pOurs->flags, pAnc->flags,
       bMergedIsOurs ? &pOurs->root : &pTheirs->root,
       bMergedIsOurs ? &pTheirs->root : &pOurs->root,
-      &pAnc->root,
-      pOtherOut, pAncOut, pbRelaid);
+      &pAnc->root, pOtherNormRoot, pAncNormRoot, &bRelaid);
+  if( rc!=SQLITE_OK ) return rc;
+  if( bRelaid ){
+    *pAncAdj = *pAnc;
+    pAncAdj->root = *pAncNormRoot;
+    *ppMergeAnc = pAncAdj;
+    if( bMergedIsOurs ){
+      *ppMergeTheirsRoot = pOtherNormRoot;
+    }else{
+      *pOursAdj = *pOurs;
+      pOursAdj->root = *pOtherNormRoot;
+      *ppMergeOurs = pOursAdj;
+      if( bTheirsFromAnc ) *ppMergeTheirsRoot = &pAncAdj->root;
+    }
+    if( pbRelaid ) *pbRelaid = 1;
+  }
+  return SQLITE_OK;
 }
 
 typedef struct MergeSeqRow MergeSeqRow;
@@ -823,12 +873,8 @@ static int mergeSeqLoad(
     prollyCursorValue(&cur, &pVal, &nVal);
     rc = doltliteParseRecordStrict(pVal, nVal, &info);
     if( rc==SQLITE_OK && info.nField<2 ) rc = SQLITE_CORRUPT;
-    if( rc==SQLITE_OK && n>=nAlloc ){
-      MergeSeqRow *aNew;
-      nAlloc = nAlloc ? nAlloc*2 : 16;
-      aNew = sqlite3_realloc64(a, (sqlite3_uint64)nAlloc*sizeof(*a));
-      if( !aNew ) rc = SQLITE_NOMEM;
-      else a = aNew;
+    if( rc==SQLITE_OK ){
+      rc = DOLTLITE_GROW_ARRAY(&a, &nAlloc, n + 1, 16);
     }
     if( rc==SQLITE_OK ){
       memset(&a[n], 0, sizeof(a[n]));
@@ -856,19 +902,39 @@ static int mergeSeqLoad(
   return SQLITE_OK;
 }
 
+/* One side may still call a table by the name the other side renamed it
+** from; the rename is replayed after the merge. */
+static int mergeSeqSameTable(
+  const SchemaMergeAction *aAct, int nAct, const char *zA, const char *zB
+){
+  int i;
+  if( sqlite3_stricmp(zA, zB)==0 ) return 1;
+  for(i=0; i<nAct; i++){
+    const char *zOld = aAct[i].zTableName;
+    const char *zNew = aAct[i].zRenameTable;
+    if( !zOld || !zNew ) continue;
+    if( (sqlite3_stricmp(zA, zOld)==0 && sqlite3_stricmp(zB, zNew)==0)
+     || (sqlite3_stricmp(zA, zNew)==0 && sqlite3_stricmp(zB, zOld)==0) ){
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static const MergeSeqRow *mergeSeqFind(
-  const MergeSeqRow *a, int n, const char *zName
+  const MergeSeqRow *a, int n, const char *zName,
+  const SchemaMergeAction *aAct, int nAct
 ){
   int i;
   for(i=0; i<n; i++){
-    if( strcmp(a[i].zName, zName)==0 ) return &a[i];
+    if( mergeSeqSameTable(aAct, nAct, a[i].zName, zName) ) return &a[i];
   }
   return 0;
 }
 
 static int mergeSeqCmp(const void *pA, const void *pB){
-  return strcmp((*(const MergeSeqRow**)pA)->zName,
-                (*(const MergeSeqRow**)pB)->zName);
+  return sqlite3_stricmp((*(const MergeSeqRow**)pA)->zName,
+                         (*(const MergeSeqRow**)pB)->zName);
 }
 
 /* sqlite_sequence has no key but the rowid, so the two sides' rows for one
@@ -882,6 +948,8 @@ static int mergeSequenceThreeWay(
   const ProllyHash *pOurs,
   const ProllyHash *pTheirs,
   u8 flags,
+  const SchemaMergeAction *aAct,
+  int nAct,
   ProllyHash *pRoot
 ){
   MergeSeqRow *aAnc = 0, *aOurs = 0, *aTheirs = 0;
@@ -900,8 +968,10 @@ static int mergeSequenceThreeWay(
     if( !aKeep ) rc = SQLITE_NOMEM;
   }
   for(i=0; rc==SQLITE_OK && i<nOurs; i++){
-    const MergeSeqRow *pT = mergeSeqFind(aTheirs, nTheirs, aOurs[i].zName);
-    const MergeSeqRow *pA = mergeSeqFind(aAnc, nAnc, aOurs[i].zName);
+    const MergeSeqRow *pT = mergeSeqFind(aTheirs, nTheirs, aOurs[i].zName,
+                                         aAct, nAct);
+    const MergeSeqRow *pA = mergeSeqFind(aAnc, nAnc, aOurs[i].zName,
+                                         aAct, nAct);
     if( pT ){
       aKeep[nKeep++] = pT->seq>aOurs[i].seq ? pT : &aOurs[i];
     }else if( !pA || pA->seq!=aOurs[i].seq ){
@@ -910,8 +980,8 @@ static int mergeSequenceThreeWay(
   }
   for(i=0; rc==SQLITE_OK && i<nTheirs; i++){
     const MergeSeqRow *pA;
-    if( mergeSeqFind(aOurs, nOurs, aTheirs[i].zName) ) continue;
-    pA = mergeSeqFind(aAnc, nAnc, aTheirs[i].zName);
+    if( mergeSeqFind(aOurs, nOurs, aTheirs[i].zName, aAct, nAct) ) continue;
+    pA = mergeSeqFind(aAnc, nAnc, aTheirs[i].zName, aAct, nAct);
     if( !pA || pA->seq!=aTheirs[i].seq ) aKeep[nKeep++] = &aTheirs[i];
   }
   if( rc==SQLITE_OK && nKeep>0 ){
@@ -940,284 +1010,171 @@ static int mergeSequenceThreeWay(
   return rc;
 }
 
-static int mergePass1BothSides(
-  MergePass1Ctx *c,
+typedef struct Pass1BothState Pass1BothState;
+struct Pass1BothState {
+  int oursChanged, theirsChanged;
+  int ourSchemaChanged, theirSchemaChanged;
+  int bNamedSchemaObject, skipRowMerge;
+  int schemaChoice, bDualAddColMerge, bSchemaConflict;
+  ProllyHash theirsNormRoot, otherNormRoot, ancNormRoot;
+  char *zOursPrevSql;
+  struct TableEntry oursAdj, ancAdj;
+  struct TableEntry *pMergeOurs, *pMergeAnc;
+  const ProllyHash *pMergeTheirsRoot;
+};
+
+static int mergePass1ResolveBothSchema(
+  MergeCatalogCtx *c,
+  int iOurs,
+  const char *zName,
+  const char *zSchemaMergeName,
+  const char *zSchemaConflictTable,
+  struct TableEntry *ancEntry,
+  struct TableEntry *theirsEntry,
+  Pass1BothState *s
+){
+  int rc = tryResolveSchemaDivergence(
+      c->db, zSchemaMergeName, ancEntry, &c->aOurs[iOurs], theirsEntry,
+      c->pCatAnc, c->pCatOurs, c->pCatTheirs, c->ppSchemaActions,
+      c->pnSchemaActions, &s->skipRowMerge, &s->schemaChoice, c->pzErrMsg);
+  if( rc==SQLITE_ERROR ){
+    sqlite3_free(c->pzErrMsg ? *c->pzErrMsg : 0);
+    if( c->pzErrMsg ) *c->pzErrMsg = 0;
+    rc = mergePass1NoteSchemaConflict(c, zSchemaConflictTable, zSchemaMergeName);
+    if( rc!=SQLITE_OK ) return rc;
+    c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
+    s->skipRowMerge = 1;
+    s->bSchemaConflict = 1;
+    return SQLITE_OK;
+  }
+  if( rc!=SQLITE_OK ) return rc;
+
+  rc = schemaAdoptMergedTableSql(
+      c->aAncSchema, c->nAncSchema,
+      c->aOursSchema, c->nOursSchema,
+      c->aTheirsSchema, c->nTheirsSchema,
+      zSchemaMergeName,
+      zName ? zName : (ancEntry ? ancEntry->zName : 0),
+      c->aOurs[iOurs].iTable, s->schemaChoice, &s->zOursPrevSql,
+      c->ppSchemaActions ? *c->ppSchemaActions : 0,
+      c->pnSchemaActions ? *c->pnSchemaActions : 0);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( s->skipRowMerge && zName ){
+    int bRelaid = 0;
+    rc = mergePass1ApplyRelayout(c, zName, 1, 0, 0, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &s->oursAdj, &s->ancAdj, &s->theirsNormRoot,
+        &s->ancNormRoot, &s->pMergeOurs, &s->pMergeAnc, &s->pMergeTheirsRoot,
+        &bRelaid);
+    if( rc!=SQLITE_OK ) return rc;
+    if( bRelaid ){
+      s->bDualAddColMerge = 1;
+      s->skipRowMerge = 0;
+    }else{
+      c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
+    }
+  }else if( s->skipRowMerge ){
+    if( s->bNamedSchemaObject ){
+      rc = mergePass1ReindexIfTheirRowsMoved(
+          c, zSchemaMergeName, zSchemaConflictTable);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
+  }
+  return SQLITE_OK;
+}
+
+static int mergePass1RelayoutBothSides(
+  MergeCatalogCtx *c,
+  int iOurs,
+  const char *zName,
+  struct TableEntry *ancEntry,
+  struct TableEntry *theirsEntry,
+  Pass1BothState *s
+){
+  int rc = SQLITE_OK;
+
+  /* Adopted their schema for a rename: our rows are off-layout. Judge
+  ** the move on the schema, not on whether either side wrote rows. */
+  if( zName && s->zOursPrevSql ){
+    rc = mergePass1ApplyRelayout(c, zName, 0, s->zOursPrevSql, 0,
+        &c->aOurs[iOurs], ancEntry, theirsEntry, &s->oursAdj, &s->ancAdj,
+        &s->otherNormRoot, &s->ancNormRoot, &s->pMergeOurs, &s->pMergeAnc,
+        &s->pMergeTheirsRoot, 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  sqlite3_free(s->zOursPrevSql);
+  s->zOursPrevSql = 0;
+
+  /* Mirror: we kept our schema, so theirs is the off-layout side. */
+  if( zName && !s->bSchemaConflict && !s->bDualAddColMerge
+   && (s->schemaChoice==SCHEMA_MERGE_OURS
+       || (s->schemaChoice==SCHEMA_MERGE_DEFAULT
+           && s->ourSchemaChanged && s->theirSchemaChanged
+           && prollyHashCompare(&c->aOurs[iOurs].schemaHash,
+                                &theirsEntry->schemaHash)!=0)) ){
+    rc = mergePass1ApplyRelayout(c, zName, 1, 0, 0, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &s->oursAdj, &s->ancAdj, &s->otherNormRoot,
+        &s->ancNormRoot, &s->pMergeOurs, &s->pMergeAnc, &s->pMergeTheirsRoot,
+        0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  if( zName && s->ourSchemaChanged && s->theirSchemaChanged
+   && prollyHashCompare(&c->aOurs[iOurs].schemaHash,
+                        &theirsEntry->schemaHash)==0 ){
+    rc = mergePass1ApplyRelayout(c, zName, 1, 0, 0, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &s->oursAdj, &s->ancAdj, &s->otherNormRoot,
+        &s->ancNormRoot, &s->pMergeOurs, &s->pMergeAnc, &s->pMergeTheirsRoot,
+        0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  if( zName && s->oursChanged && s->theirsChanged
+   && s->ourSchemaChanged!=s->theirSchemaChanged ){
+    rc = mergePass1ApplyRelayout(c, zName, s->ourSchemaChanged, 0, 0,
+        &c->aOurs[iOurs], ancEntry, theirsEntry, &s->oursAdj, &s->ancAdj,
+        &s->otherNormRoot, &s->ancNormRoot, &s->pMergeOurs, &s->pMergeAnc,
+        &s->pMergeTheirsRoot, 0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  /* A theirs-only schema change moves no rows, so theirsChanged hides it. */
+  if( zName && s->theirSchemaChanged && !s->ourSchemaChanged
+   && !s->theirsChanged && !s->bDualAddColMerge
+   && s->pMergeOurs==&c->aOurs[iOurs] ){
+    rc = mergePass1ApplyRelayout(c, zName, 0, 0, 1, &c->aOurs[iOurs],
+        ancEntry, theirsEntry, &s->oursAdj, &s->ancAdj, &s->otherNormRoot,
+        &s->ancNormRoot, &s->pMergeOurs, &s->pMergeAnc, &s->pMergeTheirsRoot,
+        0);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
+static int mergePass1FinishBothSides(
+  MergeCatalogCtx *c,
   int iOurs,
   const char *zName,
   const char *zLogicalName,
   const char *zSchemaMergeName,
   const char *zSchemaConflictTable,
   struct TableEntry *ancEntry,
-  struct TableEntry *theirsEntry
+  struct TableEntry *theirsEntry,
+  const Pass1BothState *s
 ){
-  int oursChanged = prollyHashCompare(&c->aOurs[iOurs].root, &ancEntry->root)!=0
-                 || prollyHashCompare(&c->aOurs[iOurs].schemaHash,
-                                      &ancEntry->schemaHash)!=0;
-  int theirsChanged = prollyHashCompare(&theirsEntry->root, &ancEntry->root)!=0;
-  int ourSchemaChanged = prollyHashCompare(
-      &c->aOurs[iOurs].schemaHash, &ancEntry->schemaHash)!=0;
-  int theirSchemaChanged = prollyHashCompare(
-      &theirsEntry->schemaHash, &ancEntry->schemaHash)!=0;
-  int bNamedSchemaObject = (!zName && zSchemaMergeName && zSchemaMergeName[0]);
-  int skipRowMerge = 0;
-  int schemaChoice = SCHEMA_MERGE_DEFAULT;
-  int bDualAddColMerge = 0;
-  int bSchemaConflict = 0;
-  ProllyHash theirsNormRoot;
-  ProllyHash otherNormRoot;
-  ProllyHash ancNormRoot;
-  char *zOursPrevSql = 0;
-  struct TableEntry oursAdj;
-  struct TableEntry ancAdj;
-  struct TableEntry *pMergeOurs = &c->aOurs[iOurs];
-  struct TableEntry *pMergeAnc = ancEntry;
-  const ProllyHash *pMergeTheirsRoot = &theirsEntry->root;
-  int rc = SQLITE_OK;
-
-  if( zSchemaMergeName && zSchemaMergeName[0]
-   && !(ancEntry && ancEntry->zName && zName
-        && strcmp(ancEntry->zName, zName)!=0) ){
-    ourSchemaChanged = ourSchemaChanged || schemaEntryChangedByName(
-        c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema,
-        zSchemaMergeName);
-    theirSchemaChanged = theirSchemaChanged || schemaEntryChangedByName(
-        c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
-        zSchemaMergeName);
-  }
-
-  /* A cherry-pick or revert pairs a table ours renamed with its old name.
-  ** Its rows merge across the rename, but every schema step below looks
-  ** the three sides up under one name and would drop the row changes. */
-  if( !c->bBranchMerge && zName && ancEntry->zName
-   && strcmp(ancEntry->zName, zName)!=0
-   && (theirSchemaChanged || doltliteIndexSchemaRowsDifferForTable(
-         c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
-         ancEntry->zName)) ){
-    if( c->pzErrMsg && !*c->pzErrMsg ){
-      *c->pzErrMsg = sqlite3_mprintf(
-          "schema conflict on table '%s': it was renamed to '%s' and the"
-          " change being applied alters its schema", ancEntry->zName, zName);
-    }
-    return SQLITE_ERROR;
-  }
-
-  /* Untouched theirs keeps ours verbatim; PKs need not agree. */
-  if( zName && (ourSchemaChanged || theirSchemaChanged)
-   && (theirsChanged || theirSchemaChanged) ){
-    rc = mergePass1CheckPrimaryKeysMatch(
-        c, zName, &c->aOurs[iOurs], ancEntry, theirsEntry);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-
-  if( ourSchemaChanged && theirSchemaChanged
-   && (bNamedSchemaObject
-       || prollyHashCompare(&c->aOurs[iOurs].schemaHash,
-                            &theirsEntry->schemaHash)!=0) ){
-    rc = tryResolveSchemaDivergence(
-      c->db, zSchemaMergeName, ancEntry, &c->aOurs[iOurs], theirsEntry,
-      c->pCatAnc, c->pCatOurs, c->pCatTheirs, c->ppSchemaActions,
-      c->pnSchemaActions, &skipRowMerge, &schemaChoice, c->pzErrMsg);
-    if( rc==SQLITE_ERROR ){
-      sqlite3_free(c->pzErrMsg ? *c->pzErrMsg : 0);
-      if( c->pzErrMsg ) *c->pzErrMsg = 0;
-      rc = mergePass1NoteSchemaConflict(c, zSchemaConflictTable, zSchemaMergeName);
-      if( rc!=SQLITE_OK ) return rc;
-      c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
-      skipRowMerge = 1;
-      bSchemaConflict = 1;
-    }else if( rc!=SQLITE_OK ){
-      return rc;
-    }
-    if( !bSchemaConflict ){
-      rc = schemaAdoptMergedTableSql(
-          c->aAncSchema, c->nAncSchema,
-          c->aOursSchema, c->nOursSchema,
-          c->aTheirsSchema, c->nTheirsSchema,
-          zSchemaMergeName,
-          zName ? zName : (ancEntry ? ancEntry->zName : 0),
-          c->aOurs[iOurs].iTable, schemaChoice, &zOursPrevSql,
-          c->ppSchemaActions ? *c->ppSchemaActions : 0,
-          c->pnSchemaActions ? *c->pnSchemaActions : 0);
-      if( rc!=SQLITE_OK ) goto fail;
-    }
-    if( !bSchemaConflict && skipRowMerge && zName ){
-      SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-      SchemaEntry *theirSE = findSchemaEntry(
-          c->aTheirsSchema, c->nTheirsSchema, zName);
-      SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-      if( ancSE && ancSE->zSql && ourSE && ourSE->zSql
-       && theirSE && theirSE->zSql ){
-        int bRelaid = 0;
-        rc = mergePass1RelayoutToMergedSchema(c, zName,
-            ancSE->zSql, ourSE->zSql, theirSE->zSql,
-            c->aOurs[iOurs].flags, theirsEntry->flags, ancEntry->flags,
-            &c->aOurs[iOurs].root, &theirsEntry->root, &ancEntry->root,
-            &theirsNormRoot, &ancNormRoot, &bRelaid);
-        if( rc!=SQLITE_OK ) goto fail;
-        ancAdj = *ancEntry;
-        memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-        pMergeAnc = &ancAdj;
-        pMergeTheirsRoot = &theirsNormRoot;
-        bDualAddColMerge = 1;
-        skipRowMerge = 0;
-      }else{
-        c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
-      }
-    }else if( !bSchemaConflict && skipRowMerge ){
-      if( bNamedSchemaObject ){
-        rc = mergePass1ReindexIfTheirRowsMoved(
-            c, zSchemaMergeName, zSchemaConflictTable);
-        if( rc!=SQLITE_OK ) goto fail;
-      }
-      c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
-    }
-  }
-
-  if( !skipRowMerge && zName
-   && strcmp(zName, "sqlite_sequence")==0
-   && oursChanged && theirsChanged ){
-    struct TableEntry seq = c->aOurs[iOurs];
-    rc = mergeSequenceThreeWay(c->db, &ancEntry->root, &c->aOurs[iOurs].root,
-                               &theirsEntry->root, seq.flags, &seq.root);
-    if( rc!=SQLITE_OK ) goto fail;
-    c->aMerged[(*c->pnMerged)++] = seq;
-    skipRowMerge = 1;
-  }
-  /* sqlite_stat* are derived; skip row merge. */
-  if( !skipRowMerge && zName
-   && oursChanged && theirsChanged
-   && (strcmp(zName, "sqlite_stat1")==0
-    || strcmp(zName, "sqlite_stat4")==0) ){
-    c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
-    skipRowMerge = 1;
-  }
-
-  if( skipRowMerge ){
-    sqlite3_free(zOursPrevSql);
-    return SQLITE_OK;
-  }
-
-  if( bNamedSchemaObject && !bSchemaConflict ){
-    rc = mergeNoteRedefinedIndex(c, zSchemaMergeName);
-    if( rc!=SQLITE_OK ) goto fail;
-  }
-  /* Adopted their schema for a rename: our rows are off-layout. Judge
-  ** the move on the schema, not on whether either side wrote rows. */
-  if( zName && zOursPrevSql ){
-    SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-    SchemaEntry *mergedSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-    int bRelaid = 0;
-    if( ancSE && mergedSE ){
-      rc = mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
-          mergedSE->zSql, zOursPrevSql,
-          c->aOurs[iOurs].flags, c->aOurs[iOurs].flags, ancEntry->flags,
-          &theirsEntry->root, &c->aOurs[iOurs].root, &ancEntry->root,
-          &otherNormRoot, &ancNormRoot, &bRelaid);
-      if( rc!=SQLITE_OK ) goto fail;
-    }
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      oursAdj = c->aOurs[iOurs];
-      memcpy(&oursAdj.root, &otherNormRoot, sizeof(ProllyHash));
-      pMergeOurs = &oursAdj;
-    }
-  }
-  sqlite3_free(zOursPrevSql);
-  zOursPrevSql = 0;
-
-  /* Mirror: we kept our schema, so theirs is the off-layout side. */
-  if( zName && !bSchemaConflict && !bDualAddColMerge
-   && (schemaChoice==SCHEMA_MERGE_OURS
-       || (schemaChoice==SCHEMA_MERGE_DEFAULT
-           && ourSchemaChanged && theirSchemaChanged
-           && prollyHashCompare(&c->aOurs[iOurs].schemaHash,
-                                &theirsEntry->schemaHash)!=0)) ){
-    SchemaEntry *ancSE = findSchemaEntry(c->aAncSchema, c->nAncSchema, zName);
-    SchemaEntry *ourSE = findSchemaEntry(c->aOursSchema, c->nOursSchema, zName);
-    SchemaEntry *theirSE = findSchemaEntry(c->aTheirsSchema, c->nTheirsSchema, zName);
-    int bRelaid = 0;
-    if( ancSE && ourSE && theirSE ){
-      rc = mergePass1RelayoutToMergedSchema(c, zName, ancSE->zSql,
-          ourSE->zSql, theirSE->zSql,
-          c->aOurs[iOurs].flags, theirsEntry->flags, ancEntry->flags,
-          &c->aOurs[iOurs].root, &theirsEntry->root, &ancEntry->root,
-          &otherNormRoot, &ancNormRoot, &bRelaid);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      pMergeTheirsRoot = &otherNormRoot;
-    }
-  }
-
-  if( zName && ourSchemaChanged && theirSchemaChanged
-   && prollyHashCompare(&c->aOurs[iOurs].schemaHash,
-                        &theirsEntry->schemaHash)==0 ){
-    int bRelaid = 0;
-    rc = mergePass1RelayoutOneSidedSchema(
-        c, zName, 1, &c->aOurs[iOurs], ancEntry, theirsEntry,
-        &otherNormRoot, &ancNormRoot, &bRelaid);
-    if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      ancAdj.root = ancNormRoot;
-      pMergeAnc = &ancAdj;
-      pMergeTheirsRoot = &otherNormRoot;
-    }
-  }
-
-  if( zName && oursChanged && theirsChanged
-   && ourSchemaChanged!=theirSchemaChanged ){
-    int bRelaid = 0;
-    rc = mergePass1RelayoutOneSidedSchema(
-        c, zName, ourSchemaChanged, &c->aOurs[iOurs], ancEntry, theirsEntry,
-        &otherNormRoot, &ancNormRoot, &bRelaid);
-    if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ){
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      if( ourSchemaChanged ){
-        pMergeTheirsRoot = &otherNormRoot;
-      }else{
-        oursAdj = c->aOurs[iOurs];
-        memcpy(&oursAdj.root, &otherNormRoot, sizeof(ProllyHash));
-        pMergeOurs = &oursAdj;
-      }
-    }
-  }
-
-  /* A theirs-only schema change moves no rows, so theirsChanged hides it. */
-  if( zName && theirSchemaChanged && !ourSchemaChanged && !theirsChanged
-   && !bDualAddColMerge && pMergeOurs==&c->aOurs[iOurs] ){
-    int bRelaid = 0;
-    oursAdj = c->aOurs[iOurs];
-    rc = mergePass1RelayoutOneSidedSchema(c, zName, 0, &c->aOurs[iOurs],
-        ancEntry, theirsEntry, &oursAdj.root, &ancNormRoot, &bRelaid);
-    if( rc!=SQLITE_OK ) return rc;
-    if( bRelaid ){
-      pMergeOurs = &oursAdj;
-      ancAdj = *ancEntry;
-      memcpy(&ancAdj.root, &ancNormRoot, sizeof(ProllyHash));
-      pMergeAnc = &ancAdj;
-      pMergeTheirsRoot = &ancAdj.root;
-    }
-  }
+  int rc;
 
   /* Both index roots moved though at most one side changed the table's
   ** rows: the other side rebuilt the index under different column
   ** semantics, and the two trees do not share an encoding to merge in. */
-  if( bNamedSchemaObject && oursChanged && theirsChanged
+  if( s->bNamedSchemaObject && s->oursChanged && s->theirsChanged
    && zSchemaConflictTable && zSchemaConflictTable[0] ){
-    struct TableEntry *pAncTable = doltliteFindTableByName(
+    struct TableEntry *pAncTable = doltliteFindTableByNameNoCase(
         c->aAnc, c->nAnc, zSchemaConflictTable);
-    struct TableEntry *pOurTable = doltliteFindTableByName(
+    struct TableEntry *pOurTable = doltliteFindTableByNameNoCase(
         c->aOurs, c->nOurs, zSchemaConflictTable);
-    struct TableEntry *pTheirTable = doltliteFindTableByName(
+    struct TableEntry *pTheirTable = doltliteFindTableByNameNoCase(
         c->aTheirs, c->nTheirs, zSchemaConflictTable);
     if( pAncTable && pOurTable && pTheirTable
      && (prollyHashCompare(&pOurTable->root, &pAncTable->root)==0
@@ -1231,25 +1188,41 @@ static int mergePass1BothSides(
   }
 
   /* Identical schemas still merge when a NULL add left the data root unchanged. */
-  if( bDualAddColMerge
-   || (oursChanged && theirsChanged)
-   || (zName && theirSchemaChanged
+  if( s->bDualAddColMerge
+   || (s->oursChanged && s->theirsChanged)
+   || (zName && s->theirSchemaChanged
        && prollyHashCompare(&c->aOurs[iOurs].root, &ancEntry->root)!=0)
-   || (ourSchemaChanged && theirSchemaChanged &&
-       !prollyHashCompare(&c->aOurs[iOurs].schemaHash, &theirsEntry->schemaHash)) ){
+   || (s->ourSchemaChanged && s->theirSchemaChanged &&
+       !prollyHashCompare(&c->aOurs[iOurs].schemaHash, &theirsEntry->schemaHash))
+   || (zName && (s->oursChanged || s->theirsChanged
+                 || s->ourSchemaChanged || s->theirSchemaChanged)
+       && doltliteVirtualBaseMergeChecks(c->db, zName)) ){
+    /* When the owning table already computed and queued this index's
+    ** final merged root in c->aPatches, skip running a throw-away merge
+    ** on the index tree itself; mergePass1ApplyIndexPatches installs it. */
+    if( !zName && mergePass1HasIndexPatch(c, c->aOurs[iOurs].iTable) ){
+      struct TableEntry merged = *s->pMergeOurs;
+      if( s->schemaChoice==SCHEMA_MERGE_THEIRS
+       || (s->theirSchemaChanged && !s->ourSchemaChanged) ){
+        merged.schemaHash = theirsEntry->schemaHash;
+        merged.flags = theirsEntry->flags;
+      }
+      c->aMerged[(*c->pnMerged)++] = merged;
+      return SQLITE_OK;
+    }
     return mergePass1MergeTableData(
-        c, zName, zLogicalName, pMergeOurs, pMergeAnc,
-        pMergeTheirsRoot, ourSchemaChanged, theirSchemaChanged,
-        schemaChoice, theirsEntry);
+        c, zName, zLogicalName, s->pMergeOurs, s->pMergeAnc,
+        s->pMergeTheirsRoot, s->ourSchemaChanged, s->theirSchemaChanged,
+        s->schemaChoice, theirsEntry);
   }
   /* Their index tree is adopted because ours did not move. Under the
   ** ancestor's table definition our row changes left this index alone;
   ** under their definition the same name may index what our rows changed. */
-  if( bNamedSchemaObject && theirsChanged
+  if( s->bNamedSchemaObject && s->theirsChanged
    && zSchemaConflictTable && zSchemaConflictTable[0] ){
-    struct TableEntry *pAncTable = doltliteFindTableByName(
+    struct TableEntry *pAncTable = doltliteFindTableByNameNoCase(
         c->aAnc, c->nAnc, zSchemaConflictTable);
-    struct TableEntry *pOurTable = doltliteFindTableByName(
+    struct TableEntry *pOurTable = doltliteFindTableByNameNoCase(
         c->aOurs, c->nOurs, zSchemaConflictTable);
     if( pAncTable && pOurTable
      && prollyHashCompare(&pOurTable->root, &pAncTable->root)!=0
@@ -1261,22 +1234,128 @@ static int mergePass1BothSides(
     }
   }
   {
-    struct TableEntry merged = *pMergeOurs;
-    if( theirsChanged ) merged.root = theirsEntry->root;
-    if( theirsChanged || schemaChoice==SCHEMA_MERGE_THEIRS
-     || (theirSchemaChanged && !ourSchemaChanged) ){
+    struct TableEntry merged = *s->pMergeOurs;
+    if( s->theirsChanged ) merged.root = theirsEntry->root;
+    if( s->theirsChanged || s->schemaChoice==SCHEMA_MERGE_THEIRS
+     || (s->theirSchemaChanged && !s->ourSchemaChanged) ){
       merged.schemaHash = theirsEntry->schemaHash;
       merged.flags = theirsEntry->flags;
     }
     c->aMerged[(*c->pnMerged)++] = merged;
   }
   return SQLITE_OK;
-fail:
-  sqlite3_free(zOursPrevSql);
+}
+
+static int mergePass1BothSides(
+  MergeCatalogCtx *c,
+  int iOurs,
+  const char *zName,
+  const char *zLogicalName,
+  const char *zSchemaMergeName,
+  const char *zSchemaConflictTable,
+  struct TableEntry *ancEntry,
+  struct TableEntry *theirsEntry
+){
+  Pass1BothState st;
+  int rc = SQLITE_OK;
+
+  memset(&st, 0, sizeof(st));
+  st.oursChanged = prollyHashCompare(&c->aOurs[iOurs].root, &ancEntry->root)!=0
+                || prollyHashCompare(&c->aOurs[iOurs].schemaHash,
+                                     &ancEntry->schemaHash)!=0;
+  st.theirsChanged = prollyHashCompare(&theirsEntry->root, &ancEntry->root)!=0;
+  st.ourSchemaChanged = prollyHashCompare(
+      &c->aOurs[iOurs].schemaHash, &ancEntry->schemaHash)!=0;
+  st.theirSchemaChanged = prollyHashCompare(
+      &theirsEntry->schemaHash, &ancEntry->schemaHash)!=0;
+  st.bNamedSchemaObject = (!zName && zSchemaMergeName && zSchemaMergeName[0]);
+  st.schemaChoice = SCHEMA_MERGE_DEFAULT;
+  st.pMergeOurs = &c->aOurs[iOurs];
+  st.pMergeAnc = ancEntry;
+  st.pMergeTheirsRoot = &theirsEntry->root;
+
+  if( zSchemaMergeName && zSchemaMergeName[0]
+   && !(ancEntry && ancEntry->zName && zName
+        && sqlite3_stricmp(ancEntry->zName, zName)!=0) ){
+    st.ourSchemaChanged = st.ourSchemaChanged || schemaEntryChangedByName(
+        c->aAncSchema, c->nAncSchema, c->aOursSchema, c->nOursSchema,
+        zSchemaMergeName);
+    st.theirSchemaChanged = st.theirSchemaChanged || schemaEntryChangedByName(
+        c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
+        zSchemaMergeName);
+  }
+
+  /* A cherry-pick or revert pairs a table ours renamed with its old name.
+  ** Its rows merge across the rename, but every schema step below looks
+  ** the three sides up under one name and would drop the row changes. */
+  if( !c->bBranchMerge && zName && ancEntry->zName
+   && sqlite3_stricmp(ancEntry->zName, zName)!=0
+   && (st.theirSchemaChanged || doltliteIndexSchemaRowsDifferForTable(
+         c->aAncSchema, c->nAncSchema, c->aTheirsSchema, c->nTheirsSchema,
+         ancEntry->zName)) ){
+    if( c->pzErrMsg && !*c->pzErrMsg ){
+      *c->pzErrMsg = sqlite3_mprintf(
+          "schema conflict on table '%s': it was renamed to '%s' and the"
+          " change being applied alters its schema", ancEntry->zName, zName);
+    }
+    return SQLITE_ERROR;
+  }
+
+  /* Untouched theirs keeps ours verbatim; PKs need not agree. */
+  if( zName && (st.ourSchemaChanged || st.theirSchemaChanged)
+   && (st.theirsChanged || st.theirSchemaChanged) ){
+    rc = mergePass1CheckPrimaryKeysMatch(
+        c, zName, &c->aOurs[iOurs], ancEntry, theirsEntry);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  if( st.ourSchemaChanged && st.theirSchemaChanged
+   && (st.bNamedSchemaObject
+       || prollyHashCompare(&c->aOurs[iOurs].schemaHash,
+                            &theirsEntry->schemaHash)!=0) ){
+    rc = mergePass1ResolveBothSchema(c, iOurs, zName, zSchemaMergeName,
+        zSchemaConflictTable, ancEntry, theirsEntry, &st);
+    if( rc!=SQLITE_OK ) goto done;
+  }
+
+  if( !st.skipRowMerge && zName
+   && sqlite3_stricmp(zName, "sqlite_sequence")==0
+   && st.oursChanged && st.theirsChanged ){
+    struct TableEntry seq = c->aOurs[iOurs];
+    rc = mergeSequenceThreeWay(c->db, &ancEntry->root, &c->aOurs[iOurs].root,
+        &theirsEntry->root, seq.flags,
+        c->ppSchemaActions ? *c->ppSchemaActions : 0,
+        c->pnSchemaActions ? *c->pnSchemaActions : 0, &seq.root);
+    if( rc!=SQLITE_OK ) goto done;
+    c->aMerged[(*c->pnMerged)++] = seq;
+    st.skipRowMerge = 1;
+  }
+  /* sqlite_stat* are derived; skip row merge. */
+  if( !st.skipRowMerge && zName
+   && st.oursChanged && st.theirsChanged
+   && (sqlite3_stricmp(zName, "sqlite_stat1")==0
+    || sqlite3_stricmp(zName, "sqlite_stat4")==0) ){
+    c->aMerged[(*c->pnMerged)++] = c->aOurs[iOurs];
+    st.skipRowMerge = 1;
+  }
+  if( st.skipRowMerge ) goto done;
+
+  if( st.bNamedSchemaObject && !st.bSchemaConflict ){
+    rc = mergeNoteRedefinedIndex(c, zSchemaMergeName);
+    if( rc!=SQLITE_OK ) goto done;
+  }
+  rc = mergePass1RelayoutBothSides(c, iOurs, zName, ancEntry, theirsEntry, &st);
+  if( rc!=SQLITE_OK ) goto done;
+
+  rc = mergePass1FinishBothSides(c, iOurs, zName, zLogicalName,
+      zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry, &st);
+
+done:
+  sqlite3_free(st.zOursPrevSql);
   return rc;
 }
 
-static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
+static int mergePass1MergeOursEntry(MergeCatalogCtx *c, int iOurs){
   const char *zName = 0;
   const char *zLogicalName = 0;
   const char *zSchemaMergeName = 0;
@@ -1293,9 +1372,9 @@ static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
   if( bSkipMaster ) return SQLITE_OK;
 
   if( c->bBranchMerge && zName && ancEntry && ancEntry->zName
-   && strcmp(zName, ancEntry->zName)!=0
+   && sqlite3_stricmp(zName, ancEntry->zName)!=0
    && theirsEntry && theirsEntry->zName
-   && strcmp(theirsEntry->zName, ancEntry->zName)==0
+   && sqlite3_stricmp(theirsEntry->zName, ancEntry->zName)==0
    && (prollyHashCompare(&theirsEntry->root, &ancEntry->root)!=0
     || prollyHashCompare(&theirsEntry->schemaHash, &ancEntry->schemaHash)!=0) ){
     rc = mergePass1NoteSchemaConflict(c, ancEntry->zName, zName);
@@ -1338,7 +1417,7 @@ static int mergePass1MergeOursEntry(MergePass1Ctx *c, int iOurs){
       zSchemaMergeName, zSchemaConflictTable, ancEntry, theirsEntry);
 }
 
-static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
+static int mergePass1TheirsModifyDelete(MergeCatalogCtx *c){
   int i, rc;
 
   for(i=0; i<c->nTheirs; i++){
@@ -1350,24 +1429,25 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
 
     if( c->aTheirs[i].iTable<=1 ) continue;
     if( zObject ){
-      pAncEntry = doltliteFindTableByName(c->aAnc, c->nAnc, zObject);
-      pOurEntry = doltliteFindTableByName(c->aOurs, c->nOurs, zObject);
+      pAncEntry = doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, zObject);
+      pOurEntry = doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, zObject);
       if( !pOurEntry ){
         struct TableEntry *pByNo = doltliteFindTableByNumber(
             c->aOurs, c->nOurs, c->aTheirs[i].iTable);
+        if( pByNo && !pByNo->zName ) pByNo = 0;
         if( pByNo && pByNo->zName
-         && doltliteFindTableByName(c->aTheirs, c->nTheirs, pByNo->zName)
-         && doltliteFindTableByName(c->aOurs, c->nOurs, pByNo->zName)
-         && !doltliteFindTableByName(c->aAnc, c->nAnc, pByNo->zName) ){
+         && doltliteFindTableByNameNoCase(c->aTheirs, c->nTheirs, pByNo->zName)
+         && doltliteFindTableByNameNoCase(c->aOurs, c->nOurs, pByNo->zName)
+         && !doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pByNo->zName) ){
           pByNo = 0;
         }
         if( pByNo && pByNo->zName && pAncEntry && pAncEntry->zName
-         && strcmp(pByNo->zName, pAncEntry->zName)!=0
-         && strcmp(zObject, pAncEntry->zName)!=0 ){
+         && sqlite3_stricmp(pByNo->zName, pAncEntry->zName)!=0
+         && sqlite3_stricmp(zObject, pAncEntry->zName)!=0 ){
           pByNo = 0;
         }
         if( pByNo && pByNo->zName
-         && doltliteFindTableByName(c->aAnc, c->nAnc, pByNo->zName) ){
+         && doltliteFindTableByNameNoCase(c->aAnc, c->nAnc, pByNo->zName) ){
           pByNo = 0;
         }
         pOurEntry = pByNo;
@@ -1429,7 +1509,7 @@ static int mergePass1TheirsModifyDelete(MergePass1Ctx *c){
 /* Ancestor names one side renamed and the other dropped. Dolt keeps
 ** the renamed table from either branch. */
 static int mergePass1CollectRenameOverDrop(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   MergeRowPolicy *pPolicy
 ){
   int dir;
@@ -1464,7 +1544,7 @@ static int mergePass1CollectRenameOverDrop(
 }
 
 static int mergePass1CollectDualRename(
-  MergePass1Ctx *c,
+  MergeCatalogCtx *c,
   MergeRowPolicy *pPolicy
 ){
   int i;
@@ -1499,7 +1579,7 @@ static void mergePass1FreeRowPolicy(MergeRowPolicy *pPolicy){
   pPolicy->nDeleteCompareFields = 0;
 }
 
-static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
+static int mergePass1MergeMaster(MergeCatalogCtx *c, int iTable1Idx){
   struct TableEntry *ancEntry;
   struct TableEntry *theirsEntry;
   int bPreferOurMasterHere;
@@ -1585,12 +1665,7 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
       freeConflictRows(aConflictRows, nConflicts);
       if( nConflicts>0
        && !hasAnySchemaConflict(*c->ppConflictTables, *c->pnConflictTables) ){
-        rc = mergePromoteMasterSchemaConflicts(
-            c->aAnc, c->nAnc,
-            c->aAncSchema, c->nAncSchema,
-            c->aOursSchema, c->nOursSchema,
-            c->aTheirsSchema, c->nTheirsSchema,
-            c->ppConflictTables, c->pnConflictTables, c->pTotalConflicts);
+        rc = mergePromoteMasterSchemaConflicts(c);
       }
     }else if( theirsChanged ){
       struct TableEntry merged = c->aOurs[iTable1Idx];
@@ -1605,7 +1680,7 @@ static int mergePass1MergeMaster(MergePass1Ctx *c, int iTable1Idx){
   return rc;
 }
 
-static void mergePass1ApplyIndexPatches(MergePass1Ctx *c){
+static void mergePass1ApplyIndexPatches(MergeCatalogCtx *c){
   int ip, k;
   for(ip=0; ip<c->nPatches; ip++){
     for(k=0; k<*c->pnMerged; k++){
@@ -1618,7 +1693,7 @@ static void mergePass1ApplyIndexPatches(MergePass1Ctx *c){
   }
 }
 
-static int mergePass1KeepSchemaConflictRoots(MergePass1Ctx *c){
+static int mergePass1KeepSchemaConflictRoots(MergeCatalogCtx *c){
   int i, k;
   if( !hasAnySchemaConflict(*c->ppConflictTables, *c->pnConflictTables) ){
     return SQLITE_OK;
@@ -1655,101 +1730,60 @@ static int mergePass1KeepSchemaConflictRoots(MergePass1Ctx *c){
   return SQLITE_OK;
 }
 
-int mergeCatalogPass1(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  struct TableEntry *aMerged, int *pnMerged,
-  MergeConflictTable **ppConflictTables, int *pnConflictTables,
-  int *pTotalConflicts,
-  char **pzErrMsg,
-  const ProllyHash *pCatAnc,
-  const ProllyHash *pCatOurs,
-  const ProllyHash *pCatTheirs,
-  SchemaMergeAction **ppSchemaActions, int *pnSchemaActions,
-  int bDisjointSchemaChanges,
-  int bPreferOurMaster,
-  int bBranchMerge,
-  char ***pazReindex, int *pnReindex
-){
-  MergePass1Ctx c;
+int mergeCatalogPass1(MergeCatalogCtx *c){
   int i, rc = SQLITE_OK;
   int iTable1Idx = -1;
 
-  memset(&c, 0, sizeof(c));
-  c.db = db;
-  c.aAnc = aAnc; c.nAnc = nAnc;
-  c.aOurs = aOurs; c.nOurs = nOurs;
-  c.aTheirs = aTheirs; c.nTheirs = nTheirs;
-  c.aAncSchema = aAncSchema; c.nAncSchema = nAncSchema;
-  c.aOursSchema = aOursSchema; c.nOursSchema = nOursSchema;
-  c.aTheirsSchema = aTheirsSchema; c.nTheirsSchema = nTheirsSchema;
-  c.aMerged = aMerged; c.pnMerged = pnMerged;
-  c.ppConflictTables = ppConflictTables;
-  c.pnConflictTables = pnConflictTables;
-  c.pTotalConflicts = pTotalConflicts;
-  c.pzErrMsg = pzErrMsg;
-  c.pCatAnc = pCatAnc; c.pCatOurs = pCatOurs; c.pCatTheirs = pCatTheirs;
-  c.ppSchemaActions = ppSchemaActions; c.pnSchemaActions = pnSchemaActions;
-  c.bDisjointSchemaChanges = bDisjointSchemaChanges;
-  c.bPreferOurMaster = bPreferOurMaster;
-  c.bBranchMerge = bBranchMerge;
-  c.pazReindex = pazReindex; c.pnReindex = pnReindex;
-
-  rc = mergePass1RunChecks(&c);
+  rc = mergePass1RunChecks(c);
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
   /* Detect catalog-only schema conflicts (views, triggers, virtual tables,
   ** table-vs-vtab collisions, and vtab delete/modify) before merging table
   ** entries so shadow tables of conflicted vtabs stay intact on ours. */
-  rc = mergeNoteAuxSchemaConflicts(&c);
+  rc = mergeNoteAuxSchemaConflicts(c);
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
-  for(i=0; i<nOurs; i++){
-    if( aOurs[i].iTable==1 ){
+  for(i=0; i<c->nOurs; i++){
+    if( c->aOurs[i].iTable==1 ){
       iTable1Idx = i;
       continue;
     }
-    rc = mergePass1MergeOursEntry(&c, i);
+    rc = mergePass1MergeOursEntry(c, i);
     if( rc!=SQLITE_OK ){
-      mergePass1Free(&c);
+      mergePass1Free(c);
       return rc;
     }
   }
 
   /* Record theirs-surviving conflicts before choosing the master root. */
-  rc = mergePass1TheirsModifyDelete(&c);
+  rc = mergePass1TheirsModifyDelete(c);
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
-  rc = mergePass1MergeMaster(&c, iTable1Idx);
+  rc = mergePass1MergeMaster(c, iTable1Idx);
   if( rc==SQLITE_DONE ){
-    mergePass1ApplyIndexPatches(&c);
-    rc = mergePass1KeepSchemaConflictRoots(&c);
-    mergePass1Free(&c);
+    mergePass1ApplyIndexPatches(c);
+    rc = mergePass1KeepSchemaConflictRoots(c);
+    mergePass1Free(c);
     return rc;
   }
   if( rc!=SQLITE_OK ){
-    mergePass1Free(&c);
+    mergePass1Free(c);
     return rc;
   }
 
   /* Inline index roots already include row conflicts. */
-  mergePass1ApplyIndexPatches(&c);
-  rc = mergePass1KeepSchemaConflictRoots(&c);
-  mergePass1Free(&c);
+  mergePass1ApplyIndexPatches(c);
+  rc = mergePass1KeepSchemaConflictRoots(c);
+  mergePass1Free(c);
   return rc;
 }
 

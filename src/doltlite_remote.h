@@ -7,10 +7,14 @@
 
 #include "chunk_store.h"
 
+struct ProllyHashSet;
+
 typedef struct DoltliteRemote DoltliteRemote;
 struct DoltliteRemote {
   int (*xGetChunk)(DoltliteRemote*, const ProllyHash*, u8**, int*);
   int (*xPutChunk)(DoltliteRemote*, const ProllyHash*, const u8*, int);
+  /* Optional put for bytes the caller already verified against pHash. */
+  int (*xPutChunkVerified)(DoltliteRemote*, const ProllyHash*, const u8*, int);
   int (*xHasChunks)(DoltliteRemote*, const ProllyHash*, int nHash, u8 *aResult);
   /* Optional batch get. OK fills apData/anData (free non-NULL); NULL slot
   ** is absent. NULL method uses xGetChunk. */
@@ -35,11 +39,22 @@ struct DoltliteRemote {
   int bCacheForChunkSource;
   /* xPutChunk rejects data that does not hash to the name it is given. */
   int bPutVerifies;
+  /* xGetChunk/xGetChunks verify returned bytes against the requested hash. */
+  int bGetVerifies;
+  /* Transient set of verified leaf chunks written by syncChunks in this
+  ** operation; cleared immediately after xSetRefsIf / xSetRefs. */
+  struct ProllyHashSet *pSyncedLeaves;
+  /* Last commit validated on pValidatedStore during this remote handle's
+  ** lifetime, valid while reloadGen is unchanged (no GC file replacement). */
+  ChunkStore *pValidatedStore;
+  ProllyHash validatedCommit;
+  u32 validatedReloadGen;
   /* Lock waits on a file-backed remote consult the opening connection's busy
   ** handler. Without one, a contended remote gives up on a fixed schedule
   ** instead of honouring busy_timeout. */
   int (*xBusy)(void*);
   void *pBusyArg;
+  sqlite3 *db;
   char zMissingChunkError[96];
 };
 
@@ -49,12 +64,23 @@ static inline int doltliteRemotePersistRefs(ChunkStore *cs){
   return rc;
 }
 
+static inline int doltliteRemoteDefaultBusyRetry(int nBusy){
+  if( nBusy>=20 ) return 0;
+  sqlite3_sleep(50);
+  return 1;
+}
+
+int doltliteCheckLandingWorkingSetConflicts(ChunkStore *cs);
+
 int doltliteSyncChunks(
   DoltliteRemote *pSrc,
   DoltliteRemote *pDst,
   ProllyHash *aRoots,
   int nRoots
 );
+
+int doltliteRemoteInterrupted(DoltliteRemote *p);
+void doltliteRemoteInstalled(DoltliteRemote *p);
 
 /* pExpectedTip is the leased remote tip. A zero hash expects an absent ref. */
 int doltlitePushAs(ChunkStore *pLocal, DoltliteRemote *pRemote,
@@ -82,6 +108,12 @@ int doltliteStoreGraphIncomplete(ChunkStore *pStore, int *pbMissing);
 int doltliteValidateRefsTargetGraph(ChunkStore *pStore, const u8 *pBlob,
                                     int nBlob, const char *zRef,
                                     int *pbMissing);
+
+int doltliteValidateFetchedGraphWithLeaves(ChunkStore *pStore,
+                                           const ProllyHash *pCommit,
+                                           const char *zRemoteName,
+                                           const char *zBranch,
+                                           struct ProllyHashSet *pLeaves);
 
 int doltliteMergeScopedRefsUpdate(
   ChunkStore *pStore, const ProllyHash *pExpectedRefsHash,
@@ -114,6 +146,7 @@ void doltliteRemoteSetBusyHandler(DoltliteRemote *p, int (*xBusy)(void*),
 
 DoltliteRemote *doltliteRemoteOpenReadOnly(sqlite3_vfs *pVfs,
                                            const char *zUrl);
+sqlite3_vfs *doltliteRemoteFileVfs(sqlite3 *db, ChunkStore *cs);
 
 DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl);
 void doltliteHttpRemoteSetConnection(DoltliteRemote*, sqlite3*);

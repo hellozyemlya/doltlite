@@ -54,4 +54,6 @@ int doltliteConstraintViolationsRegister(sqlite3 *db);
 void *doltliteGetCvBatch(sqlite3 *db);
 void doltliteSetCvBatch(sqlite3 *db, void *pBatch);
 
+int doltliteMergeMainTableExists(sqlite3 *db, const char *zTable, int *pExists);
+
 #endif

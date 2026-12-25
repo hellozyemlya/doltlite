@@ -3,7 +3,7 @@
 
 echo "=== Doltlite dolt_tests Tests ==="
 
-DB=/tmp/test_dolt_tests_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests.db"
 rm -f "$DB"
 
 run_test "fresh_select_empty" \
@@ -292,7 +292,7 @@ run_test "drop_materialized_table" \
 0" "$DB"
 
 rm -f "$DB" "$CONTROL_FILE"
-DB=/tmp/test_dolt_tests_zero_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_zero.db"
 rm -f "$DB"
 
 run_test "zero_row_write_stays_lazy" \
@@ -303,7 +303,7 @@ run_test "zero_row_write_stays_lazy" \
 0" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_txn_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_txn.db"
 rm -f "$DB"
 
 run_test "rollback_undoes_materialization" \
@@ -316,7 +316,7 @@ run_test "rollback_undoes_materialization" \
 0" "$DB"
 
 TXN_DB="$DB"
-DB=/tmp/test_dolt_tests_fail_begin_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_fail_begin.db"
 rm -f "$DB"
 
 run_test "failed_insert_inside_begin_leaves_nothing" \
@@ -380,7 +380,7 @@ run_test_error_match "runner_without_tests_errors" \
   "could not find tests for argument: *" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_schema_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_schema.db"
 rm -f "$DB"
 
 run_test "hand_created_exact_schema" \
@@ -402,7 +402,7 @@ run_test "hand_created_exact_schema" \
   "hand|PASS" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_bad_schema_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_bad_schema.db"
 rm -f "$DB"
 
 run_test_error_match "hand_created_wrong_check_rejected" \
@@ -422,7 +422,7 @@ run_test_error_match "hand_created_wrong_check_rejected" \
   "wrong expressions" "$DB"
 
 rm -f "$DB"
-DB=/tmp/test_dolt_tests_branch_$$.db
+DB="$DLTEST_TMPDIR/test_dolt_tests_branch.db"
 rm -f "$DB"
 
 run_test "branch_isolation" \
@@ -449,6 +449,57 @@ run_test "merge_tests" \
 1
 base,feature" "$DB"
 
+# Issue #6348: SQLITE_TEXT comparisons when expected value looks boolean.
+run_test "text_boolean_assertions" \
+  "INSERT INTO dolt_tests VALUES
+     ('b_txt_true','tbool','SELECT ''true''','expected_single_value','==','true'),
+     ('b_txt_t','tbool','SELECT ''t''','expected_single_value','==','t'),
+     ('b_txt_false','tbool','SELECT ''false''','expected_single_value','==','false'),
+     ('b_txt_1','tbool','SELECT ''1''','expected_single_value','==','true'),
+     ('b_txt_0','tbool','SELECT ''0''','expected_single_value','==','false'),
+     ('b_txt_hello_eq_f','tbool','SELECT ''hello''','expected_single_value','==','f'),
+     ('b_txt_hello_ne_f','tbool','SELECT ''hello''','expected_single_value','!=','f'),
+     ('b_txt_hello_gt_f','tbool','SELECT ''hello''','expected_single_value','>','f');
+   SELECT test_name, status, message FROM dolt_test_run('tbool') ORDER BY test_name;" \
+  "b_txt_0|PASS|
+b_txt_1|PASS|
+b_txt_false|PASS|
+b_txt_hello_eq_f|FAIL|Assertion failed: expected_single_value equal to f, got hello
+b_txt_hello_gt_f|PASS|
+b_txt_hello_ne_f|PASS|
+b_txt_t|PASS|
+b_txt_true|PASS|" "$DB"
+
+rm -f "$DB"
+
+# Issue #6349: lazy dolt_tests honors INSERT OR ROLLBACK and INSERT OR FAIL.
+DB="$DLTEST_TMPDIR/test_dolt_tests_conflict_rb.db"
+rm -f "$DB"
+run_test "lazy_insert_or_rollback_rolls_back_txn" \
+  "BEGIN;
+   CREATE TABLE marker(x INT);
+   INSERT INTO marker VALUES(1);
+   INSERT OR ROLLBACK INTO dolt_tests VALUES
+     ('good',NULL,'SELECT 1','expected_rows','==','1'),
+     ('bad',NULL,'SELECT 1','bogus','==','1');
+   SELECT count(*) FROM sqlite_master WHERE name='marker';
+   SELECT count(*) FROM sqlite_master WHERE name='dolt_tests';" \
+  "Error near line 4: CHECK constraint failed: assertion_type_check
+0
+0" "$DB"
+rm -f "$DB"
+
+DB="$DLTEST_TMPDIR/test_dolt_tests_conflict_fail.db"
+rm -f "$DB"
+run_test "lazy_insert_or_fail_preserves_prior_rows" \
+  "BEGIN;
+   INSERT OR FAIL INTO dolt_tests VALUES
+     ('good',NULL,'SELECT 1','expected_rows','==','1'),
+     ('bad',NULL,'SELECT 1','bogus','==','1');
+   COMMIT;
+   SELECT test_name FROM dolt_tests;" \
+  "Error near line 2: CHECK constraint failed: assertion_type_check
+good" "$DB"
 rm -f "$DB"
 
 dltest_finish

@@ -20,6 +20,7 @@ const OFF_PR_WORKFLOWS = new Set([
   'nightly-macos.yml',
   'nightly-performance.yml',
   'nightly-scale.yml',
+  'nightly-sqlite-suites.yml',
   'nightly-stress.yml',
   'nuget-package-dev.yml',
   'nuget-package.yml',
@@ -35,10 +36,12 @@ const BENCHMARK_HARNESS = [
   /^test\/lib\/sysbench/,
   /^test\/benchmark/,
   /^test\/performance_/,
+  /^test\/performance-(?:hotspot|regression)-corpus\//,
   /^test\/vc_perf/,
   /^test\/lib\/vc_perf/,
   /^test\/release_performance/,
   /^test\/remote_perf/,
+  /^test\/speedtest1/,
 ];
 
 const ALSO_RUN_BY = [

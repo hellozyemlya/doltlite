@@ -280,6 +280,7 @@ OPT_FEATURE_FLAGS ?=
 # CFLAGS specific to the sqlite3 CLI shell app and its close cousins.
 #
 SHELL_OPT ?=
+DOLTLITE_CLI_FLAGS ?=
 #
 # TCL_CONFIG_SH must, for some of the build targets, refer to a valid
 # tclConfig.sh. That script will be used to populate most of the other
@@ -327,7 +328,10 @@ lint:
 	@bash $(TOP)/test/lint_suite_finish_exit.sh --selftest
 	@bash $(TOP)/test/lint_native_test_helpers.sh
 	@bash $(TOP)/test/lint_native_test_helpers.sh --selftest
+	@bash $(TOP)/test/lint_c_test_helpers.sh
+	@bash $(TOP)/test/lint_c_test_helpers.sh --selftest
 	@bash $(TOP)/test/doltlite_test_harness_test.sh
+	@bash $(TOP)/test/remotesrv_test_harness_test.sh
 	@bash $(TOP)/test/lint_no_raw_os_fileio.sh $(TOP)/src
 	@bash $(TOP)/test/lint_ref_writers.sh $(TOP)
 	@bash $(TOP)/test/lint_ref_writers.sh --selftest
@@ -773,18 +777,31 @@ SRC += \
   $(TOP)/src/prolly_three_way_merge.c \
   $(TOP)/src/prolly_three_way_merge.h \
   $(TOP)/src/prolly_btree.c \
+  $(TOP)/src/prolly_btree_open.c \
+  $(TOP)/src/prolly_btree_check.c \
   $(TOP)/src/prolly_btree_catalog.c \
+  $(TOP)/src/prolly_btree_catalog_serialize.c \
+  $(TOP)/src/prolly_btree_catalog_stage.c \
   $(TOP)/src/prolly_btree_cursor.c \
   $(TOP)/src/prolly_btree_cursor_seek.c \
   $(TOP)/src/prolly_btree_cursor_payload.c \
   $(TOP)/src/prolly_btree_cursor_count.c \
+  $(TOP)/src/prolly_btree_scan.c \
   $(TOP)/src/prolly_btree_mutation.c \
+  $(TOP)/src/prolly_btree_row.c \
   $(TOP)/src/prolly_btree_orig.c \
   $(TOP)/src/prolly_btree_state.c \
+  $(TOP)/src/prolly_btree_session.c \
   $(TOP)/src/prolly_btree_txn.c \
+  $(TOP)/src/prolly_btree_savepoint.c \
+  $(TOP)/src/prolly_btree_txn_coord.c \
+  $(TOP)/src/prolly_btree_bridge.h \
   $(TOP)/src/prolly_btree_int.h \
   $(TOP)/src/pager_shim.c \
   $(TOP)/src/pager_shim.h \
+  $(TOP)/src/doltlite_backup.c \
+  $(TOP)/src/doltlite_stmt_cache.c \
+  $(TOP)/src/doltlite_stmt_cache.h \
   $(TOP)/src/sortkey.c \
   $(TOP)/src/sortkey.h
 
@@ -1118,8 +1135,7 @@ FUZZCHECK_OPT += \
   -DSQLITE_STRICT_SUBTYPE=1 \
   -DSQLITE_STATIC_RANDOMJSON
 
-FUZZCHECK_SRC = sqlite3.c \
-   $(TOP)/test/fuzzcheck.c \
+FUZZCHECK_HARNESS = $(TOP)/test/fuzzcheck.c \
    $(TOP)/test/ossfuzz.c \
    $(TOP)/test/fuzzinvariants.c \
    $(TOP)/ext/recover/dbdata.c \
@@ -1138,6 +1154,8 @@ FUZZCHECK_SRC = sqlite3.c \
    $(TOP)/ext/misc/sha1.c \
    $(TOP)/ext/misc/stmtrand.c \
    $(TOP)/ext/misc/strdup.c
+
+FUZZCHECK_SRC = sqlite3.c $(FUZZCHECK_HARNESS)
 
 FUZZCHECK_DEP = sqlite3.h
 DBFUZZ_OPT =
@@ -1318,7 +1336,8 @@ sqlite3ext.h: .target_source
 #     opcodes.o
 #
 DEPS_OBJ_COMMON = $(MAKE_SANITY_CHECK) $(HDR) \
-  $(TOP)/src/doltlite_internal.h $(TOP)/src/prolly_btree_int.h
+  $(TOP)/src/doltlite_internal.h $(TOP)/src/prolly_btree_bridge.h \
+  $(TOP)/src/prolly_btree_int.h
 parse.o:	parse.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c parse.c
 
@@ -1436,6 +1455,12 @@ prolly_cache.o:	$(TOP)/src/prolly_cache.c $(DEPS_OBJ_COMMON)
 chunk_store.o:	$(TOP)/src/chunk_store.c $(TOP)/src/chunk_store_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_store.c
 
+chunk_store_io.o:	$(TOP)/src/chunk_store_io.c $(TOP)/src/chunk_store_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_store_io.c
+
+chunk_store_copy.o:	$(TOP)/src/chunk_store_copy.c $(TOP)/src/chunk_store_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/chunk_store_copy.c
+
 chunk_store_lock.o:	$(TOP)/src/chunk_store_lock.c $(TOP)/src/chunk_store_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/chunk_store_lock.c
 
@@ -1493,8 +1518,20 @@ prolly_three_way_merge.o:	$(TOP)/src/prolly_three_way_merge.c $(DEPS_OBJ_COMMON)
 prolly_btree.o:	$(TOP)/src/prolly_btree.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree.c
 
+prolly_btree_open.o:	$(TOP)/src/prolly_btree_open.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_open.c
+
+prolly_btree_check.o:	$(TOP)/src/prolly_btree_check.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_check.c
+
 prolly_btree_catalog.o:	$(TOP)/src/prolly_btree_catalog.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog.c
+
+prolly_btree_catalog_serialize.o:	$(TOP)/src/prolly_btree_catalog_serialize.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog_serialize.c
+
+prolly_btree_catalog_stage.o:	$(TOP)/src/prolly_btree_catalog_stage.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_catalog_stage.c
 
 prolly_btree_cursor.o:	$(TOP)/src/prolly_btree_cursor.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor.c
@@ -1505,6 +1542,9 @@ prolly_btree_cursor_seek.o:	$(TOP)/src/prolly_btree_cursor_seek.c $(TOP)/src/pro
 prolly_btree_cursor_count.o:$(TOP)/src/prolly_btree_cursor_count.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor_count.c
 
+prolly_btree_scan.o:	$(TOP)/src/prolly_btree_scan.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_scan.c
+
 prolly_btree_cursor_payload.o:	$(TOP)/src/prolly_btree_cursor_payload.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_cursor_payload.c
 
@@ -1512,20 +1552,35 @@ prolly_btree_cursor_payload.o:	$(TOP)/src/prolly_btree_cursor_payload.c $(TOP)/s
 prolly_btree_mutation.o:	$(TOP)/src/prolly_btree_mutation.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_mutation.c
 
+prolly_btree_row.o:	$(TOP)/src/prolly_btree_row.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_row.c
+
 prolly_btree_orig.o:	$(TOP)/src/prolly_btree_orig.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_orig.c
 
 prolly_btree_state.o:	$(TOP)/src/prolly_btree_state.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_state.c
 
+prolly_btree_session.o:	$(TOP)/src/prolly_btree_session.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_session.c
+
 prolly_btree_txn.o:	$(TOP)/src/prolly_btree_txn.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_txn.c
+
+prolly_btree_savepoint.o:	$(TOP)/src/prolly_btree_savepoint.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_savepoint.c
+
+prolly_btree_txn_coord.o:	$(TOP)/src/prolly_btree_txn_coord.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/prolly_btree_txn_coord.c
 
 doltlite_chunk_source.o:	$(TOP)/src/doltlite_chunk_source.c $(TOP)/src/prolly_btree_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_chunk_source.c
 
 pager_shim.o:	$(TOP)/src/pager_shim.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/pager_shim.c
+
+doltlite_backup.o:	$(TOP)/src/doltlite_backup.c $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_backup.c
 
 btree_orig.o:	$(TOP)/src/btree_orig.c $(TOP)/src/btree_orig_prefix.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/btree_orig.c
@@ -1548,95 +1603,119 @@ btree_orig_api.o:	$(TOP)/src/btree_orig_api.c $(TOP)/src/btree_orig_api.h $(TOP)
 sortkey.o:	$(TOP)/src/sortkey.c $(TOP)/src/sortkey.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/sortkey.c
 
-doltlite.o:	$(TOP)/src/doltlite.c $(DEPS_OBJ_COMMON)
+doltlite.o:	$(TOP)/src/doltlite.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite.c
 
-doltlite_core.o:	$(TOP)/src/doltlite_core.c $(DEPS_OBJ_COMMON)
+doltlite_stmt_cache.o:	$(TOP)/src/doltlite_stmt_cache.c $(TOP)/src/doltlite_stmt_cache.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_stmt_cache.c
+
+doltlite_core.o:	$(TOP)/src/doltlite_core.c $(TOP)/src/doltlite_test_hooks.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_core.c
 
-doltlite_cmd.o:	$(TOP)/src/doltlite_cmd.c $(DEPS_OBJ_COMMON)
+doltlite_cmd.o:	$(TOP)/src/doltlite_cmd.c $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_cmd.c
 
-doltlite_add.o:	$(TOP)/src/doltlite_add.c $(DEPS_OBJ_COMMON)
+doltlite_add.o:	$(TOP)/src/doltlite_add.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_add.c
 
-doltlite_clean.o:	$(TOP)/src/doltlite_clean.c $(DEPS_OBJ_COMMON)
+doltlite_clean.o:	$(TOP)/src/doltlite_clean.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_clean.c
 
-doltlite_commit_cmd.o:	$(TOP)/src/doltlite_commit_cmd.c $(DEPS_OBJ_COMMON)
+doltlite_commit_cmd.o:	$(TOP)/src/doltlite_commit_cmd.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_add_int.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit_cmd.c
 
-doltlite_reset.o:	$(TOP)/src/doltlite_reset.c $(DEPS_OBJ_COMMON)
+doltlite_reset.o:	$(TOP)/src/doltlite_reset.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_reset.c
 
-doltlite_merge_cmd.o:	$(TOP)/src/doltlite_merge_cmd.c $(DEPS_OBJ_COMMON)
+doltlite_merge_cmd.o:	$(TOP)/src/doltlite_merge_cmd.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_test_hooks.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_cmd.c
 
-doltlite_cherry_pick.o:	$(TOP)/src/doltlite_cherry_pick.c $(DEPS_OBJ_COMMON)
+doltlite_merge_working.o:	$(TOP)/src/doltlite_merge_working.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_working.c
+
+doltlite_cherry_pick.o:	$(TOP)/src/doltlite_cherry_pick.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_cherry_pick.c
 
-doltlite_revert.o:	$(TOP)/src/doltlite_revert.c $(DEPS_OBJ_COMMON)
+doltlite_revert.o:	$(TOP)/src/doltlite_revert.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_revert.c
 
-doltlite_rebase.o:	$(TOP)/src/doltlite_rebase.c $(DEPS_OBJ_COMMON)
+doltlite_rebase_plan.o:	$(TOP)/src/doltlite_rebase_plan.c $(TOP)/src/doltlite_rebase_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase_plan.c
+
+doltlite_rebase_replay.o:	$(TOP)/src/doltlite_rebase_replay.c $(TOP)/src/doltlite_rebase_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase_replay.c
+
+doltlite_rebase.o:	$(TOP)/src/doltlite_rebase.c $(TOP)/src/doltlite_rebase_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_checkout_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_rebase.c
 
-doltlite_config.o:	$(TOP)/src/doltlite_config.c $(DEPS_OBJ_COMMON)
+doltlite_config.o:	$(TOP)/src/doltlite_config.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_config.c
 
 doltlite_commit.o:	$(TOP)/src/doltlite_commit.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit.c
 
-doltlite_log.o:	$(TOP)/src/doltlite_log.c $(DEPS_OBJ_COMMON)
+doltlite_log.o:	$(TOP)/src/doltlite_log.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_log.c
 
-doltlite_commit_ancestors.o:	$(TOP)/src/doltlite_commit_ancestors.c $(DEPS_OBJ_COMMON)
+doltlite_commit_ancestors.o:	$(TOP)/src/doltlite_commit_ancestors.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_commit_ancestors.c
 
-doltlite_status.o:	$(TOP)/src/doltlite_status.c $(DEPS_OBJ_COMMON)
+doltlite_status.o:	$(TOP)/src/doltlite_status.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_status.c
 
 doltlite_ref.o:	$(TOP)/src/doltlite_ref.c \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ref.c
 
-doltlite_diff.o:	$(TOP)/src/doltlite_diff.c $(DEPS_OBJ_COMMON)
+doltlite_diff.o:	$(TOP)/src/doltlite_diff.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff.c
 
-doltlite_branch.o:	$(TOP)/src/doltlite_branch.c $(TOP)/src/doltlite_branch_int.h $(DEPS_OBJ_COMMON)
+doltlite_branch.o:	$(TOP)/src/doltlite_branch.c $(TOP)/src/doltlite_branch_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_branch.c
 
 doltlite_branches.o:	$(TOP)/src/doltlite_branches.c $(TOP)/src/doltlite_branch_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_branches.c
 
-doltlite_checkout.o:	$(TOP)/src/doltlite_checkout.c $(TOP)/src/doltlite_branch_int.h $(DEPS_OBJ_COMMON)
+doltlite_checkout.o:	$(TOP)/src/doltlite_checkout.c $(TOP)/src/doltlite_branch_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_add_int.h $(TOP)/src/doltlite_checkout_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_checkout.c
 
-doltlite_checkout_dot.o:	$(TOP)/src/doltlite_checkout_dot.c $(DEPS_OBJ_COMMON)
+doltlite_checkout_dot.o:	$(TOP)/src/doltlite_checkout_dot.c $(TOP)/src/doltlite_checkout_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_checkout_dot.c
 
-doltlite_tag.o:	$(TOP)/src/doltlite_tag.c $(DEPS_OBJ_COMMON)
+doltlite_tag.o:	$(TOP)/src/doltlite_tag.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_tag.c
 
-doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(DEPS_OBJ_COMMON)
+doltlite_ancestor.o:	$(TOP)/src/doltlite_ancestor.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ancestor.c
 
-doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_conflicts.o:	$(TOP)/src/doltlite_conflicts.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts.c
+
+doltlite_conflicts_table.o:	$(TOP)/src/doltlite_conflicts_table.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_vtab_util.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts_table.c
+
+doltlite_conflicts_resolve.o:	$(TOP)/src/doltlite_conflicts_resolve.c $(TOP)/src/doltlite_conflicts_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_conflicts_resolve.c
 
 doltlite_framed.o:	$(TOP)/src/doltlite_framed.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_framed.c
 
-doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(DEPS_OBJ_COMMON)
+doltlite_vtab_util.o:	$(TOP)/src/doltlite_vtab_util.c $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vtab_util.c
+
+doltlite_gc.o:	$(TOP)/src/doltlite_gc.c $(TOP)/src/doltlite_gc_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_gc.c
+
+doltlite_vacuum_into.o:	$(TOP)/src/doltlite_vacuum_into.c $(TOP)/src/doltlite_gc_int.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_vacuum_into.c
 
 doltlite_chunk_walk.o:	$(TOP)/src/doltlite_chunk_walk.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_chunk_walk.c
 
-doltlite_diff_table.o:	$(TOP)/src/doltlite_diff_table.c $(DEPS_OBJ_COMMON)
+doltlite_diff_table.o:	$(TOP)/src/doltlite_diff_table.c $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff_table.c
 
-doltlite_workspace.o:	$(TOP)/src/doltlite_workspace.c $(DEPS_OBJ_COMMON)
+doltlite_workspace.o:	$(TOP)/src/doltlite_workspace.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_add_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_workspace.c
 
 doltlite_history.o:	$(TOP)/src/doltlite_history.c $(DEPS_OBJ_COMMON)
@@ -1645,26 +1724,41 @@ doltlite_history.o:	$(TOP)/src/doltlite_history.c $(DEPS_OBJ_COMMON)
 doltlite_at.o:	$(TOP)/src/doltlite_at.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_at.c
 
-doltlite_blame.o:	$(TOP)/src/doltlite_blame.c $(DEPS_OBJ_COMMON)
+doltlite_blame.o:	$(TOP)/src/doltlite_blame.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_blame.c
 
-doltlite_schema_diff.o:	$(TOP)/src/doltlite_schema_diff.c $(DEPS_OBJ_COMMON)
+doltlite_schema_diff.o:	$(TOP)/src/doltlite_schema_diff.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_schema_diff.c
 
-doltlite_merge_status.o:	$(TOP)/src/doltlite_merge_status.c $(DEPS_OBJ_COMMON)
+doltlite_merge_status.o:	$(TOP)/src/doltlite_merge_status.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_status.c
 
-doltlite_dump.o: $(TOP)/src/doltlite_dump.c $(DEPS_OBJ_COMMON)
+doltlite_dump.o: $(TOP)/src/doltlite_dump.c $(TOP)/src/doltlite_export_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_dump.c
 
-doltlite_patch.o:	$(TOP)/src/doltlite_patch.c $(DEPS_OBJ_COMMON)
+doltlite_patch_schema.o:	$(TOP)/src/doltlite_patch_schema.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_patch_schema.c
+
+doltlite_patch.o:	$(TOP)/src/doltlite_patch.c $(TOP)/src/doltlite_patch_int.h $(TOP)/src/doltlite_export_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_patch.c
 
-doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(DEPS_OBJ_COMMON)
+doltlite_schemas.o:	$(TOP)/src/doltlite_schemas.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_schemas.c
 
-doltlite_diff_stat.o:	$(TOP)/src/doltlite_diff_stat.c $(DEPS_OBJ_COMMON)
+doltlite_diff_stat.o:	$(TOP)/src/doltlite_diff_stat.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_diff_vtab.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_diff_stat.c
+
+doltlite_json.o:	$(TOP)/src/doltlite_json.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json.c
+
+doltlite_json_emit.o:	$(TOP)/src/doltlite_json_emit.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_emit.c
+
+doltlite_json_diff.o:	$(TOP)/src/doltlite_json_diff.c $(TOP)/src/doltlite_json.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_vtab_util.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_diff.c
+
+doltlite_json_merge.o:	$(TOP)/src/doltlite_json_merge.c $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_json_merge.c
 
 doltlite_dbpage.o:	$(TOP)/src/doltlite_dbpage.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_dbpage.c
@@ -1675,87 +1769,108 @@ doltlite_record.o:	$(TOP)/src/doltlite_record.c $(DEPS_OBJ_COMMON)
 doltlite_ignore.o:	$(TOP)/src/doltlite_ignore.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_ignore.c
 
-doltlite_docs.o:	$(TOP)/src/doltlite_docs.c $(DEPS_OBJ_COMMON)
+doltlite_docs.o:	$(TOP)/src/doltlite_docs.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_docs.c
 
-doltlite_nonlocal.o:	$(TOP)/src/doltlite_nonlocal.c $(DEPS_OBJ_COMMON)
+doltlite_nonlocal.o:	$(TOP)/src/doltlite_nonlocal.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_nonlocal.c
 
-doltlite_engine_stats.o:	$(TOP)/src/doltlite_engine_stats.c $(DEPS_OBJ_COMMON)
+doltlite_engine_stats.o:	$(TOP)/src/doltlite_engine_stats.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_engine_stats.c
 
-doltlite_tests.o:	$(TOP)/src/doltlite_tests.c $(DEPS_OBJ_COMMON)
+doltlite_tests.o:	$(TOP)/src/doltlite_tests.c $(TOP)/src/doltlite_register.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_tests.c
 
-doltlite_hashof.o:	$(TOP)/src/doltlite_hashof.c $(DEPS_OBJ_COMMON)
+doltlite_hashof.o:	$(TOP)/src/doltlite_hashof.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_hashof.c
 
-doltlite_constraint_violations.o:	$(TOP)/src/doltlite_constraint_violations.c $(DEPS_OBJ_COMMON)
+doltlite_constraint_violations.o:	$(TOP)/src/doltlite_constraint_violations.c $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_constraint_violations.c
 
-doltlite_verify_constraints.o:	$(TOP)/src/doltlite_verify_constraints.c $(DEPS_OBJ_COMMON)
+doltlite_verify_constraints.o:	$(TOP)/src/doltlite_verify_constraints.c $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_verify_constraints.c
 
-doltlite_merge_constraints.o:	$(TOP)/src/doltlite_merge_constraints.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints.o:	$(TOP)/src/doltlite_merge_constraints.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints.c
 
-doltlite_merge_constraints_unique.o:	$(TOP)/src/doltlite_merge_constraints_unique.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints_unique.o:	$(TOP)/src/doltlite_merge_constraints_unique.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_unique.c
 
-doltlite_merge_constraints_check.o:	$(TOP)/src/doltlite_merge_constraints_check.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints_check.o:	$(TOP)/src/doltlite_merge_constraints_check.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_check.c
 
-doltlite_merge_constraints_fk.o:	$(TOP)/src/doltlite_merge_constraints_fk.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_constraints_fk.o:	$(TOP)/src/doltlite_merge_constraints_fk.c $(TOP)/src/doltlite_merge_constraints_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_fk.c
 
-doltlite_merge_constraints_notnull.o:	$(TOP)/src/doltlite_merge_constraints_notnull.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_notnull.c
-
-doltlite_merge_constraints_strict.o:	$(TOP)/src/doltlite_merge_constraints_strict.c $(TOP)/src/doltlite_merge_constraints_int.h $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_constraints_strict.c
-
-doltlite_merge.o:	$(TOP)/src/doltlite_merge.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge.o:	$(TOP)/src/doltlite_merge.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge.c
 
-doltlite_merge_pass1.o:	$(TOP)/src/doltlite_merge_pass1.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_pass1.o:	$(TOP)/src/doltlite_merge_pass1.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_pass1.c
 
-doltlite_merge_pass2.o:	$(TOP)/src/doltlite_merge_pass2.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_pass2.o:	$(TOP)/src/doltlite_merge_pass2.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_pass2.c
-doltlite_merge_predetect.o:	$(TOP)/src/doltlite_merge_predetect.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_predetect.o:	$(TOP)/src/doltlite_merge_predetect.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_predetect.c
 
-doltlite_merge_rebuild.o:	$(TOP)/src/doltlite_merge_rebuild.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_rebuild.o:	$(TOP)/src/doltlite_merge_rebuild.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rebuild.c
 
-doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_rows.o:	$(TOP)/src/doltlite_merge_rows.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(TOP)/src/doltlite_json.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_rows.c
 
-doltlite_merge_vbase.o:	$(TOP)/src/doltlite_merge_vbase.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_vbase.o:	$(TOP)/src/doltlite_merge_vbase.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_vbase.c
 
-doltlite_merge_index_key.o:	$(TOP)/src/doltlite_merge_index_key.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_index_key.o:	$(TOP)/src/doltlite_merge_index_key.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_index_key.c
 
-doltlite_merge_generated.o:	$(TOP)/src/doltlite_merge_generated.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_generated.o:	$(TOP)/src/doltlite_merge_generated.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_generated.c
 
-doltlite_merge_schema.o:	$(TOP)/src/doltlite_merge_schema.c $(TOP)/src/doltlite_merge_int.h $(DEPS_OBJ_COMMON)
+doltlite_merge_schema.o:	$(TOP)/src/doltlite_merge_schema.c $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_schema.c
 
-doltlite_remote.o:	$(TOP)/src/doltlite_remote.c $(DEPS_OBJ_COMMON)
+doltlite_merge_ddl_parse.o:	$(TOP)/src/doltlite_merge_ddl_parse.c $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_ddl_parse.c
+
+doltlite_merge_ddl_compose.o:	$(TOP)/src/doltlite_merge_ddl_compose.c $(TOP)/src/doltlite_merge_ddl_int.h $(TOP)/src/doltlite_merge_int.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_merge_ddl_compose.c
+
+doltlite_remote.o:	$(TOP)/src/doltlite_remote.c $(TOP)/src/doltlite_remote_int.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote.c
 
-doltlite_remote_sql.o:	$(TOP)/src/doltlite_remote_sql.c $(DEPS_OBJ_COMMON)
+doltlite_remote_ops.o:	$(TOP)/src/doltlite_remote_ops.c $(TOP)/src/doltlite_remote_int.h $(TOP)/src/doltlite_test_hooks.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_ops.c
+
+doltlite_remote_sql.o:	$(TOP)/src/doltlite_remote_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_register.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_sql.c
 
+doltlite_remote_sync_sql.o:	$(TOP)/src/doltlite_remote_sync_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_cmd.h $(TOP)/src/doltlite_merge_api.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remote_sync_sql.c
+
+doltlite_creds_sql.o:	$(TOP)/src/doltlite_creds_sql.c $(TOP)/src/doltlite_remote_sql_int.h $(TOP)/src/doltlite_cmd.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_creds_sql.c
+
+doltlite_http_wire.o:	$(TOP)/src/doltlite_http_wire.c \
+		$(TOP)/src/doltlite_http_wire.h \
+		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_wire.c
+
 doltlite_http_remote.o:	$(TOP)/src/doltlite_http_remote.c \
+		$(TOP)/src/doltlite_http_wire.h \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_http_remote.c
 
 doltlite_remotesrv.o:	$(TOP)/src/doltlite_remotesrv.c \
+		$(TOP)/src/doltlite_remotesrv_int.h \
 		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remotesrv.c
+
+doltlite_remotesrv_http.o:	$(TOP)/src/doltlite_remotesrv_http.c \
+		$(TOP)/src/doltlite_remotesrv_int.h \
+		$(TOP)/src/doltlite_parse.h $(DEPS_OBJ_COMMON)
+	$(T.cc.sqlite) -c $(TOP)/src/doltlite_remotesrv_http.c
 
 build.o:	$(TOP)/src/build.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/build.c
@@ -1912,7 +2027,7 @@ doltlite_engine.c:	sqlite3.c
 		--doltlite-external-remotes $(EXTRA_SRC)
 
 libdoltlite.single.o:	sqlite3.h doltlite_engine.c
-	$(T.cc.sqlite) -DDOLTLITE_BLAKE3_SIMD_OBJECTS -c doltlite_engine.c -o $@
+	$(T.cc.sqlite) $(DOLTLITE_ALIGN_FLAGS) -DDOLTLITE_BLAKE3_SIMD_OBJECTS -c doltlite_engine.c -o $@
 
 table.o:	$(TOP)/src/table.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/table.c
@@ -1945,7 +2060,7 @@ vacuum.o:	$(TOP)/src/vacuum.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/vacuum.c
 
 vdbe.o:	$(TOP)/src/vdbe.c $(DEPS_OBJ_COMMON)
-	$(T.cc.sqlite) -c $(TOP)/src/vdbe.c
+	$(T.cc.sqlite) $(DOLTLITE_ALIGN_FLAGS) -c $(TOP)/src/vdbe.c
 
 vdbeapi.o:	$(TOP)/src/vdbeapi.c $(DEPS_OBJ_COMMON)
 	$(T.cc.sqlite) -c $(TOP)/src/vdbeapi.c
@@ -2767,12 +2882,18 @@ THREADTEST3_SRC = $(TOP)/test/threadtest3.c    \
                   $(TOP)/test/tt3_index.c      \
                   $(TOP)/test/tt3_vacuum.c      \
                   $(TOP)/test/tt3_stress.c      \
-                  $(TOP)/test/tt3_lookaside1.c
+                  $(TOP)/test/tt3_lookaside1.c  \
+                  $(TOP)/test/tt3_shared.c
 
 threadtest3$(T.exe): sqlite3.o $(THREADTEST3_SRC)
 	$(T.link) $(TOP)/test/threadtest3.c $(TOP)/src/test_multiplex.c sqlite3.o \
 		-o $@ $(LDFLAGS.libsqlite3)
 xbin: threadtest3$(T.exe)
+
+threadtest3-doltlite$(T.exe): sqlite3.o $(THREADTEST3_SRC) $(TOP)/src/test_multiplex.c
+	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test \
+		$(TOP)/test/threadtest3.c $(TOP)/src/test_multiplex.c sqlite3.o \
+		-o $@ $(LDFLAGS.libsqlite3)
 
 threadtest: threadtest3$(T.exe)
 	./threadtest3$(T.exe)
@@ -2834,7 +2955,7 @@ shell_renamed.c: shell.c
 doltlite$(T.exe):	shell_renamed.c $(TOP)/src/shell_wrapper.c $(LIBOBJS0)
 	$(T.link) -o $@ \
 		shell_renamed.c $(TOP)/src/shell_wrapper.c $(LIBOBJS0) \
-		$(CFLAGS.readline) $(SHELL_OPT) \
+		$(CFLAGS.readline) $(SHELL_OPT) $(DOLTLITE_CLI_FLAGS) \
 		$(LDFLAGS.libsqlite3) $(LDFLAGS.readline)
 
 # Doltlite crash-test shell: same CLI surface as doltlite, but linked
@@ -2858,9 +2979,18 @@ crash_recovery_test_sqlite_test$(T.exe): $(T.tcl.env.sh) has_tclsh85 $(TOP)/test
 		-L/usr/local/lib -L/opt/homebrew/lib \
 		-lz -lpthread -lm
 
-# These C probes link directly against libdoltlite.a.
+# These C probes link directly against libdoltlite.a (or $(LIBOBJS0) for
+# prolly-internal tests that reference unreferenced archive symbols).
+DOLTLITE_C_TEST_HDRS = \
+	$(TOP)/test/lib/test_tmpdir.h \
+	$(TOP)/test/lib/temp_db_dir.h \
+	$(TOP)/test/lib/c_test_common.h \
+	$(TOP)/test/lib/c_test_sql.h \
+	$(TOP)/test/lib/c_test_retry.h
+
 DOLTLITE_C_TESTS = \
 	ancestor_test$(T.exe) \
+	sqlite_embed_api_test$(T.exe) \
 	sql_transaction_test$(T.exe) \
 	cross_branch_test$(T.exe) \
 	concurrent_write_test$(T.exe) \
@@ -2889,6 +3019,7 @@ DOLTLITE_C_TESTS = \
 	prolly_node_search_test$(T.exe) \
 	prolly_mutmap_order_test$(T.exe) \
 	prolly_btree_saveposition_test$(T.exe) \
+	prolly_btree_scan_test$(T.exe) \
 	scoped_refs_push_test$(T.exe) \
 	remote_chunk_integrity_test$(T.exe) \
 	remote_partial_push_test$(T.exe) \
@@ -2922,297 +3053,62 @@ DOLTLITE_C_TESTS = \
 	crash_recovery_test$(T.exe) \
 	concurrent_branch_test$(T.exe) \
 	concurrent_refs_merge_test$(T.exe) \
+	doltlite_stmt_cache_test$(T.exe) \
 	vc_model_stress_test$(T.exe)
 
-vc_model_stress_test$(T.exe): $(TOP)/test/vc_model_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_model_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+$(DOLTLITE_C_TESTS) doltlite_regression_test_c$(T.exe): $(DOLTLITE_C_TEST_HDRS)
 
-serialize_pending_test$(T.exe): $(TOP)/test/serialize_pending_test.c $(TOP)/test/lib/temp_db_dir.h libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/serialize_pending_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+# Tests that include internal SQLite/DoltLite headers (sqliteInt.h, prolly_*.h,
+# doltlite_commit.h) need -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H.
+# Most link the static archive libdoltlite$(T.lib) for exported entry points;
+# the LIBOBJS0 subset links the object list directly because it references
+# internal prolly_* symbols that a static-archive link may otherwise drop.
+DOLTLITE_C_TEST_PROLLY_CFLAGS = -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H
 
-ancestor_test$(T.exe): $(TOP)/test/ancestor_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/ancestor_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+DOLTLITE_C_TESTS_INTERNAL_ARCHIVE = \
+	commit_deserialize_test$(T.exe) \
+	prolly_cache_budget_test$(T.exe) \
+	prolly_hashset_test$(T.exe) \
+	prolly_chunker_boundary_test$(T.exe) \
+	prolly_node_search_test$(T.exe) \
+	prolly_mutmap_order_test$(T.exe) \
+	prolly_btree_saveposition_test$(T.exe) \
+	prolly_btree_scan_test$(T.exe) \
+	scoped_refs_push_test$(T.exe) \
+	remote_chunk_integrity_test$(T.exe) \
+	dump_test$(T.exe) \
+	chunk_source_test$(T.exe)
 
-authorizer_internal_sql_test$(T.exe): $(TOP)/test/authorizer_internal_sql_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/authorizer_internal_sql_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+DOLTLITE_C_TESTS_INTERNAL_OBJS = \
+	three_way_diff_test$(T.exe) \
+	three_way_merge_fast_test$(T.exe)
 
-vc_result_code_test$(T.exe): $(TOP)/test/vc_result_code_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_result_code_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+# remote_partial_push_test also includes helper headers relative to $(TOP)/test.
+DOLTLITE_C_TESTS_CUSTOM = \
+	remote_partial_push_test$(T.exe)
 
-vc_commit_hook_test$(T.exe): $(TOP)/test/vc_commit_hook_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_commit_hook_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+DOLTLITE_C_TESTS_STD = $(filter-out \
+	$(DOLTLITE_C_TESTS_INTERNAL_ARCHIVE) \
+	$(DOLTLITE_C_TESTS_INTERNAL_OBJS) \
+	$(DOLTLITE_C_TESTS_CUSTOM), \
+	$(DOLTLITE_C_TESTS))
 
-integrity_check_counts_test$(T.exe): $(TOP)/test/integrity_check_counts_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/integrity_check_counts_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+# $(call DOLTLITE_C_TEST_RULE,<stem>,<extra-cflags>,<link-deps>)
+define DOLTLITE_C_TEST_RULE
+$(1)$$(T.exe): $$(TOP)/test/$(1).c $(3)
+	$$(T.link) -I. -I$$(TOP)/src$(if $(2), $(2)) -o $$@ $$(TOP)/test/$(1).c \
+		$(3) -lz -lpthread -lm
+endef
 
-count_range_override_test$(T.exe): $(TOP)/test/count_range_override_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/count_range_override_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-vc_cas_swallow_test$(T.exe): $(TOP)/test/vc_cas_swallow_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_cas_swallow_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remote_push_lock_busy_test$(T.exe): $(TOP)/test/remote_push_lock_busy_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/remote_push_lock_busy_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-fetch_tracking_order_test$(T.exe): $(TOP)/test/fetch_tracking_order_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/fetch_tracking_order_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-creds_connection_test$(T.exe): $(TOP)/test/creds_connection_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/creds_connection_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-http_transfer_test$(T.exe): $(TOP)/test/http_transfer_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/http_transfer_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-http_conn_lost_test$(T.exe): $(TOP)/test/http_conn_lost_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/http_conn_lost_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-file_remote_read_lock_test$(T.exe): $(TOP)/test/file_remote_read_lock_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/file_remote_read_lock_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-fetch_download_lock_test$(T.exe): $(TOP)/test/fetch_download_lock_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/fetch_download_lock_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-push_tracking_precondition_test$(T.exe): $(TOP)/test/push_tracking_precondition_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/push_tracking_precondition_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-record_info_stack_test$(T.exe): $(TOP)/test/record_info_stack_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/record_info_stack_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-sortkey_test$(T.exe): $(TOP)/test/sortkey_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/sortkey_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-readonly_reader_writer_test$(T.exe): $(TOP)/test/readonly_reader_writer_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/readonly_reader_writer_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-clone_error_code_test$(T.exe): $(TOP)/test/clone_error_code_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/clone_error_code_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-sql_transaction_test$(T.exe): $(TOP)/test/sql_transaction_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/sql_transaction_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-cross_branch_test$(T.exe): $(TOP)/test/cross_branch_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/cross_branch_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_write_test$(T.exe): $(TOP)/test/concurrent_write_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_write_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_commit_test$(T.exe): $(TOP)/test/concurrent_commit_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_commit_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_stress_test$(T.exe): $(TOP)/test/concurrent_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_txn_stress_test$(T.exe): $(TOP)/test/prolly_txn_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/prolly_txn_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-vc_concurrency_test$(T.exe): $(TOP)/test/vc_concurrency_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_concurrency_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-vc_ref_mutation_stress_test$(T.exe): $(TOP)/test/vc_ref_mutation_stress_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/vc_ref_mutation_stress_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_test$(T.exe): $(TOP)/test/multi_process_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_gc_test$(T.exe): $(TOP)/test/multi_process_gc_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_gc_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_merge_rebase_test$(T.exe): $(TOP)/test/multi_process_merge_rebase_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_merge_rebase_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-multi_process_peer_write_test$(T.exe): $(TOP)/test/multi_process_peer_write_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/multi_process_peer_write_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-sequence_reload_test$(T.exe): $(TOP)/test/sequence_reload_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/sequence_reload_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_store_fork_lock_test$(T.exe): $(TOP)/test/chunk_store_fork_lock_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/chunk_store_fork_lock_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_store_put_bounds_test$(T.exe): $(TOP)/test/chunk_store_put_bounds_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/chunk_store_put_bounds_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_store_read_batch_test$(T.exe): $(TOP)/test/chunk_store_read_batch_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/chunk_store_read_batch_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remotesrv_init_failure_test$(T.exe): $(TOP)/test/remotesrv_init_failure_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/remotesrv_init_failure_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# commit_deserialize_test includes doltlite_commit.h (which pulls sqliteInt.h),
-# so it needs the DoltLite defines; the deserializer is an exported entry point,
-# so it links the static archive.
-commit_deserialize_test$(T.exe): $(TOP)/test/commit_deserialize_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/commit_deserialize_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-invariant_test$(T.exe): $(TOP)/test/invariant_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/invariant_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-corruption_test$(T.exe): $(TOP)/test/corruption_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/corruption_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-gc_concurrent_test$(T.exe): $(TOP)/test/gc_concurrent_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/gc_concurrent_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-gc_tip_survival_test$(T.exe): $(TOP)/test/gc_tip_survival_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/gc_tip_survival_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-detached_head_test$(T.exe): $(TOP)/test/detached_head_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/detached_head_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prepared_stmt_reuse_test$(T.exe): $(TOP)/test/prepared_stmt_reuse_test.c $(TOP)/test/lib/temp_db_dir.h libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/prepared_stmt_reuse_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-catalog_serialize_determinism_test$(T.exe): $(TOP)/test/catalog_serialize_determinism_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/catalog_serialize_determinism_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# three_way_diff_test pokes prolly internals directly; needs sqliteInt.h
-# (-I. brings in sqlite_cfg.h, -I$(TOP)/src brings in sqliteInt.h and the
-# prolly_*.h headers) and the LIBOBJS0 objects (not the static archive, since
-# the test references prolly_* symbols that the linker may otherwise drop).
-three_way_diff_test$(T.exe): $(TOP)/test/three_way_diff_test.c $(LIBOBJS0)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/three_way_diff_test.c $(LIBOBJS0) \
-		-lz -lpthread -lm
-
-three_way_merge_fast_test$(T.exe): $(TOP)/test/three_way_merge_fast_test.c $(LIBOBJS0)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/three_way_merge_fast_test.c $(LIBOBJS0) \
-		-lz -lpthread -lm
-
-# prolly_hashset_test includes prolly_hashset.h (which pulls sqliteInt.h via
-# prolly_hash.h), so it needs the same defines as three_way_diff_test; the
-# hashset entry points are exported, so it links the static archive.
-prolly_hashset_test$(T.exe): $(TOP)/test/prolly_hashset_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_hashset_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_cache_budget_test$(T.exe): $(TOP)/test/prolly_cache_budget_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_cache_budget_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_chunker_boundary_test$(T.exe): $(TOP)/test/prolly_chunker_boundary_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_chunker_boundary_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_node_search_test$(T.exe): $(TOP)/test/prolly_node_search_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_node_search_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_mutmap_order_test$(T.exe): $(TOP)/test/prolly_mutmap_order_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_mutmap_order_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-prolly_btree_saveposition_test$(T.exe): $(TOP)/test/prolly_btree_saveposition_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/prolly_btree_saveposition_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# scoped_refs_push_test drives the push-scope validator directly; like the
-# other prolly-internal tests it needs the DoltLite defines and links the
-# static archive for the exported doltliteValidateScopedRefsUpdate entry point.
-scoped_refs_push_test$(T.exe): $(TOP)/test/scoped_refs_push_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/scoped_refs_push_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remote_chunk_integrity_test$(T.exe): $(TOP)/test/remote_chunk_integrity_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/remote_chunk_integrity_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-remote_partial_push_test$(T.exe): $(TOP)/test/remote_partial_push_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/remote_partial_push_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-dump_test$(T.exe): $(TOP)/test/dump_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/dump_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-chunk_source_test$(T.exe): $(TOP)/test/chunk_source_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -DDOLTLITE_PROLLY=1 -D_HAVE_SQLITE_CONFIG_H \
-		-o $@ $(TOP)/test/chunk_source_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-# oom_dolt_fault_test installs a wrapper allocator that fails the Nth
-# malloc, then sweeps N across a series of dolt_* operations. Forks
-# per-iteration so crashes in dolt_* OOM paths show up as child signals
-# rather than killing the whole run.
-oom_dolt_fault_test$(T.exe): $(TOP)/test/oom_dolt_fault_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/oom_dolt_fault_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-crash_recovery_test$(T.exe): $(TOP)/test/crash_recovery_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/crash_recovery_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_branch_test$(T.exe): $(TOP)/test/concurrent_branch_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_branch_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
-
-concurrent_refs_merge_test$(T.exe): $(TOP)/test/concurrent_refs_merge_test.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ $(TOP)/test/concurrent_refs_merge_test.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
+$(foreach t,$(DOLTLITE_C_TESTS_STD) doltlite_regression_test_c$(T.exe),\
+	$(eval $(call DOLTLITE_C_TEST_RULE,$(patsubst %$(T.exe),%,$(t)),,libdoltlite$$(T.lib))))
+$(foreach t,$(DOLTLITE_C_TESTS_INTERNAL_ARCHIVE),\
+	$(eval $(call DOLTLITE_C_TEST_RULE,$(patsubst %$(T.exe),%,$(t)),$$(DOLTLITE_C_TEST_PROLLY_CFLAGS),libdoltlite$$(T.lib))))
+$(foreach t,$(DOLTLITE_C_TESTS_INTERNAL_OBJS),\
+	$(eval $(call DOLTLITE_C_TEST_RULE,$(patsubst %$(T.exe),%,$(t)),$$(DOLTLITE_C_TEST_PROLLY_CFLAGS),$$(LIBOBJS0))))
+$(eval $(call DOLTLITE_C_TEST_RULE,remote_partial_push_test,-I$$(TOP)/test $$(DOLTLITE_C_TEST_PROLLY_CFLAGS),libdoltlite$$(T.lib)))
 
 doltlite-c-tests-build: $(DOLTLITE_C_TESTS)
-
-doltlite_regression_test_c$(T.exe): $(TOP)/test/doltlite_regression_test_c.c libdoltlite$(T.lib)
-	$(T.link) -I. -I$(TOP)/src -o $@ \
-		$(TOP)/test/doltlite_regression_test_c.c \
-		libdoltlite$(T.lib) -lz -lpthread -lm
 
 doltlite-regression-test-c-build: doltlite_regression_test_c$(T.exe)
 
@@ -3408,6 +3304,11 @@ fuzzcheck$(T.exe):	$(FUZZCHECK_SRC) $(FUZZCHECK_DEP) $(TEST_COMPILE_DEP)
 fuzzy: fuzzcheck$(T.exe)
 xbin: fuzzcheck$(T.exe)
 
+fuzzcheck-doltlite$(T.exe): $(FUZZCHECK_HARNESS) sqlite3.h libdoltlite$(T.lib)
+	$(T.link) -I. -I$(TOP)/src -I$(TOP)/test -I$(TOP)/ext/recover \
+	  -DSQLITE_CORE -DSQLITE_DECIMAL_MAX_DIGIT=1000 -DSQLITE_OSS_FUZZ \
+	  -o $@ $(FUZZCHECK_HARNESS) libdoltlite$(T.lib) $(LDFLAGS.libsqlite3)
+
 # -fsanitize=... flags for fuzzcheck-asan.
 CFLAGS.fuzzcheck-asan.fsanitize ?= -fsanitize=address
 
@@ -3463,6 +3364,10 @@ mptester$(T.exe):	$(libsqlite3.LIB) $(TOP)/mptest/mptest.c
 	$(T.link) -o $@ -I. $(TOP)/mptest/mptest.c $(libsqlite3.LIB) \
 		$(LDFLAGS.libsqlite3)
 xbin: mptester$(T.exe)
+
+mptester-doltlite$(T.exe): $(TOP)/mptest/mptest.c sqlite3.h libdoltlite$(T.lib)
+	$(T.link) -o $@ -I. -I$(TOP)/src $(TOP)/mptest/mptest.c libdoltlite$(T.lib) \
+		$(LDFLAGS.libsqlite3)
 
 MPTEST1=./mptester$(T.exe) mptest.db $(TOP)/mptest/crash01.test --repeat 20
 MPTEST2=./mptester$(T.exe) mptest.db $(TOP)/mptest/multiwrite01.test --repeat 20
@@ -3641,13 +3546,13 @@ tidy:
 	rm -f wordcount$(T.exe) changeset$(T.exe) version-info$(T.exe)
 	rm -f *.exp *.vsix pkgIndex.tcl
 	rm -f sqlite3_analyzer$(T.exe) sqlite3_rsync$(T.exe) sqlite3_expert$(T.exe)
-	rm -f mptester$(T.exe) rbu$(T.exe)	srcck1$(T.exe)
-	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
+	rm -f mptester$(T.exe) mptester-doltlite$(T.exe) rbu$(T.exe)	srcck1$(T.exe)
+	rm -f fuzzershell$(T.exe) fuzzcheck$(T.exe) fuzzcheck-doltlite$(T.exe) sqldiff$(T.exe) dbhash$(T.exe)
 	rm -f dbfuzz$(T.exe) dbfuzz2$(T.exe)
 	rm -fr dbfuzz2-dir
 	rm -f fuzzcheck-asan$(T.exe) fuzzcheck-ubsan$(T.exe) ossshell$(T.exe)
 	rm -f scrub$(T.exe) showshm$(T.exe) sqlite3_checker$(T.exe) loadfts$(T.exe)
-	rm -f index_usage$(T.exe) kvtest$(T.exe) startup$(T.exe) threadtest3$(T.exe)
+	rm -f index_usage$(T.exe) kvtest$(T.exe) startup$(T.exe) threadtest3$(T.exe) threadtest3-doltlite$(T.exe)
 	rm -f sessionfuzz$(T.exe) changesetfuzz$(T.exe)
 	rm -f dbtotxt$(T.exe) atrc$(T.exe)
 	rm -f threadtest5$(T.exe)

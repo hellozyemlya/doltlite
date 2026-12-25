@@ -73,6 +73,7 @@ doltlite_diff_merge_history
 doltlite_patch_column_rename
 doltlite_patch_rebuild_dependencies
 doltlite_patch_system_tables
+doltlite_patch_seam_e
 doltlite_schemas_history
 doltlite_historical_affinity
 doltlite_historical_declaration
@@ -101,6 +102,7 @@ doltlite_merge_theirs_stored_column
 doltlite_merge_virtual_affinity
 doltlite_merge_schema_errors
 doltlite_merge_column_ancestry
+doltlite_merge_catalog_case_conflicts
 doltlite_merge_renamed_index
 doltlite_merge_index_rename_rewrite
 doltlite_merge_both_added_equivalent
@@ -137,6 +139,7 @@ doltlite_rebase_dirty
 doltlite_rebase_conflict
 doltlite_rebase_peer_write
 doltlite_rebase_io
+doltlite_conflicts_lookup_cache
 doltlite_conflicts_multi
 doltlite_conflict_rollback_baseline
 doltlite_replay_conflict_indexes
@@ -339,3 +342,7 @@ doltlite_constraint_detect_like
 doltlite_vtab_reset_guards
 doltlite_vtab_lifecycle
 doltlite_vtab_add_checkout_commit
+doltlite_seam_e_vtab_hashof
+doltlite_json_diff
+doltlite_json_merge
+doltlite_backup_oom_rollback_hook

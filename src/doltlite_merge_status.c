@@ -4,18 +4,12 @@
 #include "prolly_hash.h"
 #include "chunk_store.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include <string.h>
-
-typedef struct MergeStatusVtab MergeStatusVtab;
-struct MergeStatusVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
 
 typedef struct MergeStatusCursor MergeStatusCursor;
 struct MergeStatusCursor {
-  sqlite3_vtab_cursor base;
-  int iRow;
+  DoltliteRowCursor row;
   u8 isMerging;
   char *zSource;
   char *zSourceCommit;
@@ -23,26 +17,16 @@ struct MergeStatusCursor {
   char *zUnmergedTables;
 };
 
-static const char *zMergeStatusSchema =
+static const DoltliteSimpleVtabSpec mergeStatusSpec = {
   "CREATE TABLE x("
   "  is_merging      INTEGER,"
   "  source          TEXT,"
   "  source_commit   TEXT,"
   "  target          TEXT,"
   "  unmerged_tables TEXT"
-  ")";
-
-static int mergeStatusConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  MergeStatusVtab *v;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zMergeStatusSchema, sizeof(*v), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  v = (MergeStatusVtab*)*ppVtab;
-  v->db = db;
-  return SQLITE_OK;
-}
+  ")",
+  sizeof(MergeStatusCursor)
+};
 
 static int mergeStatusBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   (void)pVtab;
@@ -50,11 +34,6 @@ static int mergeStatusBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   pInfo->estimatedCost = 1.0;
   pInfo->estimatedRows = 1;
   return SQLITE_OK;
-}
-
-static int mergeStatusOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(MergeStatusCursor));
 }
 
 static void mergeStatusClearRow(MergeStatusCursor *pCur){
@@ -149,7 +128,7 @@ static int mergeStatusUnmergedTables(sqlite3 *db, char **pzOut){
 static int mergeStatusFilter(sqlite3_vtab_cursor *pCursor,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   MergeStatusCursor *pCur = (MergeStatusCursor*)pCursor;
-  sqlite3 *db = ((MergeStatusVtab*)pCursor->pVtab)->db;
+  sqlite3 *db = ((DoltliteSimpleVtab*)pCursor->pVtab)->db;
   ProllyHash mergeCommit;
   char hex[PROLLY_HASH_SIZE*2+1];
   const char *zBranch;
@@ -158,7 +137,8 @@ static int mergeStatusFilter(sqlite3_vtab_cursor *pCursor,
   (void)idxNum; (void)idxStr; (void)argc; (void)argv;
 
   mergeStatusClearRow(pCur);
-  pCur->iRow = 0;
+  pCur->row.iRow = 0;
+  pCur->row.nRows = 1;
 
   doltliteGetSessionMergeState(db, &pCur->isMerging, &mergeCommit, 0);
   if( !pCur->isMerging ) return SQLITE_OK;
@@ -186,21 +166,12 @@ static int mergeStatusFilter(sqlite3_vtab_cursor *pCursor,
   return SQLITE_OK;
 }
 
-static int mergeStatusNext(sqlite3_vtab_cursor *pCursor){
-  ((MergeStatusCursor*)pCursor)->iRow++;
-  return SQLITE_OK;
-}
-
-static int mergeStatusEof(sqlite3_vtab_cursor *pCursor){
-  return ((MergeStatusCursor*)pCursor)->iRow >= 1;
-}
-
 static int mergeStatusColumn(sqlite3_vtab_cursor *pCursor,
     sqlite3_context *ctx, int iCol){
   MergeStatusCursor *pCur = (MergeStatusCursor*)pCursor;
   const char *z = 0;
 
-  if( pCur->iRow >= 1 ) return SQLITE_OK;
+  if( pCur->row.iRow >= pCur->row.nRows ) return SQLITE_OK;
   if( iCol==0 ){
     sqlite3_result_int(ctx, pCur->isMerging ? 1 : 0);
     return SQLITE_OK;
@@ -219,21 +190,17 @@ static int mergeStatusColumn(sqlite3_vtab_cursor *pCursor,
   return SQLITE_OK;
 }
 
-static int mergeStatusRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
-  *pRowid = ((MergeStatusCursor*)pCursor)->iRow;
-  return SQLITE_OK;
-}
-
 static sqlite3_module doltliteMergeStatusModule = {
-  0, 0, mergeStatusConnect, mergeStatusBestIndex, doltliteVtabDisconnect, 0,
-  mergeStatusOpen, mergeStatusClose, mergeStatusFilter, mergeStatusNext,
-  mergeStatusEof, mergeStatusColumn, mergeStatusRowid,
+  0, 0, doltliteVtabConnectSpec, mergeStatusBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, mergeStatusClose, mergeStatusFilter, doltliteRowCursorNext,
+  doltliteRowCursorEof, mergeStatusColumn, doltliteRowCursorRowid0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteMergeStatusRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_merge_status",
-                               &doltliteMergeStatusModule, 0);
+                                      &doltliteMergeStatusModule,
+                                      (void*)&mergeStatusSpec);
 }
 
 #endif

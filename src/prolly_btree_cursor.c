@@ -2,28 +2,61 @@
 
 #include "prolly_btree_int.h"
 
-void cacheCurrentTreePayloadIfIntKey(BtCursor *pCur){
-  if( pCur->curIntKey ){
-    const u8 *pVal; int nVal; int nAvail;
-    CLEAR_CACHED_PAYLOAD(pCur);
-    prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
-    if( nVal > 0 && nAvail==nVal ){
-      pCur->pCachedPayload = (u8*)pVal;
-      pCur->nCachedPayload = nVal;
-      pCur->cachedPayloadOwned = 0;
+static SQLITE_INLINE int cursorNavReadResult(Btree *p, int rc){
+  return rc==SQLITE_NOTFOUND ? btreeReadResult(p, rc) : rc;
+}
+
+u8 prollyComputeKeyInfoFlags(const KeyInfo *pKeyInfo){
+  int i;
+  int nAll = pKeyInfo->nAllField;
+  u8 flags = CUR_KI_ALL_BINARY_ASC;
+  for(i=0; i<nAll; i++){
+    const CollSeq *pColl = pKeyInfo->aColl[i];
+    int isDesc = pKeyInfo->aSortFlags
+              && (pKeyInfo->aSortFlags[i] & KEYINFO_ORDER_DESC)!=0;
+    if( isDesc ){
+      flags |= CUR_KI_HAS_DESC;
+      flags &= (u8)~CUR_KI_ALL_BINARY_ASC;
+    }else if( i+1<nAll && pKeyInfo->aSortFlags
+           && (pKeyInfo->aSortFlags[i+1] & KEYINFO_ORDER_DESC)!=0 ){
+      flags |= CUR_KI_ASC_BEFORE_DESC;
+    }
+    if( pColl && !sqlite3IsBinary(pColl) ){
+      flags &= (u8)~CUR_KI_ALL_BINARY_ASC;
+      if( pColl->zName && sqlite3StrICmp(pColl->zName, "NOCASE")==0 ){
+        flags |= CUR_KI_HAS_NOCASE;
+      }else if( !pColl->zName || sqlite3StrICmp(pColl->zName, "RTRIM")!=0 ){
+        flags |= CUR_KI_HAS_UNSUPPORTED_COLL;
+      }
     }
   }
+  return flags;
 }
 
 void cacheCurrentTreeStoredPayloadNonIntKey(BtCursor *pCur){
+  ProllyCursor *pProllyCur = &pCur->pCur;
+  ProllyCursorLevel *pLevel;
+  ProllyNode *pNode;
   const u8 *pVal; int nVal; int nAvail;
   CLEAR_CACHED_PAYLOAD(pCur);
-  prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
+  if( pProllyCur->eState!=PROLLY_CURSOR_VALID ) return;
+  pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
+  pNode = &pLevel->pEntry->node;
+  if( prollyNodeHasZeroValues(pNode) ) return;
+  if( (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
+    prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
+  }else{
+    prollyBtreeCursorCurrentTreeValueSpan(pCur, &pVal, &nVal, &nAvail);
+  }
   if( nVal > 0 && nAvail==nVal ){
     pCur->pCachedPayload = (u8*)pVal;
     pCur->nCachedPayload = nVal;
     pCur->cachedPayloadOwned = 0;
   }
+}
+
+void cacheCurrentTreePayloadIfIntKey(BtCursor *pCur){
+  if( pCur->curIntKey ) cacheCurrentTreeStoredPayloadNonIntKey(pCur);
 }
 
 
@@ -96,16 +129,12 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   ProllyCursor *pProllyCur = &pCur->pCur;
   ProllyCursorLevel *pLevel;
   ProllyNode *pNode;
-  const u8 *pVal;
-  int nVal;
-  int nAvail;
-  int rc;
+  int idx;
   if( pCur->eState!=CURSOR_VALID
    || pProllyCur->eState!=PROLLY_CURSOR_VALID
-   || !pCur->curIntKey
    || pCur->pgnoRoot==1
    || pCur->mmActive
-   || pCur->pMutMap!=0
+   || (pCur->pMutMap!=0 && pCur->pMutMap->nEntries!=0)
    || pCur->cachedPayloadOwned
    || pCur->pCachedFrom!=0 ){
     return SQLITE_NOTFOUND;
@@ -113,16 +142,71 @@ static SQLITE_INLINE int prollyBtCursorNextFastIntLeaf(BtCursor *pCur){
   pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
   pNode = &pLevel->pEntry->node;
   if( pLevel->idx>=pNode->nItems-1 ) return SQLITE_NOTFOUND;
-  rc = prollyCursorCheckInterrupt(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-  pLevel->idx++;
-  prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nVal>0 && nAvail==nVal ){
-    pCur->pCachedPayload = (u8*)pVal;
+  idx = ++pLevel->idx;
+  if( pNode->nValuePrefix==0 && pNode->nDataPhys==pNode->nData ){
+    u32 off0 = prollyNodeOffset(pNode->pValOff, idx);
+    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1);
+    int nVal = (int)(off1 - off0);
+    pCur->pCachedPayload = nVal>0 ? (u8*)(pNode->pValData + off0) : 0;
     pCur->nCachedPayload = nVal;
   }else{
+    const u8 *pVal;
+    int nVal, nAvail;
+    prollyNodeValueSpanInline(pNode, idx, &pVal, &nVal, &nAvail);
+    if( nVal>0 && nAvail==nVal ){
+      pCur->pCachedPayload = (u8*)pVal;
+      pCur->nCachedPayload = nVal;
+    }else{
+      pCur->pCachedPayload = 0;
+      pCur->nCachedPayload = 0;
+    }
+  }
+  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
+  return SQLITE_OK;
+}
+
+static SQLITE_INLINE int prollyBtCursorNextFastBlobLeaf(BtCursor *pCur){
+  ProllyCursor *pProllyCur = &pCur->pCur;
+  ProllyCursorLevel *pLevel;
+  ProllyNode *pNode;
+  int idx;
+  if( pCur->eState!=CURSOR_VALID
+   || pProllyCur->eState!=PROLLY_CURSOR_VALID
+   || pCur->mmActive
+   || (pCur->pMutMap!=0 && pCur->pMutMap->nEntries!=0)
+   || pCur->cachedPayloadOwned
+   || pCur->pCachedFrom!=0 ){
+    return SQLITE_NOTFOUND;
+  }
+  pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
+  pNode = &pLevel->pEntry->node;
+  if( pLevel->idx>=pNode->nItems-1 ) return SQLITE_NOTFOUND;
+  idx = ++pLevel->idx;
+  CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
+  pCur->pSkCacheKey = 0;
+  if( prollyNodeHasZeroValues(pNode) ){
     pCur->pCachedPayload = 0;
     pCur->nCachedPayload = 0;
+  }else if( pNode->nValuePrefix==0 && pNode->nDataPhys==pNode->nData
+         && (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
+    u32 off0 = prollyNodeOffset(pNode->pValOff, idx);
+    u32 off1 = prollyNodeOffset(pNode->pValOff, idx+1);
+    int nVal = (int)(off1 - off0);
+    pCur->pCachedPayload = nVal>0 ? (u8*)(pNode->pValData + off0) : 0;
+    pCur->nCachedPayload = nVal;
+  }else if( (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)==0 ){
+    const u8 *pVal;
+    int nVal, nAvail;
+    prollyNodeValueSpanInline(pNode, idx, &pVal, &nVal, &nAvail);
+    if( nVal>0 && nAvail==nVal ){
+      pCur->pCachedPayload = (u8*)pVal;
+      pCur->nCachedPayload = nVal;
+    }else{
+      pCur->pCachedPayload = 0;
+      pCur->nCachedPayload = 0;
+    }
+  }else{
+    cacheCurrentTreeStoredPayloadNonIntKey(pCur);
   }
   pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
   return SQLITE_OK;
@@ -140,12 +224,8 @@ static int mergeCompare(BtCursor *pCur, ProllyMutMapEntry *e){
     return 0;
   }else{
     const u8 *pK; int nK;
-    int n; int c;
     prollyCursorKey(&pCur->pCur, &pK, &nK);
-    n = nK < e->nKey ? nK : e->nKey;
-    c = memcmp(pK, e->pKey, n);
-    if( c ) return c;
-    return (nK < e->nKey) ? -1 : (nK > e->nKey) ? 1 : 0;
+    return prollyCompareKeys(0, pK, nK, 0, e->pKey, e->nKey, 0);
   }
 }
 
@@ -153,17 +233,24 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
   ProllyCursorLevel *pLevel;
   ProllyNode *pNode;
   ProllyMutMap *pMap = pCur->pMutMap;
-  const u8 *pVal;
-  int nVal, nAvail;
+  int isBothTail;
   int rc;
   if( pCur->eState!=CURSOR_VALID
    || pCur->pCur.eState!=PROLLY_CURSOR_VALID
    || !pCur->mmActive || !pMap
-   || pCur->mergeSrc!=MERGE_SRC_TREE || pCur->mergeStepDir<=0
-   || pCur->mmPhysActive || pCur->mmIdx<0 || pMap->orderDirty
+   || pCur->mmPhysActive || pCur->mmIdx<0
    || pCur->deferredTreeSeek || pCur->deferredMergedSeek
    || pCur->cachedPayloadOwned || pCur->pCachedFrom
    || pCur->pgnoRoot==1 || (pCur->curFlags & BTCF_AtLast) ){
+    return SQLITE_NOTFOUND;
+  }
+  isBothTail = (pCur->mergeSrc==MERGE_SRC_BOTH
+                && pCur->mmIdx==pMap->nEntries-1
+                && (!pMap->orderDirty || pMap->appendSorted));
+  if( !isBothTail
+   && (pCur->mergeSrc!=MERGE_SRC_TREE || pCur->mergeStepDir<=0
+       || (pMap->orderDirty
+           && !(pMap->appendSorted && pCur->mmIdx==pMap->nEntries))) ){
     return SQLITE_NOTFOUND;
   }
   pLevel = &pCur->pCur.aLevel[pCur->pCur.iLevel];
@@ -172,87 +259,30 @@ static SQLITE_INLINE int prollyBtCursorNextFastMergedLeaf(BtCursor *pCur){
   rc = prollyCursorCheckInterrupt(pCur);
   if( rc!=SQLITE_OK ) return rc;
   pLevel->idx++;
-  if( pCur->mmIdx<pMap->nEntries
+  if( isBothTail ){
+    pCur->mmIdx = pMap->nEntries;
+    pCur->mergeSrc = MERGE_SRC_TREE;
+    pCur->mergeStepDir = 1;
+  }else if( pCur->mmIdx<pMap->nEntries
    && mergeCompare(pCur, &pMap->aEntries[prollyMutMapOrderPhys(pMap, pCur->mmIdx)])>=0 ){
     pLevel->idx--;
     return SQLITE_NOTFOUND;
   }
-  CLEAR_CACHED_SEEK_KEY(pCur);
-  prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
-  if( nAvail!=nVal ) nVal = 0;
-  pCur->pCachedPayload = nVal>0 ? (u8*)pVal : 0;
-  pCur->nCachedPayload = nVal>0 ? nVal : 0;
+  CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
+  pCur->pSkCacheKey = 0;
+  if( prollyNodeHasZeroValues(pNode) ){
+    pCur->pCachedPayload = 0;
+    pCur->nCachedPayload = 0;
+  }else{
+    const u8 *pVal;
+    int nVal, nAvail;
+    prollyNodeValueSpanInline(pNode, pLevel->idx, &pVal, &nVal, &nAvail);
+    if( nAvail!=nVal || (pNode->flags & PROLLY_NODE_PREFIX_ELIDE)!=0 ) nVal = 0;
+    pCur->pCachedPayload = nVal>0 ? (u8*)pVal : 0;
+    pCur->nCachedPayload = nVal>0 ? nVal : 0;
+  }
   pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
   return SQLITE_OK;
-}
-
-int mergeScan(BtCursor *pCur, int dir, int *pRes){
-  assert( pCur!=0 );
-  assert( pCur->pMutMap!=0 );
-  assert( dir==1 || dir==-1 );
-  if( pCur->mmPhysActive ){
-    assert( pCur->mmPhysIdx>=0 && pCur->mmPhysIdx<pCur->pMutMap->nEntries );
-    pCur->mmIdx = prollyMutMapOrderIndexFromEntry(
-        pCur->pMutMap, &pCur->pMutMap->aEntries[pCur->mmPhysIdx]);
-    pCur->mmPhysIdx = -1;
-    pCur->mmPhysActive = 0;
-  }
-  for(;;){
-    int treeOk = (pCur->pCur.eState==PROLLY_CURSOR_VALID);
-    int mutOk  = (pCur->mmIdx >= 0 && pCur->mmIdx < pCur->pMutMap->nEntries);
-    ProllyMutMapEntry *e;
-    int cmp;
-    int rc = prollyCursorCheckInterrupt(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-
-    if( !treeOk && !mutOk ){
-      if( pRes ){ *pRes = 1; return SQLITE_OK; }
-      return SQLITE_DONE;
-    }
-    if( !mutOk ){
-      pCur->mergeSrc = MERGE_SRC_TREE;
-      if( pRes ) *pRes = 0;
-      return SQLITE_OK;
-    }
-    rc = orderedMutMapEntryAt(pCur->pMutMap, pCur->mmIdx, &e);
-    if( rc!=SQLITE_OK ) return rc;
-    if( !treeOk ){
-      if( e->op==PROLLY_EDIT_DELETE ){
-        pCur->pMutMap->nScanSkip++;
-        pCur->mmIdx += dir;
-        continue;
-      }
-      pCur->mergeSrc = MERGE_SRC_MUT;
-      if( pRes ) *pRes = 0;
-      return SQLITE_OK;
-    }
-    cmp = mergeCompare(pCur, e);
-    if( cmp*dir < 0 ){
-      pCur->mergeSrc = MERGE_SRC_TREE;
-      if( pRes ) *pRes = 0;
-      return SQLITE_OK;
-    }else if( cmp*dir > 0 ){
-      if( e->op==PROLLY_EDIT_DELETE ){
-        pCur->pMutMap->nScanSkip++;
-        pCur->mmIdx += dir;
-        continue;
-      }
-      pCur->mergeSrc = MERGE_SRC_MUT;
-      if( pRes ) *pRes = 0;
-      return SQLITE_OK;
-    }else{
-      if( e->op==PROLLY_EDIT_DELETE ){
-        pCur->pMutMap->nScanSkip++;
-        pCur->mmIdx += dir;
-        cmp = advanceTreeCursor(pCur, dir);
-        if( cmp!=SQLITE_OK ) return cmp;
-        continue;
-      }
-      pCur->mergeSrc = MERGE_SRC_BOTH;
-      if( pRes ) *pRes = 0;
-      return SQLITE_OK;
-    }
-  }
 }
 
 static int ensureCursorMutMapOrder(BtCursor *pCur){
@@ -275,6 +305,55 @@ static int cursorNormalizeMmPhys(BtCursor *pCur){
     pCur->mmPhysActive = 0;
   }
   return SQLITE_OK;
+}
+
+int mergeScan(BtCursor *pCur, int dir, int *pRes){
+  int rc;
+  assert( pCur!=0 );
+  assert( pCur->pMutMap!=0 );
+  assert( dir==1 || dir==-1 );
+  rc = cursorNormalizeMmPhys(pCur);
+  if( rc!=SQLITE_OK ) return rc;
+  for(;;){
+    int treeOk = (pCur->pCur.eState==PROLLY_CURSOR_VALID);
+    int mutOk  = (pCur->mmIdx >= 0 && pCur->mmIdx < pCur->pMutMap->nEntries);
+    ProllyMutMapEntry *e;
+    int cmp = 1;
+    rc = prollyCursorCheckInterrupt(pCur);
+    if( rc!=SQLITE_OK ) return rc;
+
+    if( !treeOk && !mutOk ){
+      if( pRes ){ *pRes = 1; return SQLITE_OK; }
+      return SQLITE_DONE;
+    }
+    if( !mutOk ){
+      pCur->mergeSrc = MERGE_SRC_TREE;
+      if( pRes ) *pRes = 0;
+      return SQLITE_OK;
+    }
+    rc = orderedMutMapEntryAt(pCur->pMutMap, pCur->mmIdx, &e);
+    if( rc!=SQLITE_OK ) return rc;
+    if( treeOk ){
+      cmp = mergeCompare(pCur, e) * dir;
+      if( cmp < 0 ){
+        pCur->mergeSrc = MERGE_SRC_TREE;
+        if( pRes ) *pRes = 0;
+        return SQLITE_OK;
+      }
+    }
+    if( e->op==PROLLY_EDIT_DELETE ){
+      pCur->pMutMap->nScanSkip++;
+      pCur->mmIdx += dir;
+      if( cmp==0 ){
+        rc = advanceTreeCursor(pCur, dir);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+      continue;
+    }
+    pCur->mergeSrc = (cmp==0) ? MERGE_SRC_BOTH : MERGE_SRC_MUT;
+    if( pRes ) *pRes = 0;
+    return SQLITE_OK;
+  }
 }
 
 static int materializeDeferredTreeSeek(BtCursor *pCur, int dir){
@@ -354,6 +433,7 @@ static int materializeDeferredMergedSeek(BtCursor *pCur){
   if( rc!=SQLITE_OK ) return rc;
   if( res==0 ){
     pCur->eState = CURSOR_VALID;
+    pCur->mergeStepDir = 1;
     /* BOTH shadows the tree; getCursorPayload prefers the cache. */
     if( pCur->mergeSrc==MERGE_SRC_TREE ){
       cacheCurrentTreePayloadIfIntKey(pCur);
@@ -366,7 +446,7 @@ static int materializeDeferredMergedSeek(BtCursor *pCur){
 }
 
 /* Last live row below cachedIntKey (res<0). For Eof/payload, not a step. */
-int materializeDeferredMergedSeekBackward(BtCursor *pCur){
+static int materializeDeferredMergedSeekBackward(BtCursor *pCur){
   int res = 0;
   int rc;
   if( !pCur->deferredMergedSeek ) return SQLITE_OK;
@@ -391,6 +471,7 @@ int materializeDeferredMergedSeekBackward(BtCursor *pCur){
   if( rc!=SQLITE_OK ) return rc;
   if( res==0 ){
     pCur->eState = CURSOR_VALID;
+    pCur->mergeStepDir = -1;
     if( pCur->mergeSrc==MERGE_SRC_TREE ){
       cacheCurrentTreePayloadIfIntKey(pCur);
     }
@@ -400,80 +481,27 @@ int materializeDeferredMergedSeekBackward(BtCursor *pCur){
   return SQLITE_OK;
 }
 
-static int mergeStepForward(BtCursor *pCur){
+static int mergeStep(BtCursor *pCur, int dir){
   int rc = SQLITE_OK;
+  assert( dir==1 || dir==-1 );
   rc = cursorNormalizeMmPhys(pCur);
   if( rc!=SQLITE_OK ) return rc;
   if( pCur->deferredMergedSeek ){
-    rc = materializeDeferredMergedSeek(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    return pCur->eState==CURSOR_VALID ? SQLITE_OK : SQLITE_DONE;
-  }
-  rc = materializeDeferredTreeSeek(pCur, 1);
-  if( rc!=SQLITE_OK ) return rc;
-  /* After a backward MUT landing, re-seek the tree above this key. */
-  if( pCur->mergeStepDir < 0
-   && pCur->mergeSrc==MERGE_SRC_MUT
-   && pCur->mmIdx>=0 && pCur->mmIdx<pCur->pMutMap->nEntries ){
-    ProllyMutMapEntry *e;
-    rc = orderedMutMapEntryAt(pCur->pMutMap, pCur->mmIdx, &e);
-    if( rc!=SQLITE_OK ) return rc;
-    {
-      int res = 0;
-      refreshCursorRoot(pCur);
-      if( pCur->curIntKey ){
-        rc = prollyCursorSeekInt(&pCur->pCur, prollyMutMapEntryIntKey(e), &res);
-      }else{
-        rc = prollyCursorSeekBlob(&pCur->pCur, e->pKey, e->nKey, &res);
-      }
+    if( dir>0 ){
+      rc = materializeDeferredMergedSeek(pCur);
       if( rc!=SQLITE_OK ) return rc;
-      if( res<0 && prollyCursorIsValid(&pCur->pCur) ){
-        rc = prollyCursorNext(&pCur->pCur);
-        if( rc!=SQLITE_OK ) return rc;
-      }else if( res==0 ){
-        pCur->mergeSrc = MERGE_SRC_BOTH;
-      }
+      return pCur->eState==CURSOR_VALID ? SQLITE_OK : SQLITE_DONE;
     }
-  }
-  /* After a reversal, skip mut-map entries now behind the cursor. */
-  if( pCur->mergeSrc==MERGE_SRC_TREE && prollyCursorIsValid(&pCur->pCur) ){
-    if( pCur->mmIdx < 0 ) pCur->mmIdx = 0;
-    while( pCur->mmIdx < pCur->pMutMap->nEntries ){
-      ProllyMutMapEntry *e;
-      rc = orderedMutMapEntryAt(pCur->pMutMap, pCur->mmIdx, &e);
-      if( rc!=SQLITE_OK ) return rc;
-      if( mergeCompare(pCur, e) <= 0 ) break;
-      pCur->mmIdx++;
-    }
-  }
-  if( pCur->mergeSrc==MERGE_SRC_TREE || pCur->mergeSrc==MERGE_SRC_BOTH ){
-    rc = advanceTreeCursor(pCur, 1);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  if( pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH )
-    pCur->mmIdx++;
-  rc = mergeScan(pCur, 1, 0);
-  pCur->mergeStepDir = 1;
-  CLEAR_CACHED_PAYLOAD(pCur);
-  return rc;
-}
-
-static int mergeStepBackward(BtCursor *pCur){
-  int rc = SQLITE_OK;
-
-  rc = cursorNormalizeMmPhys(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-  if( pCur->deferredMergedSeek ){
     rc = deferredMergedSeekPosition(pCur);
     if( rc!=SQLITE_OK ) return rc;
     pCur->mergeSrc = MERGE_SRC_BOTH;
   }
-  rc = materializeDeferredTreeSeek(pCur, -1);
+  rc = materializeDeferredTreeSeek(pCur, dir);
   if( rc!=SQLITE_OK ) return rc;
-  /* After a forward MUT landing, re-seek the tree below this key.
-  ** First() sets mergeStepDir=1, so Previous from the first pending row
-  ** still takes this path; consecutive backward steps (dir<0) do not. */
-  if( pCur->mergeStepDir > 0
+  /* After a reversal from a MUT landing, re-seek the tree on the dir side
+  ** of this key. First() sets mergeStepDir=1, so Previous from the first
+  ** pending row still takes this path; same-direction steps do not. */
+  if( pCur->mergeStepDir*dir < 0
    && pCur->mergeSrc==MERGE_SRC_MUT
    && pCur->mmIdx>=0 && pCur->mmIdx<pCur->pMutMap->nEntries ){
     ProllyMutMapEntry *e;
@@ -488,35 +516,39 @@ static int mergeStepBackward(BtCursor *pCur){
         rc = prollyCursorSeekBlob(&pCur->pCur, e->pKey, e->nKey, &res);
       }
       if( rc!=SQLITE_OK ) return rc;
-      if( res>0 && prollyCursorIsValid(&pCur->pCur) ){
-        rc = prollyCursorPrev(&pCur->pCur);
+      if( res*dir < 0 && prollyCursorIsValid(&pCur->pCur) ){
+        rc = dir>0 ? prollyCursorNext(&pCur->pCur)
+                   : prollyCursorPrev(&pCur->pCur);
         if( rc!=SQLITE_OK ) return rc;
       }else if( res==0 ){
         pCur->mergeSrc = MERGE_SRC_BOTH;
       }
     }
   }
-  /* After a reversal, walk mmIdx back onto the pending row below. */
+  /* After a reversal, catch mmIdx up past mut-map entries behind the cursor. */
   if( pCur->mergeSrc==MERGE_SRC_TREE && prollyCursorIsValid(&pCur->pCur) ){
-    if( pCur->mmIdx >= pCur->pMutMap->nEntries ){
+    if( dir>0 ){
+      if( pCur->mmIdx < 0 ) pCur->mmIdx = 0;
+    }else if( pCur->mmIdx >= pCur->pMutMap->nEntries ){
       pCur->mmIdx = pCur->pMutMap->nEntries - 1;
     }
-    while( pCur->mmIdx >= 0 ){
+    while( pCur->mmIdx >= 0 && pCur->mmIdx < pCur->pMutMap->nEntries ){
       ProllyMutMapEntry *e;
       rc = orderedMutMapEntryAt(pCur->pMutMap, pCur->mmIdx, &e);
       if( rc!=SQLITE_OK ) return rc;
-      if( mergeCompare(pCur, e) >= 0 ) break;
-      pCur->mmIdx--;
+      if( mergeCompare(pCur, e)*dir <= 0 ) break;
+      pCur->mmIdx += dir;
     }
   }
   if( pCur->mergeSrc==MERGE_SRC_TREE || pCur->mergeSrc==MERGE_SRC_BOTH ){
-    rc = advanceTreeCursor(pCur, -1);
+    rc = advanceTreeCursor(pCur, dir);
     if( rc!=SQLITE_OK ) return rc;
   }
-  if( pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH )
-    pCur->mmIdx--;
-  rc = mergeScan(pCur, -1, 0);
-  pCur->mergeStepDir = -1;
+  if( pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH ){
+    pCur->mmIdx += dir;
+  }
+  rc = mergeScan(pCur, dir, 0);
+  pCur->mergeStepDir = (i8)dir;
   CLEAR_CACHED_PAYLOAD(pCur);
   return rc;
 }
@@ -619,92 +651,81 @@ int mergeLast(BtCursor *pCur, int *pRes){
   return mergeScan(pCur, -1, pRes);
 }
 
-int prollyBtCursorFirst(BtCursor *pCur, int *pRes){
+static int prollyBtCursorExtreme(BtCursor *pCur, int dir, int *pRes){
   int rc;
   struct TableEntry *pTE;
+  assert( dir==1 || dir==-1 );
   if( pCur->eState==CURSOR_FAULT && pCur->bCatalogGone ){
     return doltliteBtreeCursorFaultCode(pCur);
   }
-  rc = flushScanDeletes(pCur);
-  if( rc!=SQLITE_OK ) return rc;
+  if( pCur->pMutMap && pCur->pMutMap->nScanSkip>=64 ){
+    rc = flushScanDeletes(pCur);
+    if( rc!=SQLITE_OK ) return rc;
+  }
   CLEAR_CACHED_PAYLOAD(pCur);
   CLEAR_CACHED_SEEK_KEY(pCur);
   CLEAR_CACHED_COMPARE_KEY(pCur);
-  refreshCursorRoot(pCur);
+  PROLLY_ASSERT_CURSOR_OWNED(pCur);
   pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-  pCur->pMutMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
-  rc = prollyCursorCheckInterrupt(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-  pCur->pCur.bWriteScan = (pCur->curFlags & BTCF_WriteFlag) ? 1 : 0;
-  rc = prollyCursorFirst(&pCur->pCur, pRes);
-  if( rc!=SQLITE_OK ) return rc;
-  clearMergeCursorState(pCur);
-
-  if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
-    pCur->mmActive = 1;
-    rc = mergeFirst(pCur, pRes);
-    if( rc!=SQLITE_OK ) return rc;
-    pCur->mergeStepDir = 1;
+  if( pTE ){
+    pCur->pCur.root = pTE->root;
+    pCur->pMutMap = (ProllyMutMap*)pTE->pPending;
+    if( pCur->pMutMap && pCur->pMutMap->nNeedVerify>0 ){
+      rc = prollyVerifyMutMapDeletes(
+          pCur->pBt, &pTE->root, pTE->flags, pCur->pMutMap);
+      if( rc!=SQLITE_OK ) return rc;
+    }
   }else{
-    pCur->mmActive = 0;
+    pCur->pMutMap = 0;
   }
-  pCur->eState = (*pRes==0) ? CURSOR_VALID : CURSOR_INVALID;
-  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
-  if( rc==SQLITE_OK && pCur->eState==CURSOR_VALID ){
-    rc = skipDegenerateSchemaRows(pCur, 1, pRes);
-  }
-  return rc;
-}
-int sqlite3BtreeFirst(BtCursor *pCur, int *pRes){
-  if( !pCur ) return SQLITE_OK;
-  return btreeReadResult(pCur->pBtree,
-      pCur->pCurOps->xFirst(pCur, pRes));
-}
-
-int prollyBtCursorLast(BtCursor *pCur, int *pRes){
-  int rc;
-  struct TableEntry *pTE;
-  if( pCur->eState==CURSOR_FAULT && pCur->bCatalogGone ){
-    return doltliteBtreeCursorFaultCode(pCur);
-  }
-  rc = flushScanDeletes(pCur);
-  if( rc!=SQLITE_OK ) return rc;
-  CLEAR_CACHED_PAYLOAD(pCur);
-  CLEAR_CACHED_SEEK_KEY(pCur);
-  CLEAR_CACHED_COMPARE_KEY(pCur);
-  refreshCursorRoot(pCur);
-  pTE = findTable(pCur->pBtree, pCur->pgnoRoot);
-  pCur->pMutMap = pTE ? (ProllyMutMap*)pTE->pPending : 0;
   rc = prollyCursorCheckInterrupt(pCur);
   if( rc!=SQLITE_OK ) return rc;
-  rc = prollyCursorLast(&pCur->pCur, pRes);
+  if( dir>0 ){
+    pCur->pCur.bWriteScan = (pCur->curFlags & BTCF_WriteFlag) ? 1 : 0;
+    rc = prollyCursorFirst(&pCur->pCur, pRes);
+  }else{
+    rc = prollyCursorLast(&pCur->pCur, pRes);
+  }
   if( rc!=SQLITE_OK ) return rc;
   clearMergeCursorState(pCur);
 
   if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
     pCur->mmActive = 1;
-    rc = mergeLast(pCur, pRes);
+    rc = dir>0 ? mergeFirst(pCur, pRes) : mergeLast(pCur, pRes);
     if( rc!=SQLITE_OK ) return rc;
-    pCur->mergeStepDir = -1;
+    pCur->mergeStepDir = (i8)dir;
   }else{
     pCur->mmActive = 0;
   }
   pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
   if( *pRes==0 ){
     pCur->eState = CURSOR_VALID;
-    pCur->curFlags |= BTCF_AtLast;
-  } else {
+    if( dir<0 ) pCur->curFlags |= BTCF_AtLast;
+  }else{
     pCur->eState = CURSOR_INVALID;
   }
   if( rc==SQLITE_OK && pCur->eState==CURSOR_VALID ){
-    rc = skipDegenerateSchemaRows(pCur, -1, pRes);
+    rc = skipDegenerateSchemaRows(pCur, dir, pRes);
   }
   return rc;
 }
+
+int prollyBtCursorFirst(BtCursor *pCur, int *pRes){
+  return prollyBtCursorExtreme(pCur, 1, pRes);
+}
+int sqlite3BtreeFirst(BtCursor *pCur, int *pRes){
+  if( !pCur ) return SQLITE_OK;
+  if( pCur->pOrigCursor ) return origBtreeFirst(pCur->pOrigCursor, pRes);
+  return cursorNavReadResult(pCur->pBtree, prollyBtCursorExtreme(pCur, 1, pRes));
+}
+
+int prollyBtCursorLast(BtCursor *pCur, int *pRes){
+  return prollyBtCursorExtreme(pCur, -1, pRes);
+}
 int sqlite3BtreeLast(BtCursor *pCur, int *pRes){
   if( !pCur ) return SQLITE_OK;
-  return btreeReadResult(pCur->pBtree,
-      pCur->pCurOps->xLast(pCur, pRes));
+  if( pCur->pOrigCursor ) return origBtreeLast(pCur->pOrigCursor, pRes);
+  return cursorNavReadResult(pCur->pBtree, prollyBtCursorExtreme(pCur, -1, pRes));
 }
 
 static SQLITE_INLINE int prollyBtCursorStepPrologue(
@@ -721,8 +742,9 @@ static SQLITE_INLINE int prollyBtCursorStepPrologue(
     CLEAR_CACHED_PAYLOAD(pCur);
   }
   /* The seek key describes where the last seek landed, and a delete may remove
-  ** it in place of the entry under the cursor; stepping makes it a stale key. */
-  CLEAR_CACHED_SEEK_KEY(pCur);
+  ** it in place of the entry under the cursor; stepping makes it a stale key.
+  ** Keep nEqProbeSortKey intact for BTREE_SEEK_EQ OP_IdxGT/IdxLT checks. */
+  CLEAR_CACHED_SEEK_KEY_KEEP_EQ(pCur);
 
   rc = prollyCursorCheckInterrupt(pCur);
   if( rc!=SQLITE_OK ) return rc;
@@ -777,7 +799,7 @@ static int prollyCursorClassifyMergeSrc(BtCursor *pCur, int idx){
 }
 
 static int prollyCursorApplyMergeStep(BtCursor *pCur, int dir){
-  int rc = dir>0 ? mergeStepForward(pCur) : mergeStepBackward(pCur);
+  int rc = mergeStep(pCur, dir);
   if( rc==SQLITE_DONE ){
     pCur->eState = CURSOR_INVALID;
   }else if( rc==SQLITE_OK ){
@@ -802,15 +824,68 @@ static SQLITE_INLINE int prollyCursorFinishTreeStep(BtCursor *pCur, int rc){
   return SQLITE_DONE;
 }
 
-int prollyBtCursorNext(BtCursor *pCur, int flags){
+static int prollyBtCursorStepSlow(BtCursor *pCur, int dir){
+  int rc;
+  assert( dir==1 || dir==-1 );
+
+  if( pCur->mmActive ){
+    rc = prollyCursorApplyMergeStep(pCur, dir);
+  }else if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap)
+         && pCur->curIntKey
+         && (pCur->curFlags & (BTCF_ValidNKey|BTCF_DeleteKey))
+         && !(prollyCursorIsValid(&pCur->pCur)
+              && prollyCursorIntKey(&pCur->pCur)==pCur->cachedIntKey) ){
+    /* Tree not on the logical key: resume from cachedIntKey, not the tree. */
+    rc = ensureCursorMutMapOrder(pCur);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = resumeDeactivatedMergedScan(pCur, dir);
+  }else if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
+    ProllyMutMapIter it;
+    int sentinelIdx = dir>0 ? -1 : pCur->pMutMap->nEntries;
+    rc = ensureCursorMutMapOrder(pCur);
+    if( rc!=SQLITE_OK ) return rc;
+    if( prollyCursorIsValid(&pCur->pCur) ){
+      if( pCur->curIntKey ){
+        rc = prollyMutMapIterSeek(&it, pCur->pMutMap, 0, 0,
+                                  prollyCursorIntKey(&pCur->pCur));
+      }else{
+        const u8 *pK; int nK;
+        prollyCursorKey(&pCur->pCur, &pK, &nK);
+        rc = prollyMutMapIterSeek(&it, pCur->pMutMap, pK, nK, 0);
+      }
+      /* Seek is a lower bound; a backward step always uses the prior entry. */
+      if( rc==SQLITE_OK && dir<0 ) it.idx--;
+    }else if( pCur->eState==CURSOR_VALID ){
+      rc = seedMutMapIterFromCursor(pCur, &it);
+      CLEAR_CACHED_PAYLOAD(pCur);
+      if( rc==SQLITE_NOTFOUND ){
+        it.idx = sentinelIdx;
+        rc = SQLITE_OK;
+      }
+    }else{
+      it.idx = sentinelIdx;
+    }
+    if( rc!=SQLITE_OK ) return rc;
+    pCur->mmIdx = it.idx;
+    pCur->mmActive = 1;
+    rc = prollyCursorClassifyMergeSrc(pCur, it.idx);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = prollyCursorApplyMergeStep(pCur, dir);
+  }else{
+    rc = prollyCursorFinishTreeStep(pCur,
+        dir>0 ? prollyCursorNextFastLeaf(&pCur->pCur)
+              : prollyCursorPrev(&pCur->pCur));
+    if( rc==SQLITE_DONE ) return rc;
+  }
+  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
+  if( rc==SQLITE_OK && pCur->eState==CURSOR_VALID ){
+    rc = skipDegenerateSchemaRows(pCur, dir, 0);
+  }
+  return rc;
+}
+
+static SQLITE_NOINLINE int prollyBtCursorNextSlow(BtCursor *pCur){
   int rc, immediate;
-  (void)flags;
-  pCur->pCur.bWriteScan = (pCur->curFlags & BTCF_WriteFlag) ? 1 : 0;
-  if( pCur->pCur.bWriteScan && pCur->nWriteStep<0xffffffff ) pCur->nWriteStep++;
-
-  rc = prollyBtCursorNextFastIntLeaf(pCur);
-  if( rc!=SQLITE_NOTFOUND ) return rc;
-
   rc = prollyBtCursorNextFastMergedLeaf(pCur);
   if( rc!=SQLITE_NOTFOUND ) return rc;
 
@@ -830,138 +905,70 @@ int prollyBtCursorNext(BtCursor *pCur, int flags){
     return rc;
   }
 
-  if( pCur->mmActive ){
-    rc = prollyCursorApplyMergeStep(pCur, 1);
-  }else if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap)
-         && pCur->curIntKey
-         && (pCur->curFlags & (BTCF_ValidNKey|BTCF_DeleteKey))
-         && !(prollyCursorIsValid(&pCur->pCur)
-              && prollyCursorIntKey(&pCur->pCur)==pCur->cachedIntKey) ){
-    /* Tree not on the logical key: resume from cachedIntKey, not the tree. */
-    rc = ensureCursorMutMapOrder(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = resumeDeactivatedMergedScan(pCur, 1);
-  }else if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
-    ProllyMutMapIter it;
-    rc = ensureCursorMutMapOrder(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    if( pCur->curIntKey && prollyCursorIsValid(&pCur->pCur) ){
-      rc = prollyMutMapIterSeek(&it, pCur->pMutMap, 0, 0,
-                                prollyCursorIntKey(&pCur->pCur));
-    }else if( !pCur->curIntKey && prollyCursorIsValid(&pCur->pCur) ){
-      const u8 *pK; int nK;
-      prollyCursorKey(&pCur->pCur, &pK, &nK);
-      rc = prollyMutMapIterSeek(&it, pCur->pMutMap, pK, nK, 0);
-    }else if( pCur->eState==CURSOR_VALID ){
-      rc = seedMutMapIterFromCursor(pCur, &it);
-      CLEAR_CACHED_PAYLOAD(pCur);
-      if( rc==SQLITE_NOTFOUND ){
-        it.idx = -1;
-        rc = SQLITE_OK;
-      }
-    }else{
-      it.idx = -1;
-    }
-    if( rc!=SQLITE_OK ) return rc;
-    pCur->mmIdx = it.idx;
-    pCur->mmActive = 1;
-    rc = prollyCursorClassifyMergeSrc(pCur, it.idx);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = prollyCursorApplyMergeStep(pCur, 1);
-  }else{
-    rc = prollyCursorFinishTreeStep(pCur, prollyCursorNextFastLeaf(&pCur->pCur));
-    if( rc==SQLITE_DONE ) return rc;
+  return prollyBtCursorStepSlow(pCur, 1);
+}
+
+SQLITE_NOINLINE int prollyBtCursorNext(BtCursor *pCur, int flags){
+  int rc;
+  (void)flags;
+  if( (pCur->curFlags & BTCF_WriteFlag)!=0 ){
+    pCur->pCur.bWriteScan = 1;
+    if( pCur->nWriteStep<0xffffffff ) pCur->nWriteStep++;
   }
-  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
-  if( rc==SQLITE_OK && pCur->eState==CURSOR_VALID ){
-    rc = skipDegenerateSchemaRows(pCur, 1, 0);
-  }
-  return rc;
+
+  rc = pCur->curIntKey
+       ? prollyBtCursorNextFastIntLeaf(pCur)
+       : prollyBtCursorNextFastBlobLeaf(pCur);
+  if( rc!=SQLITE_NOTFOUND ) return rc;
+  return prollyBtCursorNextSlow(pCur);
 }
 int sqlite3BtreeNext(BtCursor *pCur, int flags){
   if( !pCur ) return SQLITE_DONE;
-  if( pCur->pCurOps==&prollyCursorOps ){
-    return btreeReadResult(pCur->pBtree, prollyBtCursorNext(pCur, flags));
-  }
-  return btreeReadResult(pCur->pBtree,
-      pCur->pCurOps->xNext(pCur, flags));
+  if( pCur->pOrigCursor ) return origBtreeNext(pCur->pOrigCursor, flags);
+  return cursorNavReadResult(pCur->pBtree, prollyBtCursorNext(pCur, flags));
+}
+SQLITE_OPT_INLINE int sqlite3BtreeNextFast(BtCursor *pCur, int flags){
+  if( pCur && pCur->pOrigCursor ) return origBtreeNext(pCur->pOrigCursor, flags);
+  return sqlite3BtreeNext(pCur, flags);
 }
 
 int prollyBtCursorPrevious(BtCursor *pCur, int flags){
   int rc, immediate;
   (void)flags;
-
   rc = prollyBtCursorStepPrologue(pCur, -1, &immediate);
   if( immediate ) return rc;
-
-  if( pCur->mmActive ){
-    rc = prollyCursorApplyMergeStep(pCur, -1);
-  }else if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap)
-         && pCur->curIntKey
-         && (pCur->curFlags & (BTCF_ValidNKey|BTCF_DeleteKey))
-         && !(prollyCursorIsValid(&pCur->pCur)
-              && prollyCursorIntKey(&pCur->pCur)==pCur->cachedIntKey) ){
-    rc = ensureCursorMutMapOrder(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = resumeDeactivatedMergedScan(pCur, -1);
-  }else if( pCur->pMutMap && !prollyMutMapIsEmpty(pCur->pMutMap) ){
-    ProllyMutMapIter it;
-    rc = ensureCursorMutMapOrder(pCur);
-    if( rc!=SQLITE_OK ) return rc;
-    /* Seek is a lower bound; a backward step always uses the prior entry. */
-    if( pCur->curIntKey && prollyCursorIsValid(&pCur->pCur) ){
-      rc = prollyMutMapIterSeek(&it, pCur->pMutMap, 0, 0,
-                                prollyCursorIntKey(&pCur->pCur));
-      if( rc!=SQLITE_OK ) return rc;
-      it.idx--;
-    }else if( !pCur->curIntKey && prollyCursorIsValid(&pCur->pCur) ){
-      const u8 *pK; int nK;
-      prollyCursorKey(&pCur->pCur, &pK, &nK);
-      rc = prollyMutMapIterSeek(&it, pCur->pMutMap, pK, nK, 0);
-      if( rc!=SQLITE_OK ) return rc;
-      it.idx--;
-    }else if( pCur->eState==CURSOR_VALID ){
-      rc = seedMutMapIterFromCursor(pCur, &it);
-      CLEAR_CACHED_PAYLOAD(pCur);
-      if( rc==SQLITE_NOTFOUND ){
-        it.idx = pCur->pMutMap->nEntries;
-        rc = SQLITE_OK;
-      }
-    }else{
-      it.idx = pCur->pMutMap->nEntries;
-    }
-    if( rc!=SQLITE_OK ) return rc;
-    pCur->mmIdx = it.idx;
-    pCur->mmActive = 1;
-    rc = prollyCursorClassifyMergeSrc(pCur, it.idx);
-    if( rc!=SQLITE_OK ) return rc;
-    rc = prollyCursorApplyMergeStep(pCur, -1);
-  }else{
-    rc = prollyCursorFinishTreeStep(pCur, prollyCursorPrev(&pCur->pCur));
-    if( rc==SQLITE_DONE ) return rc;
-  }
-  pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidNKey|BTCF_DeleteKey);
-  if( rc==SQLITE_OK && pCur->eState==CURSOR_VALID ){
-    rc = skipDegenerateSchemaRows(pCur, -1, 0);
-  }
-  return rc;
+  return prollyBtCursorStepSlow(pCur, -1);
 }
 int sqlite3BtreePrevious(BtCursor *pCur, int flags){
   if( !pCur ) return SQLITE_DONE;
-  return btreeReadResult(pCur->pBtree,
-      pCur->pCurOps->xPrevious(pCur, flags));
+  if( pCur->pOrigCursor ) return origBtreePrevious(pCur->pOrigCursor, flags);
+  return cursorNavReadResult(pCur->pBtree, prollyBtCursorPrevious(pCur, flags));
+}
+SQLITE_OPT_INLINE int sqlite3BtreePreviousFast(BtCursor *pCur, int flags){
+  if( pCur && pCur->pOrigCursor ) return origBtreePrevious(pCur->pOrigCursor, flags);
+  return sqlite3BtreePrevious(pCur, flags);
 }
 
-int prollyBtCursorEof(BtCursor *pCur){
-  if( pCur->eState==CURSOR_FAULT ) return 1;
+int cursorEnsureMaterialized(BtCursor *pCur, int bFaultOnErr){
+  if( pCur->eState==CURSOR_FAULT ){
+    return pCur->skipNext ? pCur->skipNext : SQLITE_ABORT;
+  }
   if( pCur->deferredMergedSeek && pCur->pMutMap ){
     int rc = materializeDeferredMergedSeekBackward(pCur);
     if( rc!=SQLITE_OK ){
-      pCur->eState = CURSOR_FAULT;
-      pCur->skipNext = btreeReadResult(pCur->pBtree, rc);
-      return 1;
+      if( bFaultOnErr ){
+        pCur->eState = CURSOR_FAULT;
+        pCur->skipNext = cursorNavReadResult(pCur->pBtree, rc);
+      }
+      return rc;
     }
+    if( pCur->eState!=CURSOR_VALID ) return SQLITE_ABORT;
   }
+  return SQLITE_OK;
+}
+
+int prollyBtCursorEof(BtCursor *pCur){
+  if( cursorEnsureMaterialized(pCur, 1)!=SQLITE_OK ) return 1;
   return (pCur->eState!=CURSOR_VALID);
 }
 
@@ -969,13 +976,17 @@ int prollyBtCursorEof(BtCursor *pCur){
 int doltliteBtreeCursorFaultCode(BtCursor *pCur){
   if( !pCur || pCur->pCurOps!=&prollyCursorOps ) return SQLITE_OK;
   if( pCur->eState!=CURSOR_FAULT ) return SQLITE_OK;
-  return btreeReadResult(pCur->pBtree,
+  return cursorNavReadResult(pCur->pBtree,
       pCur->skipNext ? pCur->skipNext : SQLITE_ERROR);
 }
 
 int sqlite3BtreeEof(BtCursor *pCur){
   if( !pCur ) return 1;
-  return pCur->pCurOps->xEof(pCur);
+  if( pCur->pOrigCursor ) return origBtreeEof(pCur->pOrigCursor);
+  if( !pCur->deferredMergedSeek && pCur->eState!=CURSOR_FAULT ){
+    return (pCur->eState!=CURSOR_VALID);
+  }
+  return prollyBtCursorEof(pCur);
 }
 
 int prollyBtCursorIsEmpty(BtCursor *pCur, int *pRes){
@@ -995,6 +1006,7 @@ int prollyBtCursorIsEmpty(BtCursor *pCur, int *pRes){
 }
 int sqlite3BtreeIsEmpty(BtCursor *pCur, int *pRes){
   if( !pCur ) { *pRes = 1; return SQLITE_OK; }
+  if( pCur->pOrigCursor ) return origBtreeIsEmpty(pCur->pOrigCursor, pRes);
   return pCur->pCurOps->xIsEmpty(pCur, pRes);
 }
 
@@ -1017,18 +1029,54 @@ int sqlite3BtreeProllyIndexRowid(BtCursor *pCur, i64 *pRowid){
     return SQLITE_OK;
   }
 
-  if( pCur->mmActive
-   && (pCur->mergeSrc==MERGE_SRC_MUT || pCur->mergeSrc==MERGE_SRC_BOTH) ){
-    ProllyMutMapEntry *e;
-    int rc = currentMutMapEntry(pCur, &e);
-    if( rc!=SQLITE_OK ) return rc;
-    if( !e ) return SQLITE_NOTFOUND;
-    pKey = e->pKey;
-    nKey = e->nKey;
-  }else if( prollyCursorIsValid(&pCur->pCur) ){
-    prollyCursorKey(&pCur->pCur, &pKey, &nKey);
+  if( !pCur->mmActive ){
+    ProllyCursor *pProllyCur = &pCur->pCur;
+    ProllyCursorLevel *pLevel;
+    if( pProllyCur->eState!=PROLLY_CURSOR_VALID ) return SQLITE_NOTFOUND;
+    pLevel = &pProllyCur->aLevel[pProllyCur->iLevel];
+    prollyBtreeNodeKeyInline(&pLevel->pEntry->node, pLevel->idx, &pKey, &nKey);
   }else{
-    return SQLITE_NOTFOUND;
+    rc = currentMergedKey(pCur, &pKey, &nKey);
+    if( rc!=SQLITE_OK ) return rc;
+  }
+
+  /* O(1) fast path: all-ASC key of nAllField 9-byte exact SORTKEY_NUM fields.
+  ** Every field boundary is verified (pKey[i*9]==SORTKEY_NUM rules out 10B
+  ** DESC terminators and 18B wide numeric continuations). */
+  if( pCur->pKeyInfo && pCur->pKeyInfo->nAllField>0
+   && (cursorKeyInfoFlags(pCur) & CUR_KI_HAS_DESC)==0 ){
+    int nAll = (int)pCur->pKeyInfo->nAllField;
+    if( nKey == nAll * 9 ){
+      int i;
+      int allNum = 1;
+      for(i=0; i<nAll; i++){
+        if( pKey[i*9]!=SORTKEY_NUM ){
+          allNum = 0;
+          break;
+        }
+      }
+      if( allNum ){
+        i64 iv = 0;
+        if( sortKeyDecodeExactInt9(pKey + nKey - 8, &iv) ){
+          *pRowid = iv;
+          return SQLITE_OK;
+        }
+        return SQLITE_CORRUPT_BKPT;
+      }
+    }else if( nKey>=11 && pKey[nKey - 11]==0x00 && pKey[nKey - 10]==0x00
+           && pKey[nKey - 9]==SORTKEY_NUM ){
+      i64 iv = 0;
+      if( sortKeyDecodeExactInt9(pKey + nKey - 8, &iv) ){
+#ifdef SQLITE_DEBUG
+        SortKeyField chk;
+        assert( sortKeyFieldAt(pKey, nKey, pCur->pKeyInfo, -1, &chk, 0, 0)==SQLITE_OK );
+        assert( chk.eType==SORTKEY_NUM && !chk.isReal && chk.iVal==iv );
+#endif
+        *pRowid = iv;
+        return SQLITE_OK;
+      }
+      return SQLITE_CORRUPT_BKPT;
+    }
   }
 
   /* The rowid is the last key field, always an exact integer in the key
@@ -1040,6 +1088,12 @@ int sqlite3BtreeProllyIndexRowid(BtCursor *pCur, i64 *pRowid){
   if( f.eType!=SORTKEY_NUM || f.isReal ) return SQLITE_CORRUPT_BKPT;
   *pRowid = f.iVal;
   return SQLITE_OK;
+}
+
+int sqlite3BtreeProllySortKeyFieldCached(
+  BtCursor *pCur, int iField, SortKeyField *pField, u32 *aSerial, int bSameRow
+){
+  return prollyCursorSortKeyFieldCachedImpl(pCur, iField, pField, aSerial, bSameRow);
 }
 
 void prollyBtCursorCursorPin(BtCursor *pCur){
@@ -1062,6 +1116,7 @@ void sqlite3BtreeCursorUnpin(BtCursor *pCur){
 
 void prollyBtCursorCursorHintFlags(BtCursor *pCur, unsigned x){
   pCur->hints = (u8)(x & 0xFF);
+  pCur->eqSeekMatch = 0;
 }
 void sqlite3BtreeCursorHintFlags(BtCursor *pCur, unsigned x){
   pCur->pCurOps->xCursorHintFlags(pCur, x);
@@ -1077,7 +1132,8 @@ int prollyBtCursorCursorHasHint(BtCursor *pCur, unsigned int mask){
   return (pCur->hints & mask) != 0;
 }
 int sqlite3BtreeCursorHasHint(BtCursor *pCur, unsigned int mask){
-  return pCur->pCurOps->xCursorHasHint(pCur, mask);
+  if( pCur->pOrigCursor ) return origBtreeCursorHasHint(pCur->pOrigCursor, mask);
+  return (pCur->hints & mask) != 0;
 }
 
 BtCursor *sqlite3BtreeFakeValidCursor(void){
@@ -1106,6 +1162,7 @@ int prollyBtCursorCursorIsValidNN(BtCursor *pCur){
   return pCur->eState==CURSOR_VALID;
 }
 int sqlite3BtreeCursorIsValidNN(BtCursor *pCur){
+  if( pCur->pOrigCursor ) return origBtreeCursorIsValidNN(pCur->pOrigCursor);
   return pCur->pCurOps->xCursorIsValidNN(pCur);
 }
 

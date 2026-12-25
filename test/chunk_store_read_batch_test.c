@@ -1,11 +1,8 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_remote.h"
-#include <stdio.h>
-#include <string.h>
+#include "lib/c_test_common.h"
 
-static int nPass;
-static int nFail;
 static const sqlite3_io_methods *pMethods;
 static i64 iFirst, iLast, iFault = -1;
 static int nReadCall, nMaxRead, bIoError;
@@ -24,14 +21,6 @@ static void *testRealloc(void *p, int n){
   return allocator.xRealloc(p, n);
 }
 
-static void check(const char *zName, int ok){
-  if( ok ) nPass++;
-  else{
-    nFail++;
-    fprintf(stderr, "FAIL: %s\n", zName);
-  }
-}
-
 static int countedRead(sqlite3_file *pFile, void *pBuf, int n, i64 off){
   int rc;
   if( off>=iFirst && off<iLast ){
@@ -48,7 +37,7 @@ static int countedRead(sqlite3_file *pFile, void *pBuf, int n, i64 off){
 
 static void fill(u8 *p, int n, int value){
   memset(p, value, n);
-  if( n>=sizeof(value) ) memcpy(p, &value, sizeof(value));
+  if( n>=(int)sizeof(value) ) memcpy(p, &value, sizeof(value));
 }
 
 static int readAll(ChunkStore *cs, const ProllyHash *aHash, int nHash,
@@ -74,7 +63,7 @@ static void freeResults(u8 **apData, int n){
 }
 
 static void testFile(void){
-  const char *zPath = "test_chunk_store_read_batch.db";
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_chunk_store_read_batch.db";
   ChunkStore cs;
   ChunkIndexEntry aEntry[40];
   ProllyHash aHash[40], aRequest[40], large, empty, missing, pending;
@@ -84,8 +73,7 @@ static void testFile(void){
   sqlite3_io_methods methods;
   int i, nRead, nScalar, rc;
 
-  remove(zPath);
-  remove(".test_chunk_store_read_batch.db-lock");
+  dlTestRemoveDb(zPath);
   rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), zPath,
                       SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
   check("file open", rc==SQLITE_OK);
@@ -138,7 +126,7 @@ static void testFile(void){
         && memcmp(apData[i], data, 4096)==0);
   }
   check("fewer data reads", nScalar==40 && nReadCall<nScalar/2);
-  check("bounded reads", nMaxRead<=CHUNK_READ_BATCH_BYTES);
+  check("bounded reads", nMaxRead<=CHUNK_READ_BATCH_LARGE_BYTES);
   printf("data reads: scalar=%d batch=%d max_bytes=%d\n",
          nScalar, nReadCall, nMaxRead);
   freeResults(apData, 40);
@@ -146,7 +134,14 @@ static void testFile(void){
   aRequest[1] = aHash[2];
   nReadCall = nMaxRead = 0;
   rc = readAll(&cs, aRequest, 2, apData, anData);
-  check("skip unrequested chunk gap", rc==SQLITE_OK && nReadCall==2
+  check("coalesce small unrequested chunk gap", rc==SQLITE_OK && nReadCall==1
+        && nMaxRead<=CHUNK_READ_BATCH_BYTES);
+  freeResults(apData, 2);
+  aRequest[0] = aHash[0];
+  aRequest[1] = aHash[4];
+  nReadCall = nMaxRead = 0;
+  rc = readAll(&cs, aRequest, 2, apData, anData);
+  check("skip large unrequested chunk gap", rc==SQLITE_OK && nReadCall==2
         && nMaxRead==4100);
   freeResults(apData, 2);
 
@@ -240,8 +235,7 @@ static void testFile(void){
   }
   chunkStoreClose(&cs);
   sqlite3_free(data);
-  remove(zPath);
-  remove(".test_chunk_store_read_batch.db-lock");
+  dlTestRemoveDb(zPath);
 }
 
 static void testMemory(void){
@@ -286,7 +280,7 @@ static void testMemory(void){
 }
 
 static void testDeferredOpenGet(void){
-  const char *zPath = "test_chunk_store_deferred_get.db";
+  const char *zPath = DOLTLITE_TEST_TMPDIR "/test_chunk_store_deferred_get.db";
   const char *zPayload = "deferred open chunk payload";
   int nPayload = (int)strlen(zPayload);
   sqlite3_vfs *pVfs = sqlite3_vfs_find(0);
@@ -296,8 +290,7 @@ static void testDeferredOpenGet(void){
   int nData = 0;
   int rc;
 
-  remove(zPath);
-  remove(".test_chunk_store_deferred_get.db-lock");
+  dlTestRemoveDb(zPath);
   memset(&writer, 0, sizeof(writer));
   memset(&reader, 0, sizeof(reader));
   rc = chunkStoreOpen(&writer, pVfs, zPath,
@@ -315,7 +308,7 @@ static void testDeferredOpenGet(void){
   if( rc==SQLITE_OK ) rc = sqlite3OsLock(writer.file.pFile, SQLITE_LOCK_EXCLUSIVE);
   check("deferred get writer exclusive lock", rc==SQLITE_OK);
 
-  rc = chunkStoreOpenDeferred(&reader, pVfs, zPath, SQLITE_OPEN_READWRITE);
+  rc = chunkStoreOpenDeferred(&reader, pVfs, zPath, SQLITE_OPEN_READWRITE, 0);
   check("deferred get reader open", rc==SQLITE_OK);
   check("deferred get openPending with open file",
         reader.openPending!=0 && reader.file.pFile!=0);
@@ -331,8 +324,116 @@ static void testDeferredOpenGet(void){
   sqlite3_free(pData);
   chunkStoreClose(&reader);
   chunkStoreClose(&writer);
-  remove(zPath);
-  remove(".test_chunk_store_deferred_get.db-lock");
+  dlTestRemoveDb(zPath);
+}
+
+static void testStagingHTAndMemSlab(void){
+  ChunkStore cs;
+  ProllyHash aCommit[120];
+  ProllyHash aPend[96];
+  ProllyHash hMissing;
+  u8 buf[128];
+  const u8 *pBorrow = 0;
+  void *pSeg = 0;
+  int nBorrow = 0;
+  sqlite3_int64 memBefore = sqlite3_memory_used();
+  int i, j, has, rc, nSegAfterSeed;
+
+  memset(&cs, 0, sizeof(cs));
+  rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:", SQLITE_OPEN_CREATE);
+  check("slab_open", rc==SQLITE_OK);
+  if( rc!=SQLITE_OK ) return;
+
+  /* Seed an initial index so small commits stay on the recent fast path. */
+  for(i=0; i<40; i++){
+    memset(buf, (u8)(i + 1), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x11;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aCommit[0]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("slab_seed_put", rc==SQLITE_OK);
+  rc = chunkStoreCommit(&cs);
+  check("slab_seed_commit", rc==SQLITE_OK && cs.index.nIndex==40);
+  nSegAfterSeed = cs.staging.nMemSeg;
+
+  /* 80 small commits pack into the active slab and keep recentHT synced. */
+  for(i=0; i<80; i++){
+    memset(buf, (u8)(i + 5), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x22;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aCommit[i]);
+    if( rc==SQLITE_OK ) rc = chunkStoreCommit(&cs);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("slab_small_commits", rc==SQLITE_OK && cs.staging.nRecent==80);
+  check("slab_reused_without_per_commit_seg",
+        cs.staging.nMemSeg <= nSegAfterSeed + 2);
+  check("slab_recent_ht_synced",
+        cs.staging.recentHT.aBucket!=0
+        && cs.staging.recentHT.nBuilt==cs.staging.nRecent
+        && cs.staging.recentHT.aBloom!=0);
+
+  /* Borrow directly from active slab and verify trailing zero pad. */
+  rc = chunkStoreBorrow(&cs, &aCommit[79], &pBorrow, &nBorrow, &pSeg);
+  {
+    int padOk = 1;
+    if( rc==SQLITE_OK ){
+      for(j=0; j<CHUNK_STORE_BORROW_PAD; j++){
+        if( pBorrow[nBorrow + j]!=0 ) padOk = 0;
+      }
+    }
+    check("slab_active_borrow",
+          rc==SQLITE_OK && pBorrow!=0 && pSeg!=0
+          && nBorrow==(int)sizeof(buf) && pBorrow[0]==79 && padOk);
+  }
+
+  /* Verify recentHT + Bloom hits and misses. */
+  prollyHashCompute((const u8*)"absent-chunk-key", 16, &hMissing);
+  has = 1;
+  check("slab_recent_absent",
+        chunkStoreHas(&cs, &hMissing, &has)==SQLITE_OK && has==0);
+  has = 0;
+  check("slab_recent_present",
+        chunkStoreHas(&cs, &aCommit[79], &has)==SQLITE_OK && has==1);
+
+  /* Stage 96 pending chunks to exercise inline pendingHT + Bloom updates. */
+  for(i=0; i<96; i++){
+    memset(buf, (u8)(i + 9), sizeof(buf));
+    buf[0] = (u8)i;
+    buf[1] = 0x33;
+    rc = chunkStorePut(&cs, buf, (int)sizeof(buf), &aPend[i]);
+    if( rc!=SQLITE_OK ) break;
+  }
+  check("slab_pending_stage",
+        rc==SQLITE_OK && cs.staging.nPending==96
+        && cs.staging.pendingHT.aBucket!=0
+        && cs.staging.pendingHT.nBuilt==96
+        && cs.staging.pendingHT.aBloom!=0);
+  has = 0;
+  check("slab_pending_present",
+        chunkStoreHas(&cs, &aPend[95], &has)==SQLITE_OK && has==1);
+  has = 1;
+  check("slab_pending_absent",
+        chunkStoreHas(&cs, &hMissing, &has)==SQLITE_OK && has==0);
+
+  /* Rollback discards uncommitted tail while preserving committed active slab. */
+  chunkStoreRollback(&cs);
+  has = 1;
+  check("slab_rb_clears_pending",
+        cs.staging.nPending==0
+        && cs.staging.pendingHT.nBuilt==0
+        && cs.staging.nWriteBuf==cs.staging.nCommittedWriteBuf
+        && chunkStoreHas(&cs, &aPend[95], &has)==SQLITE_OK && has==0);
+  has = 0;
+  check("slab_rb_keeps_committed",
+        chunkStoreHas(&cs, &aCommit[79], &has)==SQLITE_OK && has==1);
+
+  /* Borrowed active segment survives store close until released. */
+  chunkStoreClose(&cs);
+  check("slab_borrow_survives_close", pBorrow!=0 && pBorrow[0]==79);
+  chunkStoreBorrowRelease(pSeg);
+  check("slab_no_leak", sqlite3_memory_used()==memBefore);
 }
 
 int main(void){
@@ -346,9 +447,9 @@ int main(void){
   testFile();
   testMemory();
   testDeferredOpenGet();
-  printf("%d passed, %d failed\n", nPass, nFail);
+  testStagingHTAndMemSlab();
   sqlite3_shutdown();
-  return nFail ? 1 : 0;
+  return dlTestSummary();
 }
 
 #else

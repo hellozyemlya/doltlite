@@ -2,6 +2,7 @@
 
 #include "sqliteInt.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include "doltlite_vtab_util.h"
 #include "prolly_cursor.h"
 #include "doltlite_record.h"
@@ -33,6 +34,7 @@ struct DoltliteNonlocal {
   int bStale;
   NonlocalAttach *aAttach;
   int nAttach;
+  i64 nextAttachId;
   char **azMissing;
   int nMissing;
   ProllyHash refsSeen;
@@ -56,9 +58,7 @@ static void nonlocalRulesClear(DoltliteNonlocal *p){
 }
 
 static void nonlocalMissingClear(DoltliteNonlocal *p){
-  int i;
-  for(i=0; i<p->nMissing; i++) sqlite3_free(p->azMissing[i]);
-  sqlite3_free(p->azMissing);
+  doltliteFreeStringArray(p->azMissing, p->nMissing);
   p->azMissing = 0;
   p->nMissing = 0;
 }
@@ -95,6 +95,10 @@ static DoltliteNonlocal *nonlocalState(sqlite3 *db, int bCreate){
   return *pp;
 }
 
+static const char *nonlocalSessionBranch(sqlite3 *db){
+  return doltliteIsDetached(db) ? "" : doltliteGetSessionBranch(db);
+}
+
 static const char *nonlocalRuleRef(DoltliteNonlocal *p, const NonlocalRule *r){
   return r->zRef && r->zRef[0] ? r->zRef : p->zBranch;
 }
@@ -127,12 +131,6 @@ static const NonlocalRule *nonlocalMatch(DoltliteNonlocal *p, const char *zName)
   }
   sqlite3_free(zLower);
   return pMatch;
-}
-
-/* A detached connection has no branch of its own, so every branch a rule
-** names is another one. */
-static const char *nonlocalSessionBranch(sqlite3 *db){
-  return doltliteIsDetached(db) ? "" : doltliteGetSessionBranch(db);
 }
 
 static int nonlocalLoadRules(sqlite3 *db, DoltliteNonlocal *p){
@@ -208,7 +206,8 @@ static const char *nonlocalSchemaFor(sqlite3 *db, DoltliteNonlocal *p,
   int i;
   for(i=2; !nonlocalIsCommitRef(db, zRef) && i<db->nDb; i++){
     Btree *q = db->aDb[i].pBt;
-    if( q && doltliteBtreeSameStore(db->aDb[0].pBt, q)
+    if( q && !doltliteNonlocalIsSchema(db->aDb[i].zDbSName)
+     && doltliteBtreeSameStore(db->aDb[0].pBt, q)
      && strcmp(doltliteBtreeBranchName(q), zRef)==0 ){
       return db->aDb[i].zDbSName;
     }
@@ -263,6 +262,17 @@ static char *nonlocalAttachSql(
   }
 }
 
+static char *nonlocalAllocSchema(sqlite3 *db, DoltliteNonlocal *p){
+  char *zSchema = 0;
+  do{
+    sqlite3_free(zSchema);
+    p->nextAttachId++;
+    zSchema = sqlite3_mprintf(NONLOCAL_SCHEMA_PREFIX "%lld", p->nextAttachId);
+    if( !zSchema ) return 0;
+  }while( sqlite3FindDbName(db, zSchema)>=0 );
+  return zSchema;
+}
+
 static int nonlocalAttach(sqlite3 *db, DoltliteNonlocal *p, const char *zRef){
   const char *zFile = sqlite3_db_filename(db, "main");
   ChunkStore *cs = doltliteGetChunkStore(db);
@@ -283,7 +293,7 @@ static int nonlocalAttach(sqlite3 *db, DoltliteNonlocal *p, const char *zRef){
   zTarget = nonlocalTarget(db, zRef);
   if( !zTarget ) return SQLITE_NOMEM;
   zRefCopy = sqlite3_mprintf("%s", zRef);
-  zSchema = sqlite3_mprintf(NONLOCAL_SCHEMA_PREFIX "%s", zRef);
+  zSchema = nonlocalAllocSchema(db, p);
   zSql = nonlocalAttachSql(zFile, zTarget, zSchema, bNoLock);
   if( !zRefCopy || !zSchema || !zSql ){
     sqlite3_free(zTarget);
@@ -487,8 +497,16 @@ static int nonlocalSync(sqlite3 *db){
   /* A statement stepped while another compiles (a virtual table connecting)
   ** must not sync: the compile has already resolved names by the old rules
   ** and would not be redone. The sync after the compile sees the change. */
-  if( db->init.busy || db->nVdbeExec>0 || db->pParse || db->nDb<1
-   || !doltliteNonlocalSlot(db) ) return 0;
+  if( db->init.busy || db->nVdbeExec>0 || db->pParse || db->nDb<1 ) return 0;
+  if( !doltliteNonlocalSlot(db) ){
+    if( DbHasProperty(db, 0, DB_SchemaLoaded) && db->aDb[0].pSchema ){
+      db->nonlocalNoRules.pSchema = db->aDb[0].pSchema;
+      db->nonlocalNoRules.iCookie = db->aDb[0].pSchema->schema_cookie;
+      db->nonlocalNoRules.iGen = db->aDb[0].pSchema->iGeneration;
+    }
+    db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
+    return 0;
+  }
   /* A checkout unloads the schema. Compiling would load it again, but with
   ** names still redirected by the rules of the branch just left. */
   if( !DbHasProperty(db, 0, DB_SchemaLoaded) ){
@@ -504,6 +522,7 @@ static int nonlocalSync(sqlite3 *db){
   if( pNo->pSchema==db->aDb[0].pSchema
    && pNo->iCookie==pNo->pSchema->schema_cookie
    && pNo->iGen==pNo->pSchema->iGeneration ){
+    db->nonlocalNoRules = *pNo;
     return 0;
   }
   p = nonlocalState(db, 0);
@@ -518,14 +537,20 @@ static int nonlocalSync(sqlite3 *db){
       nDetached = nonlocalDetachUnused(db, p);
       if( bHadRules || nDetached>0 ) nonlocalResetViews(db);
       p->bSyncing = 0;
+      if( p->nRule==0 && p->nAttach==0 ){
+        db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
+      }
       return bHadRules || nDetached>0;
     }
     pNo->pSchema = db->aDb[0].pSchema;
     pNo->iCookie = pNo->pSchema->schema_cookie;
     pNo->iGen = pNo->pSchema->iGeneration;
+    db->nonlocalNoRules = *pNo;
+    db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
     return 0;
   }
   pNo->pSchema = 0;
+  db->nonlocalNoRules.pSchema = 0;
   /* Compiling against a loaded schema opens no transaction, so a peer's
   ** change to the rules would otherwise reach this connection only when the
   ** statement runs, after its names were redirected by the old rules. */
@@ -578,12 +603,13 @@ static int nonlocalSync(sqlite3 *db){
   }
   nonlocalResetViews(db);
   p->bSyncing = 0;
-  if( bReload ){
-    return (bRuleChanged && !bPending) || db->nDb!=nAttach || nDetached>0
-        || nMissing!=0 || p->nMissing!=0
-        || !DbHasProperty(db, 0, DB_SchemaLoaded);
+  if( p->nRule>0 || p->nAttach>0 ){
+    db->mDoltlitePending |= DOLTLITE_PEND_NONLOCAL;
+  }else{
+    db->mDoltlitePending &= (u8)~DOLTLITE_PEND_NONLOCAL;
   }
-  return db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0
+  return (bReload && bRuleChanged && !bPending)
+      || db->nDb!=nAttach || nDetached>0 || nMissing!=0 || p->nMissing!=0
       || !DbHasProperty(db, 0, DB_SchemaLoaded);
 }
 
@@ -710,7 +736,8 @@ int doltliteNonlocalCatalogClaims(
   if( nonlocalIsSystemName(zName) ) return SQLITE_OK;
   rc = doltliteLoadCatalog(db, pCatalog, &aTables, &nTables, 0);
   if( rc!=SQLITE_OK ) return rc;
-  pTable = doltliteFindTableByName(aTables, nTables, "dolt_nonlocal_tables");
+  pTable = doltliteFindTableByNameNoCase(aTables, nTables,
+                                         "dolt_nonlocal_tables");
   if( !pTable ){
     doltliteFreeCatalog(aTables, nTables);
     return SQLITE_OK;
@@ -853,19 +880,6 @@ void doltliteNonlocalNoteUse(Parse *pParse, Table *pTab, const char *zName){
   }
 }
 
-/* Whether this statement reached pTab through a session name. *ppLocal is
-** the session's own table of that name, or 0 when it has none. */
-int doltliteNonlocalLocalTable(Parse *pParse, Table *pTab, Table **ppLocal){
-  DoltliteNonlocalUse *p = sqlite3ParseToplevel(pParse)->pNonlocalUse;
-  for(; p; p=p->pNext){
-    if( p->pTab==pTab ){
-      if( ppLocal ) *ppLocal = sqlite3FindTable(pParse->db, p->zName, "main");
-      return 1;
-    }
-  }
-  return 0;
-}
-
 /* The session name this statement reached pTab through, or 0. */
 const char *doltliteNonlocalLocalName(Parse *pParse, Table *pTab){
   DoltliteNonlocalUse *p = sqlite3ParseToplevel(pParse)->pNonlocalUse;
@@ -873,6 +887,15 @@ const char *doltliteNonlocalLocalName(Parse *pParse, Table *pTab){
     if( p->pTab==pTab ) return p->zName;
   }
   return 0;
+}
+
+/* Whether this statement reached pTab through a session name. *ppLocal is
+** the session's own table of that name, or 0 when it has none. */
+int doltliteNonlocalLocalTable(Parse *pParse, Table *pTab, Table **ppLocal){
+  const char *zName = doltliteNonlocalLocalName(pParse, pTab);
+  if( !zName ) return 0;
+  if( ppLocal ) *ppLocal = sqlite3FindTable(pParse->db, zName, "main");
+  return 1;
 }
 
 static int nonlocalResolveName(
@@ -978,84 +1001,25 @@ int doltliteNonlocalIsSchema(const char *zSchema){
                                      sizeof(NONLOCAL_SCHEMA_PREFIX)-1)==0;
 }
 
-typedef struct NonlocalVtab NonlocalVtab;
-struct NonlocalVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
-static const char *zNonlocalVtabSchema =
+static const DoltliteLazyTableSpec nonlocalLazySpec = {
+  "dolt_nonlocal_tables",
   "CREATE TABLE x(table_name TEXT NOT NULL PRIMARY KEY, target_ref TEXT, "
-  "ref_table TEXT, options TEXT)";
-
-static const char *zNonlocalCreate =
+    "ref_table TEXT, options TEXT)",
   "CREATE TABLE main.dolt_nonlocal_tables("
-  "table_name TEXT NOT NULL, target_ref TEXT, ref_table TEXT, options TEXT, "
-  "PRIMARY KEY(table_name))";
-
-static int nonlocalConnect(sqlite3 *db, void *pAux, int argc,
-    const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-  rc = doltliteVtabConnectSimple(db, zNonlocalVtabSchema,
-      sizeof(NonlocalVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  ((NonlocalVtab*)*ppVtab)->db = db;
-  return SQLITE_OK;
-}
-
-static int nonlocalOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(sqlite3_vtab_cursor));
-}
-
-static int nonlocalMaterialize(NonlocalVtab *p){
-  return doltliteLazyCreateTable(&p->base, p->db, "dolt_nonlocal_tables",
-                                 zNonlocalCreate);
-}
-
-static int nonlocalUpdate(sqlite3_vtab *pBase, int argc, sqlite3_value **argv,
-                          sqlite3_int64 *pRowid){
-  NonlocalVtab *p = (NonlocalVtab*)pBase;
-  sqlite3_stmt *pStmt = 0;
-  const char *zSql;
-  int i;
-  int rc = nonlocalMaterialize(p);
-  if( rc!=SQLITE_OK ) return rc;
-  if( argc==1 ) return SQLITE_OK;
-  if( sqlite3_value_type(argv[0])!=SQLITE_NULL ) return SQLITE_OK;
-  switch( sqlite3_vtab_on_conflict(p->db) ){
-    case SQLITE_REPLACE:
-      zSql = "INSERT OR REPLACE INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)";
-      break;
-    case SQLITE_IGNORE:
-      zSql = "INSERT OR IGNORE INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)";
-      break;
-    default:
-      zSql = "INSERT INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)";
-      break;
-  }
-  rc = sqlite3_prepare_v2(p->db, zSql, -1, &pStmt, 0);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  for(i=0; i<4; i++) sqlite3_bind_value(pStmt, i+1, argv[i+2]);
-  sqlite3_step(pStmt);
-  rc = sqlite3_finalize(pStmt);
-  if( rc!=SQLITE_OK ) return doltliteVtabSetErrmsgFromDb(&p->base, p->db, rc);
-  if( pRowid ) *pRowid = sqlite3_last_insert_rowid(p->db);
-  return SQLITE_OK;
-}
-
-static sqlite3_module doltliteNonlocalModule = {
-  0, 0, nonlocalConnect, doltliteVtabBestIndexEmpty, doltliteVtabDisconnect, 0,
-  nonlocalOpen, doltliteVtabClose, doltliteVtabEmptyFilter,
-  doltliteVtabEmptyNext, doltliteVtabEofAlways, doltliteVtabEmptyColumn,
-  doltliteVtabZeroRowid, nonlocalUpdate, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0
+    "table_name TEXT NOT NULL, target_ref TEXT, ref_table TEXT, options TEXT, "
+    "PRIMARY KEY(table_name))",
+  4,
+  0,
+  0,
+  0,
+  0,
+  "INSERT%s INTO main.dolt_nonlocal_tables VALUES(?,?,?,?)"
 };
 
 int doltliteNonlocalRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_nonlocal_tables",
-                                      &doltliteNonlocalModule, 0);
+                                      doltliteLazyTableModule(),
+                                      (void*)&nonlocalLazySpec);
 }
 
 #endif

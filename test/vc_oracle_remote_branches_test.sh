@@ -4,13 +4,8 @@
 
 set -u
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap 'rm -rf "$TMPROOT"' EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
+vc_oracle_setup "$@" || exit 1
 
 # $seed/$advance/$consume; @REMOTE@ is substituted with the remote URL/dir.
 remote_flow() {
@@ -185,6 +180,13 @@ remote_flow "pull_no_ff_makes_merge_commit" "$SEED" "$MAIN_ADVANCE" \
   "SELECT CONCAT('R|',count(*)) FROM dolt_log; SELECT CONCAT('R|rows|',count(*)) FROM t;"
 remote_flow "pull_squash_stages_without_commit" "$SEED" "$MAIN_ADVANCE" \
   "SELECT dolt_pull('--squash','origin','main');" \
+  "SELECT 'R|'||count(*) FROM dolt_log; SELECT 'R|'||table_name||'|'||staged||'|'||status FROM dolt_status; SELECT 'R|rows|'||count(*) FROM t;" \
+  "SELECT CONCAT('R|',count(*)) FROM dolt_log; SELECT CONCAT('R|',table_name,'|',staged,'|',status) FROM dolt_status; SELECT CONCAT('R|rows|',count(*)) FROM t;"
+
+remote_flow "diverged_pull_squash_stages_without_commit" "$SEED" "$MAIN_ADVANCE" \
+  "INSERT INTO t VALUES (2,'two');
+SELECT dolt_commit('-Am','local');
+SELECT dolt_pull('--squash','origin','main');" \
   "SELECT 'R|'||count(*) FROM dolt_log; SELECT 'R|'||table_name||'|'||staged||'|'||status FROM dolt_status; SELECT 'R|rows|'||count(*) FROM t;" \
   "SELECT CONCAT('R|',count(*)) FROM dolt_log; SELECT CONCAT('R|',table_name,'|',staged,'|',status) FROM dolt_status; SELECT CONCAT('R|rows|',count(*)) FROM t;"
 

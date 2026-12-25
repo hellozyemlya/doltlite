@@ -5,8 +5,8 @@
 #include "prolly_hashset.h"
 #include "prolly_diff.h"
 #include "doltlite_commit.h"
-#include "doltlite_ancestor.h"
 #include "doltlite_internal.h"
+#include "doltlite_diff_vtab.h"
 
 #include <assert.h>
 #include <string.h>
@@ -63,14 +63,6 @@ struct AuditRow {
   i64 toDate;
 };
 
-typedef struct DiffTblVtab DiffTblVtab;
-struct DiffTblVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-  char *zTableName;
-  DoltliteColInfo cols;
-};
-
 typedef struct DiffPair DiffPair;
 struct DiffPair {
 
@@ -112,7 +104,6 @@ struct DiffTblCursor {
   int iPair;
   int pairsDone;
   int isHistory;
-  i64 sliceTime;
 
   int walkActive;
   CmTblInfo *aWalkStack;
@@ -138,76 +129,14 @@ struct DiffTblCursor {
 
   AuditRow row;
   int hasRow;
-  int sourceError;
   int tableMissing;
 };
-
-static int dtMapChunkSourceError(
-  DiffTblCursor *pCur,
-  sqlite3 *db,
-  int sourceRc,
-  int mappedRc
-){
-  int rc = doltliteVtabMapChunkSourceError(
-      pCur->base.pVtab, db, sourceRc, mappedRc);
-  if( rc!=mappedRc ) pCur->sourceError = 1;
-  return rc;
-}
-
-static int dtLoadTableRootOrEmpty(
-  DiffTblCursor *pCur,
-  sqlite3 *db,
-  const ProllyHash *pCatHash,
-  const char *zTableName,
-  ProllyHash *pRoot,
-  u8 *pFlags,
-  ProllyHash *pSchemaHash
-){
-  int rc = doltliteLoadTableRootByName(
-      db, pCatHash, zTableName, pRoot, pFlags, pSchemaHash);
-  if( rc==SQLITE_NOTFOUND ){
-    rc = dtMapChunkSourceError(pCur, db, rc, SQLITE_OK);
-  }
-  return rc;
-}
 
 #define DT_IDX_TO_COMMIT_EQ   0x01
 #define DT_IDX_SLICE          0x02
 #define DT_IDX_RANGE_SPEC     0x04
 #define DT_IDX_FROM_COMMIT_EQ 0x10
 #define DT_IDX_PK_EQ          0x20
-
-static int dtRefError(DiffTblVtab *pVtab, const char *zRef, int rc){
-  const char *zKind;
-  if( rc!=SQLITE_NOTFOUND && rc!=SQLITE_ERROR ) return rc;
-  zKind = rc==SQLITE_NOTFOUND ? "ref not found" : "invalid ref";
-  sqlite3_free(pVtab->base.zErrMsg);
-  pVtab->base.zErrMsg = sqlite3_mprintf(
-      "dolt_diff_%s: %s: %s", pVtab->zTableName, zKind, zRef ? zRef : "");
-  return pVtab->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-}
-
-static int dtArgText(
-  DiffTblVtab *pVtab,
-  sqlite3_value *pValue,
-  const char **pzValue
-){
-  if( sqlite3_value_type(pValue)==SQLITE_NULL ){
-    sqlite3_free(pVtab->base.zErrMsg);
-    pVtab->base.zErrMsg = sqlite3_mprintf(
-        "dolt_diff_%s: invalid argument: NULL", pVtab->zTableName);
-    return pVtab->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  if( doltliteValueHasNul(pValue) ){
-    sqlite3_free(pVtab->base.zErrMsg);
-    pVtab->base.zErrMsg = sqlite3_mprintf(
-        "dolt_diff_%s: invalid argument: contains a NUL byte",
-        pVtab->zTableName);
-    return pVtab->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
-  }
-  *pzValue = (const char*)sqlite3_value_text(pValue);
-  return *pzValue ? SQLITE_OK : SQLITE_NOMEM;
-}
 
 static void clearAuditRow(AuditRow *r){
   sqlite3_free(r->pKeyRec);
@@ -247,19 +176,14 @@ static int pairsAppend(DiffTblCursor *pCur,
                        const ProllyHash *pToCatHash,
                        const ProllyHash *pToSchemaHash,
                        u8 toFlags, i64 toDate){
-  DiffPair *aNew, *r;
-  int nNew;
+  DiffPair *r;
   if( (pCur->zFromFilter[0] && strcmp(pCur->zFromFilter,zFromHex)!=0)
    || (pCur->zToFilter[0] && strcmp(pCur->zToFilter,zToHex)!=0) ){
     return SQLITE_OK;
   }
-  if( pCur->nPairs>=pCur->nPairsAlloc ){
-    nNew = pCur->nPairsAlloc ? pCur->nPairsAlloc*2 : 16;
-    aNew = sqlite3_realloc(pCur->aPairs,
-                           nNew*(int)sizeof(DiffPair));
-    if( !aNew ) return SQLITE_NOMEM;
-    pCur->aPairs = aNew;
-    pCur->nPairsAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pCur->aPairs, &pCur->nPairsAlloc,
+                          pCur->nPairs+1, 16)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
   }
   r = &pCur->aPairs[pCur->nPairs++];
   memset(r, 0, sizeof(*r));
@@ -313,8 +237,10 @@ static int seedWorkingChildInfo(
     memset(&head, 0, sizeof(head));
     rc = doltliteLoadCommit(db, pHeadHash, &head);
     if( rc==SQLITE_OK ){
-      rc = dtLoadTableRootOrEmpty(pCur, db, &head.catalogHash, zTableName,
-                                  &headTblRoot, &headFlags, &headSchemaHash);
+      rc = doltliteVtabLoadTableRootOrEmpty(pCur->base.pVtab, db,
+                                            &head.catalogHash, zTableName, 0,
+                                            &headTblRoot, &headFlags,
+                                            &headSchemaHash, 0);
     }
     doltliteCommitClear(&head);
     if( rc!=SQLITE_OK ) return rc;
@@ -327,9 +253,10 @@ static int seedWorkingChildInfo(
 
   rc = doltliteFlushCatalogToHash(db, &workingCat);
   if( rc!=SQLITE_OK ) return rc;
-  rc = dtLoadTableRootOrEmpty(pCur, db, &workingCat, zTableName,
-                              &workingTblRoot, &workingFlags,
-                              &workingSchemaHash);
+  rc = doltliteVtabLoadTableRootOrEmpty(pCur->base.pVtab, db,
+                                        &workingCat, zTableName, 0,
+                                        &workingTblRoot, &workingFlags,
+                                        &workingSchemaHash, 0);
   if( rc!=SQLITE_OK ) return rc;
   setChildInfo(pInfo, pHeadHash, &workingTblRoot, &workingCat,
                 &workingSchemaHash, workingFlags, zWorking, 0);
@@ -375,16 +302,9 @@ static int registerCommitParents(
 ){
   int i;
   int nParent = doltliteCommitParentCount(pCommit);
-  int nNeeded = pCur->nWalkStack + nParent;
-  if( nNeeded>pCur->nWalkStackAlloc ){
-    int nNew = pCur->nWalkStackAlloc ? pCur->nWalkStackAlloc*2 : 16;
-    CmTblInfo *aNew;
-    if( nNew<nNeeded ) nNew = nNeeded;
-    aNew = sqlite3_realloc64(pCur->aWalkStack,
-                            (sqlite3_uint64)nNew*sizeof(CmTblInfo));
-    if( !aNew ) return SQLITE_NOMEM;
-    pCur->aWalkStack = aNew;
-    pCur->nWalkStackAlloc = nNew;
+  if( DOLTLITE_GROW_ARRAY(&pCur->aWalkStack, &pCur->nWalkStackAlloc,
+                          pCur->nWalkStack + nParent, 16)!=SQLITE_OK ){
+    return SQLITE_NOMEM;
   }
   for(i=0; i<nParent; i++){
     const ProllyHash *pParent = doltliteCommitParentHash(pCommit, i);
@@ -458,9 +378,10 @@ static int walkNextDiffPair(DiffTblCursor *pCur, sqlite3 *db,
     rc = doltliteLoadCommit(db, &pCur->walkCurr.key, &commit);
     if( rc!=SQLITE_OK ) break;
 
-    rc = dtLoadTableRootOrEmpty(pCur, db, &commit.catalogHash,
-                                zTableName, &curTblRoot,
-                                &curFlags, &curSchemaHash);
+    rc = doltliteVtabLoadTableRootOrEmpty(pCur->base.pVtab, db,
+                                          &commit.catalogHash, zTableName, 0,
+                                          &curTblRoot, &curFlags,
+                                          &curSchemaHash, 0);
     if( rc!=SQLITE_OK ){
       doltliteCommitClear(&commit);
       break;
@@ -500,76 +421,22 @@ static int walkNextDiffPair(DiffTblCursor *pCur, sqlite3 *db,
   return rc;
 }
 
-typedef struct DtSliceEnd DtSliceEnd;
-struct DtSliceEnd {
-  ProllyHash catHash;
+typedef struct DtSliceTbl DtSliceTbl;
+struct DtSliceTbl {
   ProllyHash tblRoot;
   ProllyHash schemaHash;
   u8 flags;
-  i64 date;
-  char zLabel[PROLLY_HASH_SIZE*2+1];
 };
 
-static int dtResolveSliceEnd(
-  DiffTblCursor *pCur, sqlite3 *db, const char *zRef,
-  const char *zTableName, DtSliceEnd *pEnd,
-  int *pbRefError
+static int dtLoadSliceTable(
+  DiffTblCursor *pCur, sqlite3 *db, const DoltliteRefEnd *pEnd,
+  const char *zTableName, DtSliceTbl *pTbl
 ){
-  int rc;
-  *pbRefError = 0;
-  memset(pEnd, 0, sizeof(*pEnd));
-
-  rc = doltliteResolveCatalogHashForRef(db, zRef, &pEnd->catHash);
-  if( rc!=SQLITE_OK ){
-    *pbRefError = 1;
-    return rc;
-  }
-
-  if( doltliteRefIsWorking(zRef) || doltliteRefIsStaged(zRef) ){
-    if( !pCur->sliceTime ){
-      rc = sqlite3OsCurrentTimeInt64(db->pVfs, &pCur->sliceTime);
-      if( rc!=SQLITE_OK ) return rc;
-    }
-    pEnd->date = pCur->sliceTime/1000 - 10000*(i64)21086676;
-  }
-
-  if( doltliteRefIsWorking(zRef) ){
-    rc = doltliteGetWorkingTableState(db, zTableName, &pEnd->tblRoot,
-                                      &pEnd->flags, &pEnd->schemaHash);
-    if( rc==SQLITE_NOTFOUND ){
-      rc = dtMapChunkSourceError(pCur, db, rc, SQLITE_OK);
-    }
-    if( rc!=SQLITE_OK ) return rc;
-    memcpy(pEnd->zLabel, "WORKING", 8);
-    return SQLITE_OK;
-  }
-
-  rc = dtLoadTableRootOrEmpty(pCur, db, &pEnd->catHash, zTableName,
-                              &pEnd->tblRoot, &pEnd->flags,
-                              &pEnd->schemaHash);
-  if( rc!=SQLITE_OK ) return rc;
-
-  if( doltliteRefIsStaged(zRef) ){
-    memcpy(pEnd->zLabel, "STAGED", 7);
-    return SQLITE_OK;
-  }
-
-  {
-    ProllyHash commitHash;
-    DoltliteCommit commit;
-    memset(&commit, 0, sizeof(commit));
-    rc = doltliteResolveRef(db, zRef, &commitHash);
-    if( rc!=SQLITE_OK ){
-      *pbRefError = 1;
-      return rc;
-    }
-    rc = doltliteLoadCommit(db, &commitHash, &commit);
-    if( rc!=SQLITE_OK ) return rc;
-    pEnd->date = commit.timestamp;
-    doltliteCommitClear(&commit);
-    doltliteHashToHex(&commitHash, pEnd->zLabel);
-  }
-  return SQLITE_OK;
+  memset(pTbl, 0, sizeof(*pTbl));
+  return doltliteVtabLoadTableRootOrEmpty(
+      pCur->base.pVtab, db, &pEnd->catHash, zTableName,
+      pEnd->isWorking ? DOLTLITE_LOAD_ROOT_WORKING : 0,
+      &pTbl->tblRoot, &pTbl->flags, &pTbl->schemaHash, 0);
 }
 
 /* The table under its other name at the end of the range where this name
@@ -583,28 +450,19 @@ static int dtSliceRenameMate(
   char **pzMate
 ){
   struct TableEntry *aFrom = 0, *aTo = 0;
-  struct TableEntry *pKnown = 0, *pMate = 0, *pBack = 0;
+  struct TableEntry *pKnown = 0, *pMate = 0;
   int nFrom = 0, nTo = 0;
-  int i;
   int rc;
   *pzMate = 0;
   rc = doltliteLoadCatalog(db, pFromCat, &aFrom, &nFrom, 0);
   if( rc==SQLITE_OK ) rc = doltliteLoadCatalog(db, pToCat, &aTo, &nTo, 0);
   if( rc!=SQLITE_OK ) goto mate_done;
-  for(i=0; i<(bNameIsTo ? nTo : nFrom); i++){
-    struct TableEntry *pE = bNameIsTo ? &aTo[i] : &aFrom[i];
-    if( pE->zName && sqlite3_stricmp(pE->zName, zName)==0 ){
-      pKnown = pE;
-      break;
-    }
-  }
+  pKnown = doltliteFindTableByNameNoCase(bNameIsTo ? aTo : aFrom,
+                                         bNameIsTo ? nTo : nFrom, zName);
   if( !pKnown ) goto mate_done;
-  rc = doltliteCatalogRenameMate(db, aFrom, nFrom, aFrom, nFrom, aTo, nTo,
-                                 pKnown, !bNameIsTo, &pMate);
-  if( rc!=SQLITE_OK || !pMate ) goto mate_done;
-  rc = doltliteCatalogRenameMate(db, aFrom, nFrom, aFrom, nFrom, aTo, nTo,
-                                 pMate, bNameIsTo, &pBack);
-  if( rc==SQLITE_OK && pBack==pKnown && pMate->zName ){
+  rc = doltliteCatalogRenamePartner(db, 0, 0, aFrom, nFrom, aTo, nTo,
+                                    pKnown, !bNameIsTo, &pMate);
+  if( rc==SQLITE_OK && pMate && pMate->zName ){
     *pzMate = sqlite3_mprintf("%s", pMate->zName);
     if( !*pzMate ) rc = SQLITE_NOMEM;
   }
@@ -618,35 +476,26 @@ static int buildSliceDiffPair(
   DiffTblCursor *pCur,
   sqlite3 *db,
   const char *zTableName,
-  const char *zFromRef,
-  const char *zToRef,
-  const char **pzBadRef
+  const DoltliteRefRange *pRange
 ){
-  DtSliceEnd from, to;
-  int bRefError = 0;
+  DtSliceTbl from, to;
   int rc;
 
-  *pzBadRef = 0;
-  if( !zFromRef || !zToRef ) return SQLITE_OK;
-
-  rc = dtResolveSliceEnd(
-      pCur, db, zFromRef, zTableName, &from, &bRefError);
-  if( bRefError ) *pzBadRef = zFromRef;
+  rc = dtLoadSliceTable(pCur, db, &pRange->from, zTableName, &from);
   if( rc!=SQLITE_OK ) return rc;
-  rc = dtResolveSliceEnd(
-      pCur, db, zToRef, zTableName, &to, &bRefError);
-  if( bRefError ) *pzBadRef = zToRef;
+  rc = dtLoadSliceTable(pCur, db, &pRange->to, zTableName, &to);
   if( rc!=SQLITE_OK ) return rc;
 
   if( prollyHashIsEmpty(&from.schemaHash)!=prollyHashIsEmpty(&to.schemaHash) ){
     int bMissingFrom = prollyHashIsEmpty(&from.schemaHash);
     char *zMate = 0;
-    rc = dtSliceRenameMate(db, &from.catHash, &to.catHash, zTableName,
-                           bMissingFrom, &zMate);
+    rc = dtSliceRenameMate(db, &pRange->from.catHash, &pRange->to.catHash,
+                           zTableName, bMissingFrom, &zMate);
     if( rc!=SQLITE_OK ) return rc;
     if( zMate ){
-      rc = dtResolveSliceEnd(pCur, db, bMissingFrom ? zFromRef : zToRef,
-                             zMate, bMissingFrom ? &from : &to, &bRefError);
+      rc = dtLoadSliceTable(pCur, db,
+                            bMissingFrom ? &pRange->from : &pRange->to,
+                            zMate, bMissingFrom ? &from : &to);
       if( rc!=SQLITE_OK ){
         sqlite3_free(zMate);
         return rc;
@@ -672,47 +521,12 @@ static int buildSliceDiffPair(
 
   if( !from.flags ) from.flags = to.flags;
   if( !to.flags ) to.flags = from.flags;
-  return pairsAppend(pCur, from.zLabel, &from.tblRoot, &from.catHash,
-                     &from.schemaHash, from.flags, from.date,
-                     to.zLabel, &to.tblRoot, &to.catHash, &to.schemaHash,
-                     to.flags, to.date);
-}
-
-static int buildRangeSpecDiffPair(
-  DiffTblCursor *pCur,
-  sqlite3 *db,
-  const char *zTableName,
-  const char *zSpec
-){
-  char *zLeft = 0;
-  char *zRight = 0;
-  const char *zBadRef = 0;
-  int rangeType = DOLTLITE_RANGE_NONE;
-  int rc;
-
-  rc = doltliteSplitRevisionRange(zSpec, &zLeft, &zRight, &rangeType);
-  if( rc==SQLITE_NOTFOUND ) return SQLITE_MISMATCH;
-  if( rc!=SQLITE_OK ) return rc;
-  if( rangeType==DOLTLITE_RANGE_THREE_DOT ){
-    ProllyHash leftHash, rightHash, ancestor;
-    char zAncestor[PROLLY_HASH_SIZE*2+1];
-    rc = doltliteResolveRef(db, zLeft, &leftHash);
-    if( rc==SQLITE_OK ) rc = doltliteResolveRef(db, zRight, &rightHash);
-    if( rc==SQLITE_OK ){
-      rc = doltliteFindAncestor(db, &leftHash, &rightHash, &ancestor);
-    }
-    if( rc==SQLITE_OK ){
-      doltliteHashToHex(&ancestor, zAncestor);
-      rc = buildSliceDiffPair(
-          pCur, db, zTableName, zAncestor, zRight, &zBadRef);
-    }
-  }else{
-    rc = buildSliceDiffPair(
-        pCur, db, zTableName, zLeft, zRight, &zBadRef);
-  }
-  sqlite3_free(zLeft);
-  sqlite3_free(zRight);
-  return rc;
+  return pairsAppend(pCur, pRange->from.zLabel, &from.tblRoot,
+                     &pRange->from.catHash, &from.schemaHash,
+                     from.flags, pRange->from.date,
+                     pRange->to.zLabel, &to.tblRoot,
+                     &pRange->to.catHash, &to.schemaHash,
+                     to.flags, pRange->to.date);
 }
 
 static void freePairCols(DiffTblCursor *pCur){
@@ -728,74 +542,18 @@ static int changeIsSchemaOnly(
   const DoltliteColInfo *pFromCi,
   const DoltliteColInfo *pToCi
 ){
-  DoltliteRecordInfo fromRi = {0}, toRi = {0};
-  int i;
-
+  int nDiffer = 0;
   if( !pFromRec || nFromRec<=0 || !pToRec || nToRec<=0 ) return 0;
   if( !pFromCi || !pToCi ) return 0;
-  doltliteParseRecord(pFromRec, nFromRec, &fromRi);
-  doltliteParseRecord(pToRec,   nToRec,   &toRi);
-
-  for(i=0; i<pToCi->nCol; i++){
-    int fromIdx;
-    int toRec = pToCi->aColToRec ? pToCi->aColToRec[i] : i;
-    int fromRec;
-    for(fromIdx=0; fromIdx<pFromCi->nCol; fromIdx++){
-      if( strcmp(pFromCi->azName[fromIdx], pToCi->azName[i])==0 ) break;
-    }
-    if( fromIdx>=pFromCi->nCol ){
-      /* A new VIRTUAL column is not stored, and neither is a trailing
-      ** NULL. A NULL stored ahead of a later value is a real field, as
-      ** for a column only the from side has. */
-      if( toRec>=0 && toRec<toRi.nField ) goto changed;
-      continue;
-    }
-    fromRec = pFromCi->aColToRec ? pFromCi->aColToRec[fromIdx] : fromIdx;
-    /* Both unstored (VIRTUAL): not a row change. A negative index is
-    ** not a record field. */
-    if( toRec<0 && fromRec<0 ) continue;
-    if( toRec<0 ){
-      if( fromRec<fromRi.nField && fromRi.aType[fromRec]!=0 ) goto changed;
-      continue;
-    }
-    if( fromRec<0 ){
-      if( toRec<toRi.nField && toRi.aType[toRec]!=0 ) goto changed;
-      continue;
-    }
-    if( !doltliteRecordColValuesEqual(
-            pFromCi, fromIdx, &fromRi, pFromRec, nFromRec,
-            pToCi,   i,       &toRi,   pToRec,   nToRec) ){
-      goto changed;
-    }
-  }
-
-  for(i=0; i<pFromCi->nCol; i++){
-    int toIdx;
-    int fromRec;
-    for(toIdx=0; toIdx<pToCi->nCol; toIdx++){
-      if( strcmp(pToCi->azName[toIdx], pFromCi->azName[i])==0 ) break;
-    }
-    if( toIdx<pToCi->nCol ) continue;
-    fromRec = pFromCi->aColToRec ? pFromCi->aColToRec[i] : i;
-    /* Trailing NULLs are omitted, so a dropped all-NULL tail is not a
-    ** row change. A NULL stored ahead of a later value is a real field;
-    ** removing it rewrites the row. A dropped VIRTUAL column was never
-    ** stored. */
-    if( fromRec>=0 && fromRec<fromRi.nField ) goto changed;
-  }
-  doltliteRecordInfoClear(&fromRi);
-  doltliteRecordInfoClear(&toRi);
-  return 1;
-changed:
-  doltliteRecordInfoClear(&fromRi);
-  doltliteRecordInfoClear(&toRi);
-  return 0;
+  doltliteCompareSchemaRecords(pFromRec, nFromRec, pToRec, nToRec,
+                               pFromCi, pToCi, 0, 1, &nDiffer, 0);
+  return nDiffer==0;
 }
 
 static int openNextPairIter(DiffTblCursor *pCur, sqlite3 *db){
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyCache *pCache = doltliteGetCache(db);
-  DiffTblVtab *pVtab = (DiffTblVtab*)pCur->base.pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)pCur->base.pVtab;
   int rc;
 
   pCur->needFilter = 0;
@@ -898,40 +656,22 @@ static int advanceToNextRow(DiffTblCursor *pCur, sqlite3 *db){
         /* Clustered empty value: decode each side with that side's PK definition. */
         if( (pCur->row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD)
          || (pCur->row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE) ){
-          DiffTblVtab *pV = (DiffTblVtab*)pCur->base.pVtab;
-          if( pCur->row.nOldVal==0 && pChange->type!=PROLLY_DIFF_ADD ){
-            sqlite3_free(pCur->row.pOldKeyRec);
-            pCur->row.pOldKeyRec = 0;
-            pCur->row.nOldKeyRec = 0;
-            rc = pCur->fromSide.valid
-              ? doltliteRecordFromClusteredKeyCols(db, &pCur->fromSide.ci,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pOldKeyRec, &pCur->row.nOldKeyRec)
-              : doltliteRecordFromClusteredKey(db, pV->zTableName,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pOldKeyRec, &pCur->row.nOldKeyRec);
+          DoltliteVtabCommon *pV = (DoltliteVtabCommon*)pCur->base.pVtab;
+          if( pChange->type!=PROLLY_DIFF_ADD ){
+            rc = doltliteMaterializeClusteredVal(db,
+                pCur->fromSide.valid ? &pCur->fromSide.ci : 0, pV->zTableName,
+                pChange->pKey, pChange->nKey,
+                &pCur->row.pOldVal, &pCur->row.nOldVal,
+                &pCur->row.pOldKeyRec, &pCur->row.nOldKeyRec);
             if( rc!=SQLITE_OK ) return rc;
-            if( pCur->row.pOldKeyRec ){
-              pCur->row.pOldVal = pCur->row.pOldKeyRec;
-              pCur->row.nOldVal = pCur->row.nOldKeyRec;
-            }
           }
-          if( pCur->row.nNewVal==0 && pChange->type!=PROLLY_DIFF_DELETE ){
-            sqlite3_free(pCur->row.pKeyRec);
-            pCur->row.pKeyRec = 0;
-            pCur->row.nKeyRec = 0;
-            rc = pCur->toSide.valid
-              ? doltliteRecordFromClusteredKeyCols(db, &pCur->toSide.ci,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pKeyRec, &pCur->row.nKeyRec)
-              : doltliteRecordFromClusteredKey(db, pV->zTableName,
-                    pChange->pKey, pChange->nKey,
-                    &pCur->row.pKeyRec, &pCur->row.nKeyRec);
+          if( pChange->type!=PROLLY_DIFF_DELETE ){
+            rc = doltliteMaterializeClusteredVal(db,
+                pCur->toSide.valid ? &pCur->toSide.ci : 0, pV->zTableName,
+                pChange->pKey, pChange->nKey,
+                &pCur->row.pNewVal, &pCur->row.nNewVal,
+                &pCur->row.pKeyRec, &pCur->row.nKeyRec);
             if( rc!=SQLITE_OK ) return rc;
-            if( pCur->row.pKeyRec ){
-              pCur->row.pNewVal = pCur->row.pKeyRec;
-              pCur->row.nNewVal = pCur->row.nKeyRec;
-            }
           }
         }
 
@@ -976,13 +716,13 @@ static int advanceToNextRow(DiffTblCursor *pCur, sqlite3 *db){
 static int dtConnect(sqlite3 *db, void *pAux, int argc,
     const char *const*argv, sqlite3_vtab **ppVtab, char **pzErr){
   (void)pAux;
-  return doltliteVtabConnectHistoricalTable(db, argc, argv, "dolt_diff_",
-                                            sizeof(DiffTblVtab),
-                                            buildDiffSchema, ppVtab, pzErr);
+  return doltliteVtabConnectTable(db, argc, argv, "dolt_diff_",
+                                  sizeof(DoltliteVtabCommon),
+                                  buildDiffSchema, 1, ppVtab, pzErr);
 }
 
 static int dtBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
-  DiffTblVtab *p = (DiffTblVtab*)pVtab;
+  DoltliteVtabCommon *p = (DoltliteVtabCommon*)pVtab;
   int i;
   int iToCommitEq = -1;
   int iFromCommitEq = -1;
@@ -1073,15 +813,31 @@ static int dtOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **pp){
   return doltliteVtabOpenCursor(pp, sizeof(DiffTblCursor));
 }
 
-static int dtClose(sqlite3_vtab_cursor *cur){
-  DiffTblCursor *c = (DiffTblCursor*)cur;
+static void dtCursorReset(DiffTblCursor *c){
   closeDiffIter(c);
   clearAuditRow(&c->row);
   freePairCols(c);
   clearHistoryWalk(c);
   sqlite3_free(c->aPairs);
+  c->aPairs = 0;
+  c->nPairs = 0;
+  c->nPairsAlloc = 0;
   sqlite3_free(c->zSliceFromTable);
   sqlite3_free(c->zSliceToTable);
+  c->zSliceFromTable = 0;
+  c->zSliceToTable = 0;
+  c->iPair = 0;
+  c->pairsDone = 0;
+  c->hasRow = 0;
+  c->tableMissing = 0;
+  c->zFromFilter[0] = 0;
+  c->zToFilter[0] = 0;
+  c->pkEq = 0;
+}
+
+static int dtClose(sqlite3_vtab_cursor *cur){
+  DiffTblCursor *c = (DiffTblCursor*)cur;
+  dtCursorReset(c);
   sqlite3_free(c);
   return SQLITE_OK;
 }
@@ -1103,32 +859,12 @@ static int dtCopyCommitFilter(sqlite3_value *pValue, char *zFilter){
 static int dtFilter(sqlite3_vtab_cursor *cur,
     int idxNum, const char *idxStr, int argc, sqlite3_value **argv){
   DiffTblCursor *c = (DiffTblCursor*)cur;
-  DiffTblVtab *pVtab = (DiffTblVtab*)cur->pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)cur->pVtab;
   sqlite3 *db = pVtab->db;
   int rc;
   (void)idxStr;
 
-  closeDiffIter(c);
-  clearAuditRow(&c->row);
-  freePairCols(c);
-  clearHistoryWalk(c);
-  sqlite3_free(c->aPairs);
-  c->aPairs = 0;
-  c->nPairs = 0;
-  sqlite3_free(c->zSliceFromTable);
-  sqlite3_free(c->zSliceToTable);
-  c->zSliceFromTable = 0;
-  c->zSliceToTable = 0;
-  c->nPairsAlloc = 0;
-  c->iPair = 0;
-  c->pairsDone = 0;
-  c->hasRow = 0;
-  c->sourceError = 0;
-  c->tableMissing = 0;
-  c->sliceTime = 0;
-  c->zFromFilter[0] = 0;
-  c->zToFilter[0] = 0;
-  c->pkEq = 0;
+  dtCursorReset(c);
   c->isHistory = (idxNum & (DT_IDX_SLICE|DT_IDX_RANGE_SPEC))==0;
 
   {
@@ -1145,40 +881,19 @@ static int dtFilter(sqlite3_vtab_cursor *cur,
     c->pkEq = 1;
   }
 
-  if( (idxNum & DT_IDX_SLICE)!=0 && argc>=2 ){
-    const char *zFromRef;
-    const char *zToRef;
-    const char *zBadRef = 0;
-    rc = dtArgText(pVtab, argv[0], &zFromRef);
-    if( rc==SQLITE_OK ) rc = dtArgText(pVtab, argv[1], &zToRef);
+  if( ((idxNum & DT_IDX_SLICE)!=0 && argc>=2)
+   || ((idxNum & DT_IDX_RANGE_SPEC)!=0 && argc>=1) ){
+    DoltliteRefRangeOpts opts;
+    DoltliteRefRange range;
+    opts.zVtabPrefix = "dolt_diff_";
+    opts.zVtabSuffix = pVtab->zTableName;
+    opts.eErrStyle = DOLTLITE_RANGE_ERR_DIFF_TABLE;
+    opts.flags = DOLTLITE_RANGE_F_LABELS | DOLTLITE_RANGE_F_TIMESTAMPS;
+    rc = doltliteResolveRefRange(db, &pVtab->base,
+                                 (idxNum & DT_IDX_SLICE) ? 3 : 1,
+                                 argc, argv, &opts, &range);
     if( rc==SQLITE_OK ){
-      rc = buildSliceDiffPair(
-          c, db, pVtab->zTableName, zFromRef, zToRef, &zBadRef);
-    }
-    if( zBadRef ) rc = dtRefError(pVtab, zBadRef, rc);
-  }else if( (idxNum & DT_IDX_RANGE_SPEC)!=0 && argc>=1 ){
-    const char *zSpec = 0;
-    int bNul = 0;
-    rc = doltliteValueText(argv[0], &zSpec);
-    if( rc==SQLITE_OK ){
-      bNul = doltliteValueHasNul(argv[0]);
-      rc = bNul ? dtArgText(pVtab, argv[0], &zSpec)
-                : buildRangeSpecDiffPair(c, db, pVtab->zTableName, zSpec);
-    }
-    if( bNul ){
-      /* dtArgText reported the argument. */
-    }else if( rc==SQLITE_MISMATCH ){
-      sqlite3_free(pVtab->base.zErrMsg);
-      pVtab->base.zErrMsg = sqlite3_mprintf(
-          "dolt_diff_%s requires a '..' or '...' revision range",
-          pVtab->zTableName);
-    }else if( !c->sourceError
-           && (rc==SQLITE_ERROR || rc==SQLITE_NOTFOUND) ){
-      sqlite3_free(pVtab->base.zErrMsg);
-      pVtab->base.zErrMsg = sqlite3_mprintf(
-          "dolt_diff_%s: invalid revision range '%s'",
-          pVtab->zTableName, zSpec ? zSpec : "");
-      rc = pVtab->base.zErrMsg ? SQLITE_ERROR : SQLITE_NOMEM;
+      rc = buildSliceDiffPair(c, db, pVtab->zTableName, &range);
     }
   }else{
     int iArg = 0;
@@ -1212,7 +927,7 @@ static int dtFilter(sqlite3_vtab_cursor *cur,
 
 static int dtNext(sqlite3_vtab_cursor *cur){
   DiffTblCursor *c = (DiffTblCursor*)cur;
-  DiffTblVtab *pVtab = (DiffTblVtab*)cur->pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)cur->pVtab;
   return advanceToNextRow(c, pVtab->db);
 }
 
@@ -1223,7 +938,7 @@ static int dtEof(sqlite3_vtab_cursor *cur){
 
 static int dtColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col){
   DiffTblCursor *c = (DiffTblCursor*)cur;
-  DiffTblVtab *pVtab = (DiffTblVtab*)cur->pVtab;
+  DoltliteVtabCommon *pVtab = (DoltliteVtabCommon*)cur->pVtab;
   AuditRow *r = &c->row;
   int nCols = pVtab->cols.nCol;
 

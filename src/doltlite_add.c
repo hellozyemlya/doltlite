@@ -10,6 +10,9 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
+#include "doltlite_add_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 
@@ -17,32 +20,10 @@
 #include <ctype.h>
 #include <time.h>
 
-static void addFreeEntries(
-  struct TableEntry *aWorking, int nWorking,
-  struct TableEntry *aStaged,  int nStaged,
-  struct TableEntry *aNew,     int nNew
-){
-  doltliteFreeCatalog(aWorking, nWorking);
-  doltliteFreeCatalog(aStaged, nStaged);
-  doltliteFreeCatalog(aNew, nNew);
-}
-
-static int addCheckIgnoreAt(
-  sqlite3 *db,
-  sqlite3_context *context,
-  const char *zName,
-  int *pIgnored,
-  const ProllyHash *pCatalog,
-  DoltliteIgnoreSet **ppSet
-){
-  return doltliteCheckIgnoreContextAt(db, context, zName, pIgnored,
-                                      pCatalog, ppSet);
-}
-
 static int addCheckIgnore(
   sqlite3 *db, sqlite3_context *context, const char *zName, int *pIgnored
 ){
-  return addCheckIgnoreAt(db, context, zName, pIgnored, 0, 0);
+  return doltliteCheckIgnoreContextAt(db, context, zName, pIgnored, 0, 0);
 }
 
 static int addAppendTableEntry(
@@ -51,42 +32,9 @@ static int addAppendTableEntry(
   int *pnEntries,
   const struct TableEntry *pEntry
 ){
-  struct TableEntry *aNew;
-  char *zDup = 0;
-  if( pEntry->zName ){
-    zDup = sqlite3_mprintf("%s", pEntry->zName);
-    if( !zDup ){
-      if( context ) sqlite3_result_error_nomem(context);
-      return SQLITE_NOMEM;
-    }
-  }
-  aNew = sqlite3_realloc(
-      *paEntries, (*pnEntries + 1) * (int)sizeof(struct TableEntry));
-  if( !aNew ){
-    sqlite3_free(zDup);
-    if( context ) sqlite3_result_error_nomem(context);
-    return SQLITE_NOMEM;
-  }
-  *paEntries = aNew;
-  (*paEntries)[*pnEntries] = *pEntry;
-  (*paEntries)[*pnEntries].zName = zDup;
-  (*pnEntries)++;
-  return SQLITE_OK;
-}
-
-static struct TableEntry *addFindEntryByName(
-  struct TableEntry *aEntries,
-  int nEntries,
-  const char *zName
-){
-  int i;
-  if( !zName ) return 0;
-  for(i=0; i<nEntries; i++){
-    if( aEntries[i].zName && sqlite3_stricmp(aEntries[i].zName, zName)==0 ){
-      return &aEntries[i];
-    }
-  }
-  return 0;
+  int rc = doltliteCatalogAppendEntry(paEntries, pnEntries, pEntry);
+  if( rc==SQLITE_NOMEM && context ) sqlite3_result_error_nomem(context);
+  return rc;
 }
 
 /* Catalog name->entry index over DoltliteNameIndex; reads live array names
@@ -110,7 +58,7 @@ void addNameIndexFree(AddNameIndex *pIdx){
 
 
 
-void doltliteAlignStagedEntriesToWorking(
+static void doltliteAlignStagedEntriesToWorking(
   struct TableEntry *aWorking,
   int nWorking,
   struct TableEntry *aStaged,
@@ -122,7 +70,8 @@ void doltliteAlignStagedEntriesToWorking(
     for(i=0; i<nStaged; i++){
       struct TableEntry *pWorking;
       if( !aStaged[i].zName ) continue;
-      pWorking = addFindEntryByName(aWorking, nWorking, aStaged[i].zName);
+      pWorking = doltliteFindTableByNameNoCase(aWorking, nWorking,
+                                               aStaged[i].zName);
       if( pWorking ){
         aStaged[i].iTable = pWorking->iTable;
       }
@@ -142,21 +91,18 @@ void doltliteAlignStagedEntriesToWorking(
 
 /* Move staged entries whose tables are gone from working onto fresh numbers;
 ** their old numbers may have been reused. */
-void doltliteRenumberStaleStagedEntries(
+static void doltliteRenumberStaleStagedEntries(
   struct TableEntry *aStaged, int nStaged,
   struct TableEntry *aWorking, int nWorking
 ){
-  Pgno iNext = 2;
+  Pgno iNext = doltliteNextTableNumber(aWorking, nWorking);
+  Pgno iNextStaged = doltliteNextTableNumber(aStaged, nStaged);
   int i;
-  for(i=0; i<nWorking; i++){
-    if( aWorking[i].iTable >= iNext ) iNext = aWorking[i].iTable + 1;
-  }
-  for(i=0; i<nStaged; i++){
-    if( aStaged[i].iTable >= iNext ) iNext = aStaged[i].iTable + 1;
-  }
+  if( iNextStaged > iNext ) iNext = iNextStaged;
   for(i=0; i<nStaged; i++){
     if( aStaged[i].iTable<=1 || !aStaged[i].zName ) continue;
-    if( addFindEntryByName(aWorking, nWorking, aStaged[i].zName) ) continue;
+    if( doltliteFindTableByNameNoCase(aWorking, nWorking,
+                                      aStaged[i].zName) ) continue;
     aStaged[i].iTable = iNext++;
   }
 }
@@ -180,14 +126,8 @@ static int addLoadWorkingAndStagedCatalogs(
   rc = doltliteLoadCatalog(db, pWorkingHash, paWorking, pnWorking, 0);
   if( rc!=SQLITE_OK ) return rc;
 
-  doltliteGetSessionStaged(db, &stagedHash);
-  if( prollyHashIsEmpty(&stagedHash) ){
-    ProllyHash headCat;
-    rc = doltliteGetHeadCatalogHash(db, &headCat);
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCat) ){
-      rc = doltliteLoadCatalog(db, &headCat, paStaged, pnStaged, 0);
-    }
-  }else{
+  rc = doltliteLoadEffectiveStagedHash(db, &stagedHash);
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&stagedHash) ){
     rc = doltliteLoadCatalog(db, &stagedHash, paStaged, pnStaged, 0);
   }
   if( rc!=SQLITE_OK ){
@@ -198,28 +138,104 @@ static int addLoadWorkingAndStagedCatalogs(
   return rc;
 }
 
-static int addWriteStagedCatalog(
+int doltliteDisjoinCatalogWithSchema(
+  sqlite3 *db,
+  struct TableEntry *aWorking, int nWorking,
+  struct TableEntry *aStaged, int nStaged,
+  SchemaEntry *aStagedSchema, int nStagedSchema
+){
+  Pgno offset = 0;
+  int i;
+  int rc = doltliteDisjoinCatalogEntries(db, aWorking, nWorking,
+                                         aStaged, nStaged, &offset);
+  if( rc!=SQLITE_OK ) return rc;
+  for(i=0; i<nStagedSchema; i++){
+    if( aStagedSchema[i].iRootpage>1 ){
+      aStagedSchema[i].iRootpage += offset;
+    }
+  }
+  return SQLITE_OK;
+}
+
+int doltliteComposeAndInstallMaster(
+  sqlite3 *db,
+  struct TableEntry *aSrc, int nSrc,
+  struct TableEntry **paDst, int *pnDst,
+  const char **azTouched, int nTouched,
+  int bSchemas, int bAlignToSrc, int bAllowEmptySrcMaster,
+  char **pzErr
+){
+  struct TableEntry *pSrcMaster;
+  struct TableEntry *pDstMaster;
+  ProllyHash emptyMaster;
+  ProllyHash composedRoot;
+  const ProllyHash *pSrcRoot;
+  u8 srcFlags;
+  int rc;
+
+  if( bAlignToSrc ){
+    doltliteAlignStagedEntriesToWorking(aSrc, nSrc, *paDst, *pnDst);
+    doltliteRenumberStaleStagedEntries(*paDst, *pnDst, aSrc, nSrc);
+  }
+  pSrcMaster = doltliteFindTableByNumber(aSrc, nSrc, 1);
+  pDstMaster = doltliteFindTableByNumber(*paDst, *pnDst, 1);
+  if( !pSrcMaster ){
+    if( !bAllowEmptySrcMaster || !pDstMaster ) return SQLITE_OK;
+    memset(&emptyMaster, 0, sizeof(emptyMaster));
+    pSrcRoot = &emptyMaster;
+    srcFlags = pDstMaster->flags;
+  }else{
+    if( bAllowEmptySrcMaster && !pDstMaster ) return SQLITE_OK;
+    pSrcRoot = &pSrcMaster->root;
+    srcFlags = pSrcMaster->flags;
+  }
+
+  rc = doltliteBuildNamedStageMasterRoot(db,
+          pSrcRoot, srcFlags,
+          pDstMaster ? &pDstMaster->root : 0,
+          pDstMaster ? pDstMaster->flags : 0,
+          azTouched, nTouched,
+          *paDst, *pnDst, bSchemas,
+          &composedRoot, pzErr);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( pDstMaster ){
+    pDstMaster->root = composedRoot;
+    if( pSrcMaster && !bAllowEmptySrcMaster ){
+      pDstMaster->schemaHash = pSrcMaster->schemaHash;
+      pDstMaster->flags = pSrcMaster->flags;
+    }
+  }else{
+    struct TableEntry composed = *pSrcMaster;
+    composed.zName = 0;
+    composed.root = composedRoot;
+    rc = doltliteCatalogAppendEntry(paDst, pnDst, &composed);
+  }
+  return rc;
+}
+
+int doltliteWriteCatalogEntries(
   sqlite3 *db,
   ChunkStore *cs,
   struct TableEntry *aEntries,
   int nEntries,
-  ProllyHash *pStagedOut,
-  const ProllyHash *pSource
+  const ProllyHash *pMetaSource,
+  ProllyHash *pHashOut
 ){
   u8 *buf = 0;
   int nBuf = 0;
-  ProllyHash newStagedHash;
-  int rc = pSource
+  ProllyHash newHash;
+  int rc = pMetaSource
       ? doltliteSerializeCatalogEntriesFromCatalog(db, aEntries, nEntries,
-          pSource, &buf, &nBuf)
+          pMetaSource, &buf, &nBuf)
       : doltliteSerializeCatalogEntries(db, aEntries, nEntries, &buf, &nBuf);
   if( rc==SQLITE_OK ){
-    rc = chunkStorePut(cs, buf, nBuf, &newStagedHash);
+    rc = chunkStorePut(cs, buf, nBuf, &newHash);
   }
   sqlite3_free(buf);
   if( rc==SQLITE_OK ){
-    if( pStagedOut ) *pStagedOut = newStagedHash;
-    else rc = doltliteSetSessionStaged(db, &newStagedHash);
+    if( pHashOut ) *pHashOut = newHash;
+    else rc = doltliteSetSessionStaged(db, &newHash);
   }
   return rc;
 }
@@ -276,81 +292,6 @@ int doltliteVtabShadowNameMatch(
   return xShadowName ? xShadowName(zShadow + nPrefix + 1) : 1;
 }
 
-static int addComposeStageAllMaster(
-  sqlite3 *db,
-  struct TableEntry *aWorking,
-  int nWorking,
-  const u8 *aUseWorking,
-  struct TableEntry *aStaged,
-  int nStaged,
-  const u8 *aKeepStaged,
-  const SchemaEntry *aWorkSchema,
-  int nWorkSchema,
-  const u8 *aUseWorkVtab,
-  const SchemaEntry *aStagedSchema,
-  int nStagedSchema,
-  const u8 *aKeepStagedVtab,
-  int bStageSchemas,
-  struct TableEntry *aNew,
-  int nNew
-){
-  const char **azTouched = 0;
-  struct TableEntry *pWorkingMaster;
-  struct TableEntry *pStagedMaster;
-  struct TableEntry *pNewMaster;
-  ProllyHash composedRoot;
-  int nTouched = 0;
-  int nMaxTouched = nWorking + nStaged + nWorkSchema + nStagedSchema;
-  int i;
-  int rc = SQLITE_OK;
-
-  if( nMaxTouched>0 ){
-    azTouched = sqlite3_malloc64(
-        (sqlite3_uint64)nMaxTouched * sizeof(*azTouched));
-    if( !azTouched ) return SQLITE_NOMEM;
-  }
-  for(i=0; i<nWorking; i++){
-    if( aWorking[i].iTable>1 && aWorking[i].zName && aUseWorking[i] ){
-      azTouched[nTouched++] = aWorking[i].zName;
-    }
-  }
-  for(i=0; i<nStaged; i++){
-    if( aStaged[i].iTable>1 && aStaged[i].zName && !aKeepStaged[i] ){
-      azTouched[nTouched++] = aStaged[i].zName;
-    }
-  }
-  for(i=0; i<nWorkSchema; i++){
-    if( doltliteSchemaEntryIsVtab(&aWorkSchema[i])
-     && (!aUseWorkVtab || aUseWorkVtab[i]) ){
-      azTouched[nTouched++] = aWorkSchema[i].zName;
-    }
-  }
-  for(i=0; i<nStagedSchema; i++){
-    if( doltliteSchemaEntryIsVtab(&aStagedSchema[i])
-     && (!aKeepStagedVtab || !aKeepStagedVtab[i]) ){
-      azTouched[nTouched++] = aStagedSchema[i].zName;
-    }
-  }
-  pWorkingMaster = doltliteFindTableByNumber(aWorking, nWorking, 1);
-  pStagedMaster = doltliteFindTableByNumber(aStaged, nStaged, 1);
-  pNewMaster = doltliteFindTableByNumber(aNew, nNew, 1);
-  if( rc==SQLITE_OK && (!pWorkingMaster || !pNewMaster) ) rc = SQLITE_CORRUPT;
-  if( rc==SQLITE_OK && pWorkingMaster && pNewMaster ){
-    rc = doltliteBuildNamedStageMasterRoot(db,
-            &pWorkingMaster->root, pWorkingMaster->flags,
-            pStagedMaster ? &pStagedMaster->root : 0,
-            pStagedMaster ? pStagedMaster->flags : 0,
-            azTouched, nTouched, aNew, nNew, bStageSchemas, &composedRoot, 0);
-    if( rc==SQLITE_OK ){
-      pNewMaster->root = composedRoot;
-      pNewMaster->schemaHash = pWorkingMaster->schemaHash;
-      pNewMaster->flags = pWorkingMaster->flags;
-    }
-  }
-  sqlite3_free(azTouched);
-  return rc;
-}
-
 /* True when the catalogs' index schema rows for zTable differ. Index
 ** changes have no named catalog entry, so status/diff use this. */
 int doltliteIndexSchemaRowsDifferForTable(
@@ -359,14 +300,15 @@ int doltliteIndexSchemaRowsDifferForTable(
   const char *zTable
 ){
   int i, j, nMatchA = 0, nBForTable = 0;
+  if( aA==aB && nA==nB ) return 0;
   for(i=0; i<nA; i++){
     int found = 0;
-    if( !aA[i].zType || strcmp(aA[i].zType, "index")!=0
+    if( !aA[i].zType || aA[i].zType[0]!='i' || strcmp(aA[i].zType, "index")!=0
      || !aA[i].zTblName || sqlite3_stricmp(aA[i].zTblName, zTable)!=0 ){
       continue;
     }
     for(j=0; j<nB; j++){
-      if( aB[j].zType && strcmp(aB[j].zType, "index")==0
+      if( aB[j].zType && aB[j].zType[0]=='i' && strcmp(aB[j].zType, "index")==0
        && aB[j].zTblName && sqlite3_stricmp(aB[j].zTblName, zTable)==0
        && aB[j].zName && aA[i].zName
        && sqlite3_stricmp(aB[j].zName, aA[i].zName)==0
@@ -380,7 +322,7 @@ int doltliteIndexSchemaRowsDifferForTable(
     nMatchA++;
   }
   for(j=0; j<nB; j++){
-    if( aB[j].zType && strcmp(aB[j].zType, "index")==0
+    if( aB[j].zType && aB[j].zType[0]=='i' && strcmp(aB[j].zType, "index")==0
      && aB[j].zTblName && sqlite3_stricmp(aB[j].zTblName, zTable)==0 ){
       nBForTable++;
     }
@@ -429,33 +371,6 @@ static int addSchemaRowsMatchExceptPlan(
   return 1;
 }
 
-static int addSchemasMatchExceptPlan(
-  sqlite3 *db,
-  const ProllyHash *pA,
-  const ProllyHash *pB,
-  int *pMatch
-){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  SchemaEntry *aA = 0;
-  SchemaEntry *aB = 0;
-  int nA = 0;
-  int nB = 0;
-  int rc;
-
-  *pMatch = 0;
-  if( !cs || !pCache || !pA || !pB ) return SQLITE_OK;
-  rc = loadSchemaFromCatalog(db, cs, pCache, pA, &aA, &nA);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = loadSchemaFromCatalog(db, cs, pCache, pB, &aB, &nB);
-  if( rc==SQLITE_OK ){
-    *pMatch = addSchemaRowsMatchExceptPlan(aA, nA, aB, nB);
-  }
-  freeSchemaEntries(aA, nA);
-  freeSchemaEntries(aB, nB);
-  return rc;
-}
-
 static int addNonMasterEqual(
   const struct TableEntry *aA, int nA,
   const struct TableEntry *aB, int nB
@@ -482,18 +397,6 @@ static int addNonMasterEqual(
   return 1;
 }
 
-/* True when the staged list has a table entry named zTbl. Index entries
-** follow their parent through -a staging. */
-int amTableStagedByName(struct TableEntry *aStaged, int nStaged,
-                               const char *zTbl){
-  int i;
-  if( !zTbl ) return 0;
-  for(i=0; i<nStaged; i++){
-    if( aStaged[i].zName && sqlite3_stricmp(aStaged[i].zName, zTbl)==0 ) return 1;
-  }
-  return 0;
-}
-
 static int addAppendSelectedTables(
   sqlite3_context *context,
   struct TableEntry **paNew,
@@ -518,6 +421,235 @@ static int addAppendSelectedTables(
   return SQLITE_OK;
 }
 
+static int addFindShadowVtabIdx(
+  sqlite3 *db,
+  const SchemaEntry *aSchema,
+  int nSchema,
+  const char *zName
+){
+  int j;
+  for(j=0; j<nSchema; j++){
+    if( doltliteVtabShadowNameMatch(db, &aSchema[j], zName) ) return j;
+  }
+  return -1;
+}
+
+typedef struct AddStageAllCtx AddStageAllCtx;
+struct AddStageAllCtx {
+  struct TableEntry *aWorking, *aStaged, *aHead;
+  SchemaEntry *aWorkSchema, *aStagedSchema;
+  u8 *aUseWorking, *aKeepStaged, *aUseWorkVtab, *aKeepStagedVtab;
+  int nWorking, nStaged, nHead, nWorkSchema, nStagedSchema;
+  int bForce, onPlan, useWorkingHash, bStageSchemas, skippedPlan;
+  const ProllyHash *pIgnoreCat;
+  AddNameIndex workingIdx;
+  DoltliteIgnoreSet *pIgnore;
+};
+
+static int addComposeStageAllMaster(
+  sqlite3 *db, const AddStageAllCtx *s, struct TableEntry *aNew, int nNew
+){
+  const char **azTouched = 0;
+  struct TableEntry *pWorkingMaster, *pStagedMaster, *pNewMaster;
+  ProllyHash composedRoot;
+  int nTouched = 0;
+  int nMaxTouched = s->nWorking + s->nStaged + s->nWorkSchema + s->nStagedSchema;
+  int i, rc = SQLITE_OK;
+
+  if( nMaxTouched>0 ){
+    azTouched = sqlite3_malloc64((sqlite3_uint64)nMaxTouched * sizeof(*azTouched));
+    if( !azTouched ) return SQLITE_NOMEM;
+  }
+  for(i=0; i<s->nWorking; i++){
+    if( s->aWorking[i].iTable>1 && s->aWorking[i].zName && s->aUseWorking[i] ){
+      azTouched[nTouched++] = s->aWorking[i].zName;
+    }
+  }
+  for(i=0; i<s->nStaged; i++){
+    if( s->aStaged[i].iTable>1 && s->aStaged[i].zName && !s->aKeepStaged[i] ){
+      azTouched[nTouched++] = s->aStaged[i].zName;
+    }
+  }
+  for(i=0; i<s->nWorkSchema; i++){
+    if( doltliteSchemaEntryIsVtab(&s->aWorkSchema[i])
+     && (!s->aUseWorkVtab || s->aUseWorkVtab[i]) ){
+      azTouched[nTouched++] = s->aWorkSchema[i].zName;
+    }
+  }
+  for(i=0; i<s->nStagedSchema; i++){
+    if( doltliteSchemaEntryIsVtab(&s->aStagedSchema[i])
+     && (!s->aKeepStagedVtab || !s->aKeepStagedVtab[i]) ){
+      azTouched[nTouched++] = s->aStagedSchema[i].zName;
+    }
+  }
+  pWorkingMaster = doltliteFindTableByNumber(s->aWorking, s->nWorking, 1);
+  pStagedMaster = doltliteFindTableByNumber(s->aStaged, s->nStaged, 1);
+  pNewMaster = doltliteFindTableByNumber(aNew, nNew, 1);
+  if( !pWorkingMaster || !pNewMaster ){
+    rc = SQLITE_CORRUPT;
+  }else{
+    rc = doltliteBuildNamedStageMasterRoot(db,
+            &pWorkingMaster->root, pWorkingMaster->flags,
+            pStagedMaster ? &pStagedMaster->root : 0,
+            pStagedMaster ? pStagedMaster->flags : 0,
+            azTouched, nTouched, aNew, nNew, s->bStageSchemas, &composedRoot, 0);
+    if( rc==SQLITE_OK ){
+      pNewMaster->root = composedRoot;
+      pNewMaster->schemaHash = pWorkingMaster->schemaHash;
+      pNewMaster->flags = pWorkingMaster->flags;
+    }
+  }
+  sqlite3_free(azTouched);
+  return rc;
+}
+
+static int addWorkingTableUnchanged(
+  const AddStageAllCtx *p, const struct TableEntry *pWorking
+){
+  const char *zName = pWorking->zName;
+  const struct TableEntry *pStaged =
+      doltliteFindTableByName(p->aStaged, p->nStaged, zName);
+  return pStaged
+      && pStaged->flags==pWorking->flags
+      && prollyHashCompare(&pStaged->root, &pWorking->root)==0
+      && prollyHashCompare(&pStaged->schemaHash, &pWorking->schemaHash)==0
+      && !doltliteIndexSchemaRowsDifferForTable(p->aStagedSchema, p->nStagedSchema,
+                                               p->aWorkSchema, p->nWorkSchema,
+                                               zName);
+}
+
+static int addCheckWorkingIgnore(
+  sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p, int i,
+  int *pIgnored
+){
+  char *zErr = 0;
+  int rc = doltliteCheckIgnoreAt(db, p->aWorking[i].zName, pIgnored,
+                                p->pIgnoreCat, &p->pIgnore, &zErr);
+  if( rc==SQLITE_CONSTRAINT ){
+    if( addWorkingTableUnchanged(p, &p->aWorking[i]) ){
+      rc = SQLITE_OK;
+    }else{
+      sqlite3_result_error(context, zErr ? zErr : "dolt_ignore conflict", -1);
+    }
+  }else if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+  }
+  sqlite3_free(zErr);
+  return rc;
+}
+
+static int addClassifyStageAllMasks(
+  sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p
+){
+  int k, rc;
+  int nWorkVtab = 0, nStagedVtab = 0;
+
+  if( !p->bForce
+   && doltliteSchemaHasViewOrTrigger(p->aWorkSchema, p->nWorkSchema)
+   && !doltliteSchemaHasViewOrTrigger(p->aStagedSchema, p->nStagedSchema) ){
+    int ignored = 0;
+    rc = doltliteCheckIgnoreContextAt(db, context, "dolt_schemas", &ignored,
+                                      p->pIgnoreCat, &p->pIgnore);
+    if( rc!=SQLITE_OK ) return rc;
+    if( ignored ){ p->bStageSchemas = 0; p->useWorkingHash = 0; }
+  }
+
+  for(k=0; k<p->nWorkSchema; k++){
+    int ignored = 0;
+    if( !doltliteSchemaEntryIsVtab(&p->aWorkSchema[k]) ) continue;
+    nWorkVtab++;
+    if( !p->bForce ){
+      rc = doltliteCheckIgnoreContextAt(db, context, p->aWorkSchema[k].zName,
+                                        &ignored, p->pIgnoreCat, &p->pIgnore);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    p->aUseWorkVtab[k] = !ignored;
+    if( ignored ) p->useWorkingHash = 0;
+  }
+
+  for(k=0; k<p->nWorking; k++){
+    const char *zName = p->aWorking[k].zName;
+    int ignored = 0;
+    if( p->aWorking[k].iTable>1 && !zName ) continue;
+    if( p->onPlan && zName && sqlite3_stricmp(zName, "dolt_rebase")==0 ){
+      p->useWorkingHash = 0;
+      p->skippedPlan = 1;
+      continue;
+    }
+    if( p->aWorking[k].iTable>1 && zName && !p->bForce ){
+      int vtabIdx = nWorkVtab>0
+          ? addFindShadowVtabIdx(db, p->aWorkSchema, p->nWorkSchema, zName)
+          : -1;
+      if( vtabIdx>=0 ){
+        /* Shadow tables follow their parent virtual table's ignore status. */
+        ignored = !p->aUseWorkVtab[vtabIdx];
+      }else{
+        rc = addCheckWorkingIgnore(db, context, p, k, &ignored);
+        if( rc!=SQLITE_OK ) return rc;
+      }
+    }
+    p->aUseWorking[k] = !ignored;
+    if( ignored ) p->useWorkingHash = 0;
+  }
+
+  for(k=0; k<p->nStagedSchema && !p->bForce; k++){
+    int ignored = 0;
+    int w, foundWork = 0;
+    if( !doltliteSchemaEntryIsVtab(&p->aStagedSchema[k]) ) continue;
+    nStagedVtab++;
+    for(w=0; w<p->nWorkSchema; w++){
+      if( doltliteSchemaEntryIsVtab(&p->aWorkSchema[w])
+       && sqlite3_stricmp(p->aWorkSchema[w].zName,
+                          p->aStagedSchema[k].zName)==0 ){
+        ignored = !p->aUseWorkVtab[w];
+        foundWork = 1;
+        break;
+      }
+    }
+    if( !foundWork ){
+      rc = doltliteCheckIgnoreContextAt(db, context, p->aStagedSchema[k].zName,
+                                        &ignored, p->pIgnoreCat, &p->pIgnore);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+    p->aKeepStagedVtab[k] = ignored;
+    if( ignored ) p->useWorkingHash = 0;
+  }
+
+  for(k=0; k<p->nStaged && !p->bForce; k++){
+    const char *zName = p->aStaged[k].zName;
+    int ignored = 0;
+    int vtabIdx;
+    if( p->aStaged[k].iTable<=1 || !zName ) continue;
+    if( p->onPlan && sqlite3_stricmp(zName, "dolt_rebase")==0 ) continue;
+    vtabIdx = nStagedVtab>0
+        ? addFindShadowVtabIdx(db, p->aStagedSchema, p->nStagedSchema, zName)
+        : -1;
+    if( vtabIdx>=0 ){
+      /* Shadow tables follow their parent virtual table's ignore status. */
+      ignored = p->aKeepStagedVtab[vtabIdx];
+    }else{
+      struct TableEntry *pWorking = addNameIndexFind(&p->workingIdx, zName);
+      if( !pWorking ){
+        rc = doltliteCatalogRenameMate(db, p->aHead, p->nHead,
+            p->aStaged, p->nStaged, p->aWorking, p->nWorking,
+            &p->aStaged[k], 1, &pWorking);
+        if( rc!=SQLITE_OK ) return rc;
+        if( !pWorking ){
+          rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
+                                            p->pIgnoreCat, &p->pIgnore);
+          if( rc!=SQLITE_OK ) return rc;
+        }
+      }
+      if( pWorking ){
+        ignored = !p->aUseWorking[pWorking - p->aWorking];
+      }
+    }
+    p->aKeepStaged[k] = ignored;
+    if( ignored ) p->useWorkingHash = 0;
+  }
+  return SQLITE_OK;
+}
+
 static int addStageAllTables(
   sqlite3 *db,
   sqlite3_context *context,
@@ -529,249 +661,154 @@ static int addStageAllTables(
   int bOnPlan,
   ProllyHash *pStagedOut
 ){
-  struct TableEntry *aWorking = 0;
-  struct TableEntry *aStaged = 0;
-  struct TableEntry *aHead = 0;
+  AddStageAllCtx s;
   struct TableEntry *aNew = 0;
-  SchemaEntry *aWorkSchema = 0;
-  SchemaEntry *aStagedSchema = 0;
-  u8 *aUseWorking = 0;
-  u8 *aKeepStaged = 0;
-  u8 *aUseWorkVtab = 0;
-  u8 *aKeepStagedVtab = 0;
-  int nWorking = 0;
-  int nStaged = 0;
-  int nHead = 0;
   int nNew = 0;
-  int nWorkSchema = 0;
-  int nStagedSchema = 0;
-  int k;
-  int useWorkingHash = 1, bStageSchemas = 1;
-  int rc;
-  AddNameIndex workingIdx;
-  DoltliteIgnoreSet *pIgnore = 0;
   int workingIdxInit = 0;
-  int onPlan = pStagedOut ? bOnPlan : doltliteSessionOnRebasePlan(db);
-  int skippedPlan = 0;
+  int bSharedHead = 0;
+  int bSharedSchema = 0;
+  int rc;
   ProllyHash stagedHash;
   ProllyHash headHash;
+
+  memset(&s, 0, sizeof(s));
+  s.bForce = bForce;
+  s.onPlan = pStagedOut ? bOnPlan : doltliteSessionOnRebasePlan(db);
+  s.useWorkingHash = 1;
+  s.bStageSchemas = 1;
+  s.pIgnoreCat = pStagedOut ? pWorkingHash : 0;
 
   if( pStagedOut ){
     headHash = *pHead;
     stagedHash = prollyHashIsEmpty(pStaged) ? *pHead : *pStaged;
-    rc = doltliteLoadCatalog(db, pWorkingHash, &aWorking, &nWorking, 0);
+    rc = doltliteLoadCatalog(db, pWorkingHash, &s.aWorking, &s.nWorking, 0);
     if( rc==SQLITE_OK && !prollyHashIsEmpty(&stagedHash) ){
-      rc = doltliteLoadCatalog(db, &stagedHash, &aStaged, &nStaged, 0);
+      rc = doltliteLoadCatalog(db, &stagedHash, &s.aStaged, &s.nStaged, 0);
     }
   }else{
     rc = addLoadWorkingAndStagedCatalogs(db, pWorkingHash,
-        &aWorking, &nWorking, &aStaged, &nStaged);
+        &s.aWorking, &s.nWorking, &s.aStaged, &s.nStaged);
     if( rc==SQLITE_OK ) rc = doltliteGetHeadCatalogHash(db, &headHash);
-    doltliteGetSessionStaged(db, &stagedHash);
-    if( prollyHashIsEmpty(&stagedHash) ) stagedHash = headHash;
+    if( rc==SQLITE_OK ){
+      doltliteGetSessionStaged(db, &stagedHash);
+      if( prollyHashIsEmpty(&stagedHash) ) stagedHash = headHash;
+    }
   }
   if( rc!=SQLITE_OK ) goto stage_all_done;
   if( !bForce && !prollyHashIsEmpty(&headHash) ){
-    rc = doltliteLoadCatalog(db, &headHash, &aHead, &nHead, 0);
-    if( rc!=SQLITE_OK ) goto stage_all_done;
+    if( s.aStaged && prollyHashCompare(&headHash, &stagedHash)==0 ){
+      /* s.aHead is read-only and only used before s.aStaged is mutated. */
+      s.aHead = s.aStaged;
+      s.nHead = s.nStaged;
+      bSharedHead = 1;
+    }else{
+      rc = doltliteLoadCatalog(db, &headHash, &s.aHead, &s.nHead, 0);
+      if( rc!=SQLITE_OK ) goto stage_all_done;
+    }
   }
-  if( !bForce || onPlan ){
+  if( !bForce || s.onPlan ){
+    struct TableEntry *pWM = doltliteFindTableByNumber(s.aWorking, s.nWorking, 1);
+    struct TableEntry *pSM = doltliteFindTableByNumber(s.aStaged, s.nStaged, 1);
     rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pWorkingHash,
-                               &aWorkSchema, &nWorkSchema);
+                               &s.aWorkSchema, &s.nWorkSchema);
     if( rc==SQLITE_OK && !prollyHashIsEmpty(&stagedHash) ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
-                                 &aStagedSchema, &nStagedSchema);
+      if( pWM && pSM && prollyHashCompare(&pWM->root, &pSM->root)==0 ){
+        s.aStagedSchema = s.aWorkSchema;
+        s.nStagedSchema = s.nWorkSchema;
+        bSharedSchema = 1;
+      }else{
+        rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
+                                   &s.aStagedSchema, &s.nStagedSchema);
+      }
     }
     if( rc!=SQLITE_OK ) goto stage_all_done;
   }
-  aUseWorking = sqlite3_malloc64((sqlite3_uint64)nWorking+1);
-  aKeepStaged = sqlite3_malloc64((sqlite3_uint64)nStaged+1);
-  aUseWorkVtab = sqlite3_malloc64((sqlite3_uint64)nWorkSchema+1);
-  aKeepStagedVtab = sqlite3_malloc64((sqlite3_uint64)nStagedSchema+1);
-  if( !aUseWorking || !aKeepStaged || !aUseWorkVtab || !aKeepStagedVtab ){
+  s.aUseWorking = sqlite3_malloc64((sqlite3_uint64)s.nWorking+1);
+  s.aKeepStaged = sqlite3_malloc64((sqlite3_uint64)s.nStaged+1);
+  s.aUseWorkVtab = sqlite3_malloc64((sqlite3_uint64)s.nWorkSchema+1);
+  s.aKeepStagedVtab = sqlite3_malloc64((sqlite3_uint64)s.nStagedSchema+1);
+  if( !s.aUseWorking || !s.aKeepStaged || !s.aUseWorkVtab || !s.aKeepStagedVtab ){
     rc = SQLITE_NOMEM;
     goto stage_all_done;
   }
-  memset(aUseWorking, 0, nWorking);
-  memset(aKeepStaged, 0, nStaged);
-  memset(aUseWorkVtab, 0, nWorkSchema);
-  memset(aKeepStagedVtab, 0, nStagedSchema);
-  rc = addNameIndexInit(&workingIdx, aWorking, nWorking);
+  memset(s.aUseWorking, 0, s.nWorking);
+  memset(s.aKeepStaged, 0, s.nStaged);
+  memset(s.aUseWorkVtab, 0, s.nWorkSchema);
+  memset(s.aKeepStagedVtab, 0, s.nStagedSchema);
+  rc = addNameIndexInit(&s.workingIdx, s.aWorking, s.nWorking);
   if( rc!=SQLITE_OK ) goto stage_all_done;
   workingIdxInit = 1;
 
-  if( !bForce && doltliteSchemaHasViewOrTrigger(aWorkSchema, nWorkSchema)
-   && !doltliteSchemaHasViewOrTrigger(aStagedSchema, nStagedSchema) ){
-    int ignored = 0;
-    rc = addCheckIgnoreAt(db, context, "dolt_schemas", &ignored,
-        pStagedOut ? pWorkingHash : 0, &pIgnore);
-    if( rc!=SQLITE_OK ) goto stage_all_done;
-    if( ignored ){ bStageSchemas = 0; useWorkingHash = 0; }
-  }
+  rc = addClassifyStageAllMasks(db, context, &s);
+  if( rc!=SQLITE_OK ) goto stage_all_done;
 
-  for(k=0; k<nWorkSchema; k++){
-    int ignored = 0;
-    if( !doltliteSchemaEntryIsVtab(&aWorkSchema[k]) ) continue;
-    if( !bForce ){
-      rc = addCheckIgnoreAt(db, context, aWorkSchema[k].zName, &ignored,
-          pStagedOut ? pWorkingHash : 0, &pIgnore);
-      if( rc!=SQLITE_OK ) goto stage_all_done;
-    }
-    aUseWorkVtab[k] = !ignored;
-    if( ignored ) useWorkingHash = 0;
-  }
-
-  for(k=0; k<nWorking; k++){
-    const char *zName = aWorking[k].zName;
-    int ignored = 0;
-    if( aWorking[k].iTable>1 && !zName ) continue;
-    if( onPlan && zName && sqlite3_stricmp(zName, "dolt_rebase")==0 ){
-      useWorkingHash = 0;
-      skippedPlan = 1;
-      continue;
-    }
-    if( aWorking[k].iTable>1 && zName && !bForce ){
-      int j, vtabIdx = -1;
-      for(j=0; j<nWorkSchema; j++){
-        if( doltliteVtabShadowNameMatch(db, &aWorkSchema[j], zName) ){
-          vtabIdx = j;
-          break;
-        }
-      }
-      if( vtabIdx>=0 ){
-        /* Shadow tables follow their parent virtual table's ignore status. */
-        ignored = !aUseWorkVtab[vtabIdx];
-      }else{
-        rc = addCheckIgnoreAt(db, context, zName, &ignored,
-            pStagedOut ? pWorkingHash : 0, &pIgnore);
-        if( rc!=SQLITE_OK ) goto stage_all_done;
-      }
-    }
-    aUseWorking[k] = !ignored;
-    if( ignored ) useWorkingHash = 0;
-  }
-
-  for(k=0; k<nStagedSchema && !bForce; k++){
-    int ignored = 0;
-    int w, foundWork = 0;
-    if( !doltliteSchemaEntryIsVtab(&aStagedSchema[k]) ) continue;
-    for(w=0; w<nWorkSchema; w++){
-      if( doltliteSchemaEntryIsVtab(&aWorkSchema[w])
-       && sqlite3_stricmp(aWorkSchema[w].zName, aStagedSchema[k].zName)==0 ){
-        ignored = !aUseWorkVtab[w];
-        foundWork = 1;
-        break;
-      }
-    }
-    if( !foundWork ){
-      rc = addCheckIgnoreAt(db, context, aStagedSchema[k].zName, &ignored,
-          pStagedOut ? pWorkingHash : 0, &pIgnore);
-      if( rc!=SQLITE_OK ) goto stage_all_done;
-    }
-    aKeepStagedVtab[k] = ignored;
-    if( ignored ) useWorkingHash = 0;
-  }
-
-  for(k=0; k<nStaged && !bForce; k++){
-    const char *zName = aStaged[k].zName;
-    struct TableEntry *pWorking;
-    int ignored = 0;
-    int j, vtabIdx = -1;
-    if( aStaged[k].iTable<=1 || !zName ) continue;
-    if( onPlan && sqlite3_stricmp(zName, "dolt_rebase")==0 ) continue;
-    for(j=0; j<nStagedSchema; j++){
-      if( doltliteVtabShadowNameMatch(db, &aStagedSchema[j], zName) ){
-        vtabIdx = j;
-        break;
-      }
-    }
-    if( vtabIdx>=0 ){
-      /* Shadow tables follow their parent virtual table's ignore status. */
-      ignored = aKeepStagedVtab[vtabIdx];
-    }else{
-      pWorking = addNameIndexFind(&workingIdx, zName);
-      if( !pWorking ){
-        rc = addCheckIgnoreAt(db, context, zName, &ignored,
-            pStagedOut ? pWorkingHash : 0, &pIgnore);
-        if( rc!=SQLITE_OK ) goto stage_all_done;
-        rc = doltliteCatalogRenameMate(db, aHead, nHead,
-            aStaged, nStaged, aWorking, nWorking, &aStaged[k], 1, &pWorking);
-        if( rc!=SQLITE_OK ) goto stage_all_done;
-      }
-      if( pWorking ){
-        ignored = !aUseWorking[pWorking-aWorking];
-      }
-    }
-    aKeepStaged[k] = ignored;
-    if( ignored ) useWorkingHash = 0;
-  }
-
-  if( useWorkingHash ){
+  if( s.useWorkingHash ){
     if( pStagedOut ) *pStagedOut = *pWorkingHash;
     else rc = doltliteSetSessionStaged(db, pWorkingHash);
     goto stage_all_done;
   }
 
   /* Plan-only edits must retain the staged hash, including its master. */
-  if( skippedPlan ){
-    int schemaMatch = 0;
+  if( s.skippedPlan ){
     rc = addAppendSelectedTables(context, &aNew, &nNew,
-        aWorking, nWorking, aUseWorking, aWorkSchema, nWorkSchema);
+        s.aWorking, s.nWorking, s.aUseWorking, s.aWorkSchema, s.nWorkSchema);
     if( rc==SQLITE_OK ){
       rc = addAppendSelectedTables(context, &aNew, &nNew,
-          aStaged, nStaged, aKeepStaged, aStagedSchema, nStagedSchema);
+          s.aStaged, s.nStaged, s.aKeepStaged, s.aStagedSchema, s.nStagedSchema);
     }
     if( rc!=SQLITE_OK ) goto stage_all_done;
-    if( addNonMasterEqual(aNew, nNew, aStaged, nStaged) ){
-      rc = addSchemasMatchExceptPlan(db, pWorkingHash, &stagedHash, &schemaMatch);
-      if( rc!=SQLITE_OK ) goto stage_all_done;
-      if( schemaMatch ){
-        if( pStagedOut ) *pStagedOut = stagedHash;
-        else rc = doltliteSetSessionStaged(db, &stagedHash);
-        goto stage_all_done;
-      }
+    if( addNonMasterEqual(aNew, nNew, s.aStaged, s.nStaged)
+     && addSchemaRowsMatchExceptPlan(s.aWorkSchema, s.nWorkSchema,
+                                     s.aStagedSchema, s.nStagedSchema) ){
+      if( pStagedOut ) *pStagedOut = stagedHash;
+      else rc = doltliteSetSessionStaged(db, &stagedHash);
+      goto stage_all_done;
     }
     doltliteFreeCatalog(aNew, nNew);
     aNew = 0;
     nNew = 0;
   }
 
-  {
-    Pgno offset;
-    rc = doltliteDisjoinCatalogEntries(db, aWorking, nWorking,
-                                       aStaged, nStaged, &offset);
+  if( bSharedSchema ){
+    /* Disjoin mutates staged rootpages, so materialize an unshared copy. */
+    s.aStagedSchema = 0;
+    s.nStagedSchema = 0;
+    bSharedSchema = 0;
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
+                               &s.aStagedSchema, &s.nStagedSchema);
     if( rc!=SQLITE_OK ) goto stage_all_done;
-    for(k=0; k<nStagedSchema; k++){
-      if( aStagedSchema[k].iRootpage>1 ) aStagedSchema[k].iRootpage += offset;
-    }
   }
+  rc = doltliteDisjoinCatalogWithSchema(db, s.aWorking, s.nWorking,
+                                        s.aStaged, s.nStaged,
+                                        s.aStagedSchema, s.nStagedSchema);
+  if( rc!=SQLITE_OK ) goto stage_all_done;
   rc = addAppendSelectedTables(context, &aNew, &nNew,
-      aWorking, nWorking, aUseWorking, aWorkSchema, nWorkSchema);
+      s.aWorking, s.nWorking, s.aUseWorking, s.aWorkSchema, s.nWorkSchema);
   if( rc==SQLITE_OK ){
     rc = addAppendSelectedTables(context, &aNew, &nNew,
-        aStaged, nStaged, aKeepStaged, aStagedSchema, nStagedSchema);
+        s.aStaged, s.nStaged, s.aKeepStaged, s.aStagedSchema, s.nStagedSchema);
   }
   if( rc!=SQLITE_OK ) goto stage_all_done;
-  doltliteAlignStagedEntriesToWorking(aWorking, nWorking, aNew, nNew);
-  rc = addComposeStageAllMaster(db,
-      aWorking, nWorking, aUseWorking, aStaged, nStaged, aKeepStaged,
-      aWorkSchema, nWorkSchema, aUseWorkVtab,
-      aStagedSchema, nStagedSchema, aKeepStagedVtab, bStageSchemas,
-      aNew, nNew);
-  if( rc==SQLITE_OK ) rc = addWriteStagedCatalog(db, cs, aNew, nNew, pStagedOut,
-      pStagedOut ? pWorkingHash : 0);
+  doltliteAlignStagedEntriesToWorking(s.aWorking, s.nWorking, aNew, nNew);
+  rc = addComposeStageAllMaster(db, &s, aNew, nNew);
+  if( rc==SQLITE_OK ){
+    rc = doltliteWriteCatalogEntries(db, cs, aNew, nNew,
+        pStagedOut ? pWorkingHash : 0, pStagedOut);
+  }
 
 stage_all_done:
-  doltliteIgnoreSetFree(pIgnore);
-  if( workingIdxInit ) addNameIndexFree(&workingIdx);
-  sqlite3_free(aUseWorking);
-  sqlite3_free(aKeepStaged);
-  sqlite3_free(aUseWorkVtab);
-  sqlite3_free(aKeepStagedVtab);
-  freeSchemaEntries(aWorkSchema, nWorkSchema);
-  freeSchemaEntries(aStagedSchema, nStagedSchema);
-  doltliteFreeCatalog(aHead, nHead);
-  addFreeEntries(aWorking, nWorking, aStaged, nStaged, aNew, nNew);
+  doltliteIgnoreSetFree(s.pIgnore);
+  if( workingIdxInit ) addNameIndexFree(&s.workingIdx);
+  sqlite3_free(s.aUseWorking);
+  sqlite3_free(s.aKeepStaged);
+  sqlite3_free(s.aUseWorkVtab);
+  sqlite3_free(s.aKeepStagedVtab);
+  freeSchemaEntries(s.aWorkSchema, s.nWorkSchema);
+  if( !bSharedSchema ) freeSchemaEntries(s.aStagedSchema, s.nStagedSchema);
+  if( !bSharedHead ) doltliteFreeCatalog(s.aHead, s.nHead);
+  doltliteFreeCatalog(s.aWorking, s.nWorking);
+  doltliteFreeCatalog(s.aStaged, s.nStaged);
+  doltliteFreeCatalog(aNew, nNew);
   if( rc!=SQLITE_OK ) sqlite3_result_error_code(context, rc);
   return rc;
 }
@@ -798,12 +835,7 @@ void addRemoveIndexEntriesOfTable(
       }
     }
     if( !zParent || sqlite3_stricmp(zParent, zTable)!=0 ){ j++; continue; }
-    sqlite3_free(aStaged[j].zName);
-    if( j+1<*pnStaged ){
-      memmove(&aStaged[j], &aStaged[j+1],
-              (*pnStaged-j-1)*(int)sizeof(struct TableEntry));
-    }
-    (*pnStaged)--;
+    doltliteCatalogRemoveAt(aStaged, pnStaged, j);
   }
 }
 
@@ -854,14 +886,13 @@ static int addStageShadowTablesOf(
   const char *zTable
 ){
   Table *pTab;
-  int i, k, rc;
+  int i, rc;
 
   pTab = sqlite3FindTable(db, zTable, "main");
   if( !pTab || !IsVirtual(pTab) ) return SQLITE_OK;
 
   for(i=0; i<nWorkSchema; i++){
-    struct TableEntry *pWork;
-    int updated = 0;
+    struct TableEntry *pWork, *pStaged;
     if( !aWorkSchema[i].zType
      || strcmp(aWorkSchema[i].zType, "table")!=0
      || !aWorkSchema[i].zName
@@ -871,22 +902,13 @@ static int addStageShadowTablesOf(
     }
     pWork = doltliteFindTableByName(aWorking, nWorking, aWorkSchema[i].zName);
     if( !pWork ) continue;
-    for(k=0; k<*pnStaged; k++){
-      if( (*paStaged)[k].zName
-       && sqlite3_stricmp((*paStaged)[k].zName, pWork->zName)==0 ){
-        char *zDup = sqlite3_mprintf("%s", pWork->zName);
-        if( !zDup ) return SQLITE_NOMEM;
-        sqlite3_free((*paStaged)[k].zName);
-        (*paStaged)[k] = *pWork;
-        (*paStaged)[k].zName = zDup;
-        updated = 1;
-        break;
-      }
-    }
-    if( !updated ){
+    pStaged = doltliteFindTableByNameNoCase(*paStaged, *pnStaged, pWork->zName);
+    if( pStaged ){
+      rc = doltliteCatalogReplaceEntry(pStaged, pWork);
+    }else{
       rc = addAppendTableEntry(context, paStaged, pnStaged, pWork);
-      if( rc!=SQLITE_OK ) return rc;
     }
+    if( rc!=SQLITE_OK ) return rc;
     addRemoveIndexEntriesOfTable(*paStaged, pnStaged,
                                  aStagedSchema, nStagedSchema,
                                  pWork->zName);
@@ -942,60 +964,278 @@ static int addRemoveShadowEntriesOfDroppedVtab(
   int *pnTouched
 ){
   SchemaEntry *pParent;
-  Module *pMod;
-  int (*xShadowName)(const char*) = 0;
-  size_t nPrefix;
-  int i, k;
+  int i, rc;
 
   pParent = findSchemaEntry(aStagedSchema, nStagedSchema, zTable);
-  if( !pParent || !pParent->zSql
-   || sqlite3_strnicmp(pParent->zSql, "CREATE VIRTUAL", 14)!=0 ){
+  if( !doltliteSchemaEntryIsVtab(pParent) ){
     return SQLITE_OK;
   }
-  pMod = addVtabModuleFromSql(db, pParent->zSql);
-  if( pMod && pMod->pModule && pMod->pModule->iVersion>=3 ){
-    xShadowName = pMod->pModule->xShadowName;
-  }
-  nPrefix = strlen(zTable);
   for(i=0; i<nStagedSchema; i++){
     const char *zShadow = aStagedSchema[i].zName;
-    char **azNew;
-    char *zOwn;
     if( !aStagedSchema[i].zType
      || strcmp(aStagedSchema[i].zType, "table")!=0
      || !zShadow
-     || sqlite3_strnicmp(zShadow, zTable, (int)nPrefix)!=0
-     || zShadow[nPrefix]!='_'
-     || (xShadowName && !xShadowName(zShadow + nPrefix + 1))
+     || !doltliteVtabShadowNameMatch(db, pParent, zShadow)
      || doltliteFindTableByName(aWorking, nWorking, zShadow) ){
       continue;
     }
-    for(k=0; k<*pnStaged; ){
-      if( aStaged[k].zName
-       && sqlite3_stricmp(aStaged[k].zName, zShadow)==0 ){
-        sqlite3_free(aStaged[k].zName);
-        if( k+1<*pnStaged ){
-          memmove(&aStaged[k], &aStaged[k+1],
-                  (*pnStaged-k-1)*(int)sizeof(struct TableEntry));
-        }
-        (*pnStaged)--;
-        continue;
-      }
-      k++;
-    }
+    doltliteCatalogRemoveByNameNoCase(aStaged, pnStaged, zShadow);
     addRemoveIndexEntriesOfTable(aStaged, pnStaged,
                                  aStagedSchema, nStagedSchema, zShadow);
-    azNew = sqlite3_realloc((void*)*pazTouched,
-                            (*pnTouched+1)*(int)sizeof(char*));
-    zOwn = azNew ? sqlite3_mprintf("%s", zShadow) : 0;
-    if( azNew ) *pazTouched = azNew;
-    if( !azNew || !zOwn ){
-      sqlite3_free(zOwn);
-      return SQLITE_NOMEM;
-    }
-    (*pazTouched)[(*pnTouched)++] = zOwn;
+    rc = doltliteAppendUniqueName(pazTouched, pnTouched, 0, zShadow);
+    if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
+}
+
+typedef struct AddNamedCtx AddNamedCtx;
+struct AddNamedCtx {
+  struct TableEntry *aWorking, *aStaged, *aHead;
+  SchemaEntry *aWorkSchema, *aStagedSchema;
+  char **azTouched;
+  int nWorking, nStaged, nHead, nWorkSchema, nStagedSchema, nTouched;
+  int updateMaster, stageSchemas, stageDatabase;
+  ProllyHash metaSource;
+};
+
+static int addTouchName(
+  sqlite3_context *context,
+  AddNamedCtx *p,
+  const char *zName
+){
+  int rc = doltliteAppendUniqueName(&p->azTouched, &p->nTouched, 0, zName);
+  if( rc!=SQLITE_OK ) sqlite3_result_error_nomem(context);
+  return rc;
+}
+
+/* Vtabs have no catalog entry; commit content is the shadow tables. Stage
+** those and adopt the working master so the vtab schema row travels too. */
+static int addStageOneVtab(
+  sqlite3 *db,
+  sqlite3_context *context,
+  AddNamedCtx *p,
+  Table *pLive,
+  const char *zTable
+){
+  int w, rc;
+  /* If zTable was previously a regular table in STAGED, remove its
+  ** TableEntry and index entries before staging the new vtab shadows. */
+  doltliteCatalogRemoveByNameNoCase(p->aStaged, &p->nStaged, zTable);
+  addRemoveIndexEntriesOfTable(p->aStaged, &p->nStaged,
+                               p->aStagedSchema, p->nStagedSchema, zTable);
+  /* If zTable was previously a vtab in STAGED with a different module
+  ** or larger shadow set, remove any obsolete staged shadow tables. */
+  rc = addRemoveShadowEntriesOfDroppedVtab(db, p->aStaged, &p->nStaged,
+                                           p->aStagedSchema, p->nStagedSchema,
+                                           p->aWorking, p->nWorking, zTable,
+                                           &p->azTouched, &p->nTouched);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  rc = addStageShadowTablesOf(db, context, &p->aStaged, &p->nStaged,
+                              p->aWorking, p->nWorking,
+                              p->aWorkSchema, p->nWorkSchema,
+                              p->aStagedSchema, p->nStagedSchema, zTable);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = addTouchName(context, p, zTable);
+  if( rc!=SQLITE_OK ) return rc;
+  for(w=0; w<p->nWorkSchema; w++){
+    if( p->aWorkSchema[w].zType
+     && strcmp(p->aWorkSchema[w].zType, "table")==0
+     && p->aWorkSchema[w].zName
+     && sqlite3_stricmp(p->aWorkSchema[w].zName, zTable)!=0
+     && sqlite3IsShadowTableOf(db, pLive, p->aWorkSchema[w].zName) ){
+      rc = addTouchName(context, p, p->aWorkSchema[w].zName);
+      if( rc!=SQLITE_OK ) return rc;
+    }
+  }
+  p->updateMaster = 1;
+  return SQLITE_OK;
+}
+
+static int addStageDroppedTable(
+  sqlite3 *db,
+  sqlite3_context *context,
+  AddNamedCtx *p,
+  const char *zTable,
+  int bStageDrop
+){
+  struct TableEntry *pStaged =
+      doltliteFindTableByNameNoCase(p->aStaged, p->nStaged, zTable);
+  int found = pStaged!=0;
+  Pgno iDroppedTable = pStaged ? pStaged->iTable : 0;
+  int rc;
+
+  if( found ){
+    struct TableEntry *pRenameMate = 0;
+    rc = doltliteCatalogRenameMate(db, p->aHead, p->nHead,
+                                   p->aStaged, p->nStaged,
+                                   p->aWorking, p->nWorking,
+                                   pStaged, 1, &pRenameMate);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+    /* Checkout of "." from a ref deletes the name. An untracked
+    ** table with the same shape is not that delete. */
+    if( pRenameMate && !bStageDrop ) return SQLITE_OK;
+  }
+  if( !found
+   && doltliteSchemaEntryIsVtab(
+        findSchemaEntry(p->aStagedSchema, p->nStagedSchema, zTable)) ){
+    /* Dropped vtab: staged schema row but no entry; master adoption stages removal. */
+    found = 1;
+  }
+  if( !found ){
+    char *zErr;
+    if( doltliteNameInListNoCase(p->azTouched, p->nTouched, zTable) ){
+      return SQLITE_OK;
+    }
+    zErr = sqlite3_mprintf("table not found: %s", zTable);
+    if( zErr ){
+      sqlite3_result_error(context, zErr, -1);
+      sqlite3_free(zErr);
+    }else{
+      sqlite3_result_error_nomem(context);
+    }
+    return SQLITE_ERROR;
+  }
+
+  doltliteCatalogRemoveByNameNoCase(p->aStaged, &p->nStaged, zTable);
+  if( iDroppedTable!=0 ){
+    struct TableEntry *pByNum;
+    while( (pByNum = doltliteFindTableByNumber(p->aStaged, p->nStaged,
+                                               iDroppedTable))!=0 ){
+      doltliteCatalogRemoveAt(p->aStaged, &p->nStaged,
+                              (int)(pByNum - p->aStaged));
+    }
+  }
+  addRemoveIndexEntriesOfTable(p->aStaged, &p->nStaged,
+                               p->aStagedSchema, p->nStagedSchema, zTable);
+  rc = addRemoveShadowEntriesOfDroppedVtab(db, p->aStaged, &p->nStaged,
+                                           p->aStagedSchema, p->nStagedSchema,
+                                           p->aWorking, p->nWorking, zTable,
+                                           &p->azTouched, &p->nTouched);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  rc = addTouchName(context, p, zTable);
+  if( rc!=SQLITE_OK ) return rc;
+  p->updateMaster = 1;
+  return SQLITE_OK;
+}
+
+static int addStageWorkingTable(
+  sqlite3 *db,
+  sqlite3_context *context,
+  AddNamedCtx *p,
+  const char *zTable
+){
+  struct TableEntry *pWork =
+      doltliteFindTableByName(p->aWorking, p->nWorking, zTable);
+  struct TableEntry *pRenameMate = 0;
+  char *zRetired = 0;
+  int updated = 0;
+  int k, rc;
+
+  if( !pWork ) return SQLITE_OK;
+  p->updateMaster = 1;
+  /* Rename pairs by content identity, not number: numbers are
+  ** canonical-by-sorted-name (drop+create reuses; sort-shift rename changes). */
+  rc = doltliteCatalogRenameMate(db, p->aHead, p->nHead,
+                                 p->aStaged, p->nStaged,
+                                 p->aWorking, p->nWorking,
+                                 pWork, 0, &pRenameMate);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  for(k=0; k<p->nStaged; k++){
+    int nameMatch = p->aStaged[k].zName && pWork->zName
+      && strcmp(p->aStaged[k].zName, pWork->zName)==0;
+    int rootMatch = p->aStaged[k].iTable==pWork->iTable;
+    /* An unnamed staged entry on a number match may be an index; pair only
+    ** when the staged schema says this number is this table. */
+    int unnamedRootMatch = 0;
+    int renameRootMatch = (pRenameMate==&p->aStaged[k]);
+    if( rootMatch && !p->aStaged[k].zName && pWork->zName ){
+      int r;
+      for(r=0; r<p->nStagedSchema; r++){
+        if( p->aStagedSchema[r].iRootpage==p->aStaged[k].iTable
+         && p->aStagedSchema[r].zType
+         && strcmp(p->aStagedSchema[r].zType, "table")==0
+         && p->aStagedSchema[r].zName
+         && strcmp(p->aStagedSchema[r].zName, pWork->zName)==0 ){
+          unnamedRootMatch = 1;
+          break;
+        }
+      }
+    }
+    if( nameMatch || unnamedRootMatch || renameRootMatch ){
+      int nameChanged =
+        (!p->aStaged[k].zName) != (!pWork->zName)
+        || (p->aStaged[k].zName && pWork->zName
+            && strcmp(p->aStaged[k].zName, pWork->zName)!=0);
+      if( nameChanged && p->aStaged[k].zName ){
+        zRetired = sqlite3_mprintf("%s", p->aStaged[k].zName);
+        if( !zRetired ){
+          sqlite3_result_error_nomem(context);
+          return SQLITE_NOMEM;
+        }
+        rc = addTouchName(context, p, zRetired);
+        if( rc!=SQLITE_OK ){
+          sqlite3_free(zRetired);
+          return rc;
+        }
+      }
+      rc = doltliteCatalogReplaceEntry(&p->aStaged[k], pWork);
+      if( rc!=SQLITE_OK ){
+        sqlite3_free(zRetired);
+        sqlite3_result_error_nomem(context);
+        return rc;
+      }
+      updated = 1;
+      break;
+    }
+  }
+  if( !updated ){
+    rc = addAppendTableEntry(context, &p->aStaged, &p->nStaged, pWork);
+    if( rc!=SQLITE_OK ){
+      sqlite3_free(zRetired);
+      return rc;
+    }
+  }
+  /* Indexes travel with the table. A staged rename's index entries resolve
+  ** through the OLD name, so drop the retired name's entries too. */
+  addRemoveIndexEntriesOfTable(p->aStaged, &p->nStaged,
+                               p->aStagedSchema, p->nStagedSchema, zTable);
+  if( zRetired ){
+    addRemoveIndexEntriesOfTable(p->aStaged, &p->nStaged,
+                                 p->aStagedSchema, p->nStagedSchema, zRetired);
+    sqlite3_free(zRetired);
+  }
+  rc = addAppendIndexEntriesOfTable(context, &p->aStaged, &p->nStaged,
+                                    p->aWorking, p->nWorking,
+                                    p->aWorkSchema, p->nWorkSchema, zTable);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = addStageShadowTablesOf(db, context, &p->aStaged, &p->nStaged,
+                              p->aWorking, p->nWorking,
+                              p->aWorkSchema, p->nWorkSchema,
+                              p->aStagedSchema, p->nStagedSchema, zTable);
+  if( rc!=SQLITE_OK ) return rc;
+  /* If zTable was previously a virtual table in STAGED, remove all of
+  ** its obsolete shadow tables from STAGED and staged sqlite_master. */
+  rc = addRemoveShadowEntriesOfDroppedVtab(db, p->aStaged, &p->nStaged,
+                                           p->aStagedSchema, p->nStagedSchema,
+                                           p->aWorking, p->nWorking, zTable,
+                                           &p->azTouched, &p->nTouched);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  return addTouchName(context, p, zTable);
 }
 
 static int addStageNamedTables(
@@ -1008,108 +1248,48 @@ static int addStageNamedTables(
   int bForce,
   int bStageDrop
 ){
-  struct TableEntry *aWorking = 0;
-  struct TableEntry *aStaged = 0;
-  struct TableEntry *aHead = 0;
-  int nWorking = 0;
-  int nStaged = 0;
-  int nHead = 0;
-  int i;
-  int updateMaster = 0;
-  /* Views and triggers are master rows with no catalog entry, which
-  ** dolt_status reports under one name. Naming it stages that whole set. */
-  int stageSchemas = 0;
-  int stageDatabase = 0;
-  ProllyHash metaSource;
-  int rc;
+  AddNamedCtx s;
+  ProllyHash headCat;
+  int i, rc;
 
-  SchemaEntry *aWorkSchema = 0;
-  SchemaEntry *aStagedSchema = 0;
-  int nWorkSchema = 0;
-  int nStagedSchema = 0;
-  /* Master rows that follow WORKING: named tables plus a staged vtab's shadows.
-  ** Names are borrowed from argv/schema arrays. */
-  char **azTouched = 0;
-  int nTouched = 0;
-
-  #define ADDNAMED_FREE_ALL() do { \
-    int ft_; \
-    for(ft_=0; ft_<nTouched; ft_++) sqlite3_free(azTouched[ft_]); \
-    sqlite3_free((void*)azTouched); \
-    freeSchemaEntries(aWorkSchema, nWorkSchema); \
-    freeSchemaEntries(aStagedSchema, nStagedSchema); \
-    doltliteFreeCatalog(aWorking, nWorking); \
-    doltliteFreeCatalog(aStaged, nStaged); \
-    doltliteFreeCatalog(aHead, nHead); \
-  } while(0)
-
-  #define ADDNAMED_TOUCH(zN) do { \
-    char **azNew = sqlite3_realloc((void*)azTouched, \
-        (nTouched+1)*(int)sizeof(char*)); \
-    char *zOwn_ = azNew ? sqlite3_mprintf("%s", (zN)) : 0; \
-    if( azNew ) azTouched = azNew; \
-    if( !azNew || !zOwn_ ){ \
-      ADDNAMED_FREE_ALL(); \
-      sqlite3_result_error_nomem(context); \
-      return SQLITE_NOMEM; \
-    } \
-    azTouched[nTouched++] = zOwn_; \
-  } while(0)
+  memset(&s, 0, sizeof(s));
 
   rc = addLoadWorkingAndStagedCatalogs(db, pWorkingHash,
-                                       &aWorking, &nWorking,
-                                       &aStaged, &nStaged);
+                                       &s.aWorking, &s.nWorking,
+                                       &s.aStaged, &s.nStaged);
   if( rc!=SQLITE_OK ){
     doltliteVcResultErrorCode(context, db, "failed to load staged catalog", rc);
     return rc;
   }
 
-  {
-    ProllyHash headCat;
-    rc = doltliteGetHeadCatalogHash(db, &headCat);
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCat) ){
-      rc = doltliteLoadCatalog(db, &headCat, &aHead, &nHead, 0);
-    }
-    if( rc!=SQLITE_OK ){
-      ADDNAMED_FREE_ALL();
-      sqlite3_result_error(context, "failed to load head catalog", -1);
-      return rc;
-    }
+  rc = doltliteGetHeadCatalogHash(db, &headCat);
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCat) ){
+    rc = doltliteLoadCatalog(db, &headCat, &s.aHead, &s.nHead, 0);
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error(context, "failed to load head catalog", -1);
+    goto done;
   }
 
-  {
-    doltliteGetSessionStaged(db, &metaSource);
-    if( prollyHashIsEmpty(&metaSource) ){
-      rc = doltliteGetHeadCatalogHash(db, &metaSource);
-      if( rc!=SQLITE_OK ){
-        ADDNAMED_FREE_ALL();
-        sqlite3_result_error_code(context, rc);
-        return rc;
-      }
-    }
-    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pWorkingHash,
-                               &aWorkSchema, &nWorkSchema);
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(&metaSource) ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &metaSource,
-                                 &aStagedSchema, &nStagedSchema);
-    }
-    if( rc==SQLITE_OK ){
-      Pgno offset;
-      rc = doltliteDisjoinCatalogEntries(db, aWorking, nWorking,
-                                         aStaged, nStaged, &offset);
-      if( rc==SQLITE_OK ){
-        for(i=0; i<nStagedSchema; i++){
-          if( aStagedSchema[i].iRootpage>1 ){
-            aStagedSchema[i].iRootpage += offset;
-          }
-        }
-      }
-    }
-    if( rc!=SQLITE_OK ){
-      ADDNAMED_FREE_ALL();
-      doltliteVcResultErrorCode(context, db, "failed to load schema for staging", rc);
-      return rc;
-    }
+  rc = doltliteLoadEffectiveStagedHash(db, &s.metaSource);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    goto done;
+  }
+  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pWorkingHash,
+                             &s.aWorkSchema, &s.nWorkSchema);
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&s.metaSource) ){
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &s.metaSource,
+                               &s.aStagedSchema, &s.nStagedSchema);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteDisjoinCatalogWithSchema(db, s.aWorking, s.nWorking,
+                                          s.aStaged, s.nStaged,
+                                          s.aStagedSchema, s.nStagedSchema);
+  }
+  if( rc!=SQLITE_OK ){
+    doltliteVcResultErrorCode(context, db, "failed to load schema for staging", rc);
+    goto done;
   }
 
   for(i=0; i<argc; i++){
@@ -1125,354 +1305,97 @@ static int addStageNamedTables(
     if( j<i ) continue;
 
     if( sqlite3_stricmp(zTable, "dolt_database")==0 ){
-      metaSource = *pWorkingHash;
-      stageDatabase = 1;
+      s.metaSource = *pWorkingHash;
+      s.stageDatabase = 1;
       continue;
     }
+    /* Views and triggers are master rows with no catalog entry, which
+    ** dolt_status reports under one name. Naming it stages that whole set. */
     if( sqlite3_stricmp(zTable, "dolt_schemas")==0
      && !sqlite3FindTable(db, zTable, "main") ){
-      if( !bForce && !doltliteSchemaHasViewOrTrigger(aStagedSchema, nStagedSchema) ){
+      if( !bForce && !doltliteSchemaHasViewOrTrigger(s.aStagedSchema,
+                                                     s.nStagedSchema) ){
         int ignored = 0;
         rc = addCheckIgnore(db, context, "dolt_schemas", &ignored);
-        if( rc!=SQLITE_OK ){ ADDNAMED_FREE_ALL(); return rc; }
+        if( rc!=SQLITE_OK ) goto done;
         if( ignored ) continue;
       }
-      stageSchemas = 1;
-      updateMaster = 1;
+      s.stageSchemas = 1;
+      s.updateMaster = 1;
       continue;
+    }
+
+    if( !bForce ){
+      const SchemaEntry *pEntry = findSchemaEntry(s.aWorkSchema, s.nWorkSchema,
+                                                  zTable);
+      int ignored = 0;
+      /* The ignore query can reload SQLite's schema. */
+      rc = addCheckIgnore(db, context, pEntry ? pEntry->zName : zTable,
+                          &ignored);
+      if( rc!=SQLITE_OK ) goto done;
+      if( ignored ) continue;
     }
 
     pLive = sqlite3FindTable(db, zTable, "main");
     if( pLive ) zTable = pLive->zName;
-
-    if( !bForce ){
-      int ignored = 0;
-      rc = addCheckIgnore(db, context, zTable, &ignored);
-      if( rc!=SQLITE_OK ){
-        ADDNAMED_FREE_ALL();
-        return rc;
-      }
-      if( ignored ) continue;
-    }
-
-    /* Vtabs have no catalog entry; commit content is the shadow tables. Stage
-    ** those and adopt the working master so the vtab schema row travels too. */
-    {
-      if( pLive && IsVirtual(pLive) ){
-        int w;
-        /* If zTable was previously a regular table in STAGED, remove its
-        ** TableEntry and index entries before staging the new vtab shadows. */
-        for(j=0; j<nStaged; ){
-          if( aStaged[j].zName
-           && sqlite3_stricmp(aStaged[j].zName, zTable)==0 ){
-            sqlite3_free(aStaged[j].zName);
-            if( j+1<nStaged ){
-              memmove(&aStaged[j], &aStaged[j+1],
-                      (nStaged-j-1)*(int)sizeof(struct TableEntry));
-            }
-            nStaged--;
-            continue;
-          }
-          j++;
-        }
-        addRemoveIndexEntriesOfTable(aStaged, &nStaged,
-                                     aStagedSchema, nStagedSchema, zTable);
-        /* If zTable was previously a vtab in STAGED with a different module
-        ** or larger shadow set, remove any obsolete staged shadow tables. */
-        rc = addRemoveShadowEntriesOfDroppedVtab(db, aStaged, &nStaged,
-                                                 aStagedSchema, nStagedSchema,
-                                                 aWorking, nWorking, zTable,
-                                                 &azTouched, &nTouched);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          sqlite3_result_error_code(context, rc);
-          return rc;
-        }
-        rc = addStageShadowTablesOf(db, context, &aStaged, &nStaged,
-                                    aWorking, nWorking,
-                                    aWorkSchema, nWorkSchema,
-                                    aStagedSchema, nStagedSchema, zTable);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          return rc;
-        }
-        ADDNAMED_TOUCH(zTable);
-        for(w=0; w<nWorkSchema; w++){
-          if( aWorkSchema[w].zType
-           && strcmp(aWorkSchema[w].zType, "table")==0
-           && aWorkSchema[w].zName
-           && sqlite3_stricmp(aWorkSchema[w].zName, zTable)!=0
-           && sqlite3IsShadowTableOf(db, pLive, aWorkSchema[w].zName) ){
-            ADDNAMED_TOUCH(aWorkSchema[w].zName);
-          }
-        }
-        updateMaster = 1;
-        continue;
-      }
+    if( pLive && IsVirtual(pLive) ){
+      rc = addStageOneVtab(db, context, &s, pLive, zTable);
+      if( rc!=SQLITE_OK ) goto done;
+      continue;
     }
 
     rc = (pLive && IsView(pLive))
        ? SQLITE_ERROR
        : doltliteResolveTableName(db, zTable, &iTable);
     if( rc!=SQLITE_OK ){
-      int found = 0;
-      Pgno iDroppedTable = 0;
-      for(j=0; j<nStaged; j++){
-        if( aStaged[j].zName && sqlite3_stricmp(aStaged[j].zName, zTable)==0 ){
-          iDroppedTable = aStaged[j].iTable;
-          found = 1;
-          break;
-        }
-      }
-      if( found ){
-        struct TableEntry *pRenameMate = 0;
-        rc = doltliteCatalogRenameMate(db, aHead, nHead, aStaged, nStaged,
-                                       aWorking, nWorking,
-                                       &aStaged[j], 1, &pRenameMate);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          sqlite3_result_error_code(context, rc);
-          return rc;
-        }
-        /* Checkout of "." from a ref deletes the name. An untracked
-        ** table with the same shape is not that delete. */
-        if( pRenameMate && !bStageDrop ) continue;
-      }
-      if( !found
-       && doltliteSchemaEntryIsVtab(
-            findSchemaEntry(aStagedSchema, nStagedSchema, zTable)) ){
-        /* Dropped vtab: staged schema row but no entry; master adoption stages removal. */
-        found = 1;
-      }
-      if( !found ){
-        for(j=0; j<nTouched; j++){
-          if( sqlite3_stricmp(azTouched[j], zTable)==0 ){
-            found = 1;
-            break;
-          }
-        }
-        if( found ) continue;
-      }
-      if( found ){
-        for(j=0; j<nStaged; ){
-          int removeEntry = 0;
-          if( iDroppedTable!=0 && aStaged[j].iTable==iDroppedTable ){
-            removeEntry = 1;
-          }else if( aStaged[j].zName && sqlite3_stricmp(aStaged[j].zName, zTable)==0 ){
-            removeEntry = 1;
-          }
-          if( removeEntry ){
-            sqlite3_free(aStaged[j].zName);
-            if( j+1 < nStaged ){
-              memmove(&aStaged[j], &aStaged[j+1],
-                      (nStaged-j-1) * (int)sizeof(struct TableEntry));
-            }
-            nStaged--;
-            continue;
-          }
-          j++;
-        }
-        addRemoveIndexEntriesOfTable(aStaged, &nStaged,
-                                     aStagedSchema, nStagedSchema, zTable);
-        rc = addRemoveShadowEntriesOfDroppedVtab(db, aStaged, &nStaged,
-                                                 aStagedSchema, nStagedSchema,
-                                                 aWorking, nWorking, zTable,
-                                                 &azTouched, &nTouched);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          sqlite3_result_error_code(context, rc);
-          return rc;
-        }
-        ADDNAMED_TOUCH(zTable);
-        updateMaster = 1;
-      }
-      if( !found ){
-        char *zErr = sqlite3_mprintf("table not found: %s", zTable);
-        ADDNAMED_FREE_ALL();
-        if( zErr ){
-          sqlite3_result_error(context, zErr, -1);
-          sqlite3_free(zErr);
-        }else{
-          sqlite3_result_error_nomem(context);
-        }
-        return SQLITE_ERROR;
-      }
-      continue;
+      rc = addStageDroppedTable(db, context, &s, zTable, bStageDrop);
+    }else{
+      rc = addStageWorkingTable(db, context, &s, zTable);
     }
-
-    /* Working numbers can disagree with the live schema: a rebase pause
-    ** re-adopts a baseline whose catalog includes dolt_rebase, and table
-    ** numbers follow sorted names. The live number is then a neighbour.
-    ** Pair the flushed working entry by name. */
-    for(j=0; j<nWorking; j++){
-      if( aWorking[j].zName && strcmp(aWorking[j].zName, zTable)==0 ){
-        int k;
-        int updated = 0;
-        int iRetired = -1;
-        struct TableEntry *pRenameMate = 0;
-        iTable = aWorking[j].iTable;
-        updateMaster = 1;
-        /* Rename pairs by content identity, not number: numbers are
-        ** canonical-by-sorted-name (drop+create reuses; sort-shift rename changes). */
-        rc = doltliteCatalogRenameMate(db, aHead, nHead, aStaged, nStaged,
-                                       aWorking, nWorking,
-                                       &aWorking[j], 0, &pRenameMate);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          sqlite3_result_error_code(context, rc);
-          return rc;
-        }
-        for(k=0; k<nStaged; k++){
-          int nameMatch = aStaged[k].zName && aWorking[j].zName
-            && strcmp(aStaged[k].zName, aWorking[j].zName)==0;
-          int rootMatch = aStaged[k].iTable==iTable;
-          /* An unnamed staged entry on a number match may be an index; pair only
-          ** when the staged schema says this number is this table. */
-          int unnamedRootMatch = 0;
-          int renameRootMatch = (pRenameMate==&aStaged[k]);
-          if( rootMatch && !aStaged[k].zName && aWorking[j].zName ){
-            int r;
-            for(r=0; r<nStagedSchema; r++){
-              if( aStagedSchema[r].iRootpage==aStaged[k].iTable
-               && aStagedSchema[r].zType
-               && strcmp(aStagedSchema[r].zType, "table")==0
-               && aStagedSchema[r].zName
-               && strcmp(aStagedSchema[r].zName, aWorking[j].zName)==0 ){
-                unnamedRootMatch = 1;
-                break;
-              }
-            }
-          }
-          if( nameMatch || unnamedRootMatch || renameRootMatch ){
-            int nameChanged =
-              (!aStaged[k].zName) != (!aWorking[j].zName)
-              || (aStaged[k].zName && aWorking[j].zName
-                  && strcmp(aStaged[k].zName, aWorking[j].zName)!=0);
-            char *zDup;
-            /* A rename retires the old name; its rows (and old-tbl_name indexes)
-            ** must follow WORKING too. */
-            if( nameChanged && aStaged[k].zName ){
-              ADDNAMED_TOUCH(aStaged[k].zName);
-              iRetired = nTouched-1;
-            }
-            zDup = aWorking[j].zName
-                           ? sqlite3_mprintf("%s", aWorking[j].zName) : 0;
-            if( aWorking[j].zName && !zDup ){
-              ADDNAMED_FREE_ALL();
-              sqlite3_result_error_nomem(context);
-              return SQLITE_NOMEM;
-            }
-            sqlite3_free(aStaged[k].zName);
-            aStaged[k] = aWorking[j];
-            aStaged[k].zName = zDup;
-            updated = 1;
-            break;
-          }
-        }
-        if( !updated ){
-          rc = addAppendTableEntry(context, &aStaged, &nStaged, &aWorking[j]);
-          if( rc!=SQLITE_OK ){
-            ADDNAMED_FREE_ALL();
-            return rc;
-          }
-        }
-        /* Indexes travel with the table. A staged rename's index entries resolve
-        ** through the OLD name, so drop the retired name's entries too. */
-        addRemoveIndexEntriesOfTable(aStaged, &nStaged,
-                                     aStagedSchema, nStagedSchema, zTable);
-        if( iRetired>=0 ){
-          addRemoveIndexEntriesOfTable(aStaged, &nStaged,
-                                       aStagedSchema, nStagedSchema,
-                                       azTouched[iRetired]);
-        }
-        rc = addAppendIndexEntriesOfTable(context, &aStaged, &nStaged,
-                                          aWorking, nWorking,
-                                          aWorkSchema, nWorkSchema, zTable);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          return rc;
-        }
-        rc = addStageShadowTablesOf(db, context, &aStaged, &nStaged,
-                                    aWorking, nWorking,
-                                    aWorkSchema, nWorkSchema,
-                                    aStagedSchema, nStagedSchema, zTable);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          return rc;
-        }
-        /* If zTable was previously a virtual table in STAGED, remove all of
-        ** its obsolete shadow tables from STAGED and staged sqlite_master. */
-        rc = addRemoveShadowEntriesOfDroppedVtab(db, aStaged, &nStaged,
-                                                 aStagedSchema, nStagedSchema,
-                                                 aWorking, nWorking, zTable,
-                                                 &azTouched, &nTouched);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          sqlite3_result_error_code(context, rc);
-          return rc;
-        }
-        ADDNAMED_TOUCH(zTable);
-        break;
-      }
-    }
+    if( rc!=SQLITE_OK ) goto done;
   }
 
-  if( !updateMaster && !stageDatabase ){
-    ADDNAMED_FREE_ALL();
-    return SQLITE_OK;
+  if( !s.updateMaster && !s.stageDatabase ){
+    rc = SQLITE_OK;
+    goto done;
   }
 
   /* Settle numbering before composing the master. Alignment uses working
   ** numbers; stale entries move off numbers working may have reused. */
-  doltliteAlignStagedEntriesToWorking(aWorking, nWorking, aStaged, nStaged);
-  doltliteRenumberStaleStagedEntries(aStaged, nStaged, aWorking, nWorking);
-
-  if( updateMaster ){
-    struct TableEntry *pWorkingMaster = doltliteFindTableByNumber(aWorking, nWorking, 1);
-    struct TableEntry *pStagedMaster = doltliteFindTableByNumber(aStaged, nStaged, 1);
-    if( pWorkingMaster ){
-      /* Compose staged master: table/index from working, view/trigger from prior
-      ** staged. Wholesale adoption would commit unstaged view/trigger changes. */
-      ProllyHash composedRoot;
-      char *zErr = 0;
-      rc = doltliteBuildNamedStageMasterRoot(db,
-              &pWorkingMaster->root, pWorkingMaster->flags,
-              pStagedMaster ? &pStagedMaster->root : 0,
-              pStagedMaster ? pStagedMaster->flags : 0,
-              (const char**)azTouched, nTouched,
-              aStaged, nStaged, stageSchemas,
-              &composedRoot, &zErr);
-      if( rc!=SQLITE_OK ){
-        if( zErr ) sqlite3_result_error(context, zErr, -1);
-        sqlite3_free(zErr);
-        ADDNAMED_FREE_ALL();
-        sqlite3_result_error_code(context, rc);
-        return rc;
-      }
-      if( pStagedMaster ){
-        pStagedMaster->root = composedRoot;
-        pStagedMaster->schemaHash = pWorkingMaster->schemaHash;
-        pStagedMaster->flags = pWorkingMaster->flags;
-      }else{
-        struct TableEntry composed = *pWorkingMaster;
-        composed.zName = 0;
-        composed.root = composedRoot;
-        rc = addAppendTableEntry(context, &aStaged, &nStaged, &composed);
-        if( rc!=SQLITE_OK ){
-          ADDNAMED_FREE_ALL();
-          return rc;
-        }
-      }
+  if( s.updateMaster ){
+    /* Compose staged master: table/index from working, view/trigger from prior
+    ** staged. Wholesale adoption would commit unstaged view/trigger changes. */
+    char *zErr = 0;
+    rc = doltliteComposeAndInstallMaster(db, s.aWorking, s.nWorking,
+                                         &s.aStaged, &s.nStaged,
+                                         (const char**)s.azTouched, s.nTouched,
+                                         s.stageSchemas, 1, 0, &zErr);
+    if( rc!=SQLITE_OK ){
+      if( zErr ) sqlite3_result_error(context, zErr, -1);
+      sqlite3_free(zErr);
+      sqlite3_result_error_code(context, rc);
+      goto done;
     }
+  }else{
+    doltliteAlignStagedEntriesToWorking(s.aWorking, s.nWorking,
+                                        s.aStaged, s.nStaged);
+    doltliteRenumberStaleStagedEntries(s.aStaged, s.nStaged,
+                                       s.aWorking, s.nWorking);
   }
 
-  rc = addWriteStagedCatalog(db, cs, aStaged, nStaged, 0, &metaSource);
-  ADDNAMED_FREE_ALL();
-  #undef ADDNAMED_TOUCH
-  #undef ADDNAMED_FREE_ALL
+  rc = doltliteWriteCatalogEntries(db, cs, s.aStaged, s.nStaged,
+                                   &s.metaSource, 0);
   if( rc!=SQLITE_OK ){
     sqlite3_result_error_code(context, rc);
   }
+
+done:
+  doltliteFreeStringArray(s.azTouched, s.nTouched);
+  freeSchemaEntries(s.aWorkSchema, s.nWorkSchema);
+  freeSchemaEntries(s.aStagedSchema, s.nStagedSchema);
+  doltliteFreeCatalog(s.aWorking, s.nWorking);
+  doltliteFreeCatalog(s.aStaged, s.nStaged);
+  doltliteFreeCatalog(s.aHead, s.nHead);
   return rc;
 }
 
@@ -1773,9 +1696,9 @@ int doltliteComposeStageAll(
       pWorking, 0, pHead, pStaged, bOnPlan, pOut);
 }
 
-int doltliteAddRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_add", -1,
-                                 doltliteAddFunc);
+void doltliteAddRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_add", -1, doltliteAddFunc);
 }
 
 #endif

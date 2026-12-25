@@ -4,66 +4,25 @@
 # lock, and anything but exit status 0 refuses the push and leaves the ref
 # where it was.
 set -uo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 . "$(dirname "$0")/lib/openssl_test_cert.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
+remotesrv_init "doltlite-pre-receive" "${1:-}" "${2:-}"
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     out=$("$REMOTESRV" --pre-receive hook.cmd . 2>&1); rc=$?
-    if [ "$rc" != 0 ] && echo "$out" | grep -q "not supported on Windows"; then
-      echo "  PASS: --pre-receive is refused at startup on Windows"
-      echo "Results: 1 passed, 0 failed"
-      exit 0
-    fi
-    echo "  FAIL: --pre-receive on Windows: rc=$rc $out"
-    echo "Results: 0 passed, 1 failed"
-    exit 1
+    check_ne "--pre-receive exits non-zero on Windows" "0" "$rc"
+    check_match "--pre-receive is refused at startup on Windows" "not supported on Windows" "$out"
+    remotesrv_finish
+    exit $?
     ;;
 esac
 DOLTLITE="$(cd "$(dirname "$DOLTLITE")" && pwd)/$(basename "$DOLTLITE")"
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-pre-receive.XXXXXX")"
 SRV_PID=""
 stop_server() {
-  [ -n "$SRV_PID" ] && { stop_process "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; }
+  remotesrv_stop "$SRV_PID"
   SRV_PID=""
-}
-cleanup() {
-  stop_server
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  local desc="$1" expected="${2//$'\r'/}" actual="${3//$'\r'/}"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    expected: |$(echo "$expected" | head -5)|"
-    echo "    actual:   |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
-check_match() {
-  local desc="$1" pattern="$2" actual="${3//$'\r'/}"
-  if echo "$actual" | grep -qE "$pattern"; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    pattern: |$pattern|"
-    echo "    actual:  |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
 }
 
 # The hook appends what it was told to hook.log, then applies the policy
@@ -87,6 +46,29 @@ case "\$(cat "$TMP/policy" 2>/dev/null)" in
     [ -z "\$DOLTLITE_NEW" ] && { echo "deleting \$DOLTLITE_REF is not allowed"; exit 1; } ;;
   silent) exit 9 ;;
   slow) sleep 30 ;;
+  grandchild-stdout)
+    sleep 30 &
+    echo \$! >"$TMP/grandchild.pid"
+    exit 0 ;;
+  no-repo-db)
+    [ "\$DOLTLITE_DB" = repo.db ] && { echo "repo.db is protected"; exit 1; } ;;
+  check-fd-1050)
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import os, sys
+try:
+    os.fstat(1050)
+    print("leaked fd 1050")
+    sys.exit(1)
+except OSError:
+    pass
+data = sys.stdin.read()
+if data != "":
+    print("unexpected stdin")
+    sys.exit(1)
+' || exit 1
+    fi
+    echo "fd-check-refused-cleanly"
+    exit 1 ;;
   crash) kill -9 \$\$ ;;
   read-new)
     "$DOLTLITE" -readonly "\$DOLTLITE_DB_PATH" \\
@@ -102,15 +84,7 @@ start_server() {  # start_server <log> <args...>
   local log="$1"; shift
   stop_server
   mkdir -p "$TMP/srv"
-  "$REMOTESRV" -p 0 --bind 127.0.0.1 "$@" "$TMP/srv" >"$log" 2>&1 &
-  SRV_PID=$!
-  SRV_PORT=""
-  for _ in $(seq 1 50); do
-    SRV_PORT="$(sed -n 's#.*://[a-z0-9.]*:\([0-9][0-9]*\).*#\1#p' "$log" | head -1)"
-    [ -n "$SRV_PORT" ] && return
-    sleep 0.1
-  done
-  echo "FAIL: server did not start"; cat "$log"; exit 1
+  remotesrv_start "$log" SRV_PID SRV_PORT -- "$@" "$TMP/srv"
 }
 last_hook() { tail -1 "$TMP/hook.log" 2>/dev/null; }
 head_of() { "$DOLTLITE" "$1" "SELECT dolt_hashof('${2:-main}');" 2>&1; }
@@ -286,8 +260,101 @@ else
   echo "  SKIP: openssl unavailable, cannot build a certificate"
 fi
 
-echo ""
-echo "======================================="
-echo "Results: $pass passed, $fail failed"
-echo "======================================="
-[ "$fail" -eq 0 ]
+echo "=== 16. grandchild holding stdout open past timeout still refuses push (#6165) ==="
+start_server "$TMP/srv-grandchild.log" --pre-receive "$HOOK" --pre-receive-timeout-ms 500
+URL="http://127.0.0.1:$SRV_PORT/repo.db"
+"$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); SELECT dolt_remote('add','origin','$URL'); INSERT INTO t VALUES(7,'seven'); SELECT dolt_commit('-A','-m','seven');" >/dev/null
+c6_before=$(remote_head main)
+rm -f "$TMP/grandchild.pid"
+echo grandchild-stdout >"$TMP/policy"
+start=$(date +%s)
+result=$("$DOLTLITE" "$A" "SELECT dolt_push('origin','main');" 2>&1)
+elapsed=$(( $(date +%s) - start ))
+check_match "grandchild stdout timeout refuses push" "pre-receive hook timed out" "$result"
+if [ "$elapsed" -lt 15 ]; then
+  check "grandchild timeout did not wait 30s" "fast" "fast"
+else
+  check "grandchild timeout did not wait 30s" "fast" "${elapsed}s"
+fi
+check "remote did not advance after grandchild timeout" "$c6_before" "$(remote_head main)"
+if [ -s "$TMP/grandchild.pid" ]; then
+  gpid=$(cat "$TMP/grandchild.pid")
+  sleep 0.1
+  if kill -0 "$gpid" 2>/dev/null; then
+    kill -9 "$gpid" 2>/dev/null || true
+    check "grandchild process group was killed" "dead" "alive ($gpid)"
+  else
+    check "grandchild process group was killed" "dead" "dead"
+  fi
+fi
+
+echo "=== 17. case-insensitive DB alias cannot bypass DOLTLITE_DB policy (#6154) ==="
+if [ -f "$TMP/srv/REPO.DB" ]; then
+  start_server "$TMP/srv-case.log" --pre-receive "$HOOK"
+  ALIAS_URL="http://127.0.0.1:$SRV_PORT/REPO.DB"
+  URL="http://127.0.0.1:$SRV_PORT/repo.db"
+  "$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); SELECT dolt_remote('add','origin','$ALIAS_URL');" >/dev/null
+  echo no-repo-db >"$TMP/policy"
+  result=$("$DOLTLITE" "$A" "SELECT dolt_push('origin','main');" 2>&1)
+  check_match "aliased uppercase push refused by policy" "repo.db is protected" "$result"
+  check_match "hook saw canonical lowercase DOLTLITE_DB and path" \
+    "^db=repo.db path=/.*/srv/repo.db ref=refs/heads/main " "$(last_hook)"
+  check "remote did not advance via case alias" "$c6_before" "$(remote_head main)"
+else
+  echo "  SKIP: filesystem is case-sensitive"
+fi
+
+echo "=== 18. hook does not inherit fds >= 1024 and survives closed stdin in server (#6165) ==="
+if command -v python3 >/dev/null 2>&1; then
+  stop_server
+  : >"$TMP/srv-fd.log"
+  python3 - "$REMOTESRV" "$HOOK" "$TMP/srv" "$TMP/srv-fd.log" "$TMP/srv-fd.pid" <<'PY'
+import os
+import resource
+import sys
+
+remotesrv, hook, srv_dir, log_path, pid_path = sys.argv[1:6]
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if soft < 2048:
+    target = 2048 if (hard == resource.RLIM_INFINITY or hard >= 2048) else hard
+    if target > soft:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+pid = os.fork()
+if pid == 0:
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(log_fd)
+    leak_fd = os.open("/dev/null", os.O_RDONLY)
+    if leak_fd != 1050:
+        os.dup2(leak_fd, 1050)
+        os.close(leak_fd)
+    os.set_inheritable(1050, True)
+    # Close stdin (fd 0) to simulate a daemonized host where pipe() allocates fd 0.
+    os.close(0)
+    os.execv(remotesrv, [remotesrv, "-p", "0", "--bind", "127.0.0.1",
+                         "--pre-receive", hook, srv_dir])
+    os._exit(127)
+with open(pid_path, "w") as f:
+    f.write(str(pid))
+PY
+  SRV_PID="$(cat "$TMP/srv-fd.pid")"
+  remotesrv_register_pid "$SRV_PID"
+  SRV_PORT=""
+  if ! remotesrv_wait_port "$TMP/srv-fd.log" SRV_PORT "$SRV_PID"; then
+    check "daemonized server with fd 1050 started" "started" "failed"
+    cat "$TMP/srv-fd.log"
+  else
+    URL="http://127.0.0.1:$SRV_PORT/repo.db"
+    "$DOLTLITE" "$A" "SELECT dolt_remote('remove','origin'); SELECT dolt_remote('add','origin','$URL');" >/dev/null
+    echo check-fd-1050 >"$TMP/policy"
+    result=$("$DOLTLITE" "$A" "SELECT dolt_push('origin','main');" 2>&1)
+    check_match "hook had no leaked fd 1050 and preserved stdout message with closed stdin" \
+      "fd-check-refused-cleanly" "$result"
+  fi
+else
+  echo "  SKIP: python3 unavailable"
+fi
+
+remotesrv_finish

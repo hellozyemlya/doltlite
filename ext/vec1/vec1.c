@@ -115,6 +115,15 @@
 
 #endif
 
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+void doltliteRegisterBuiltinExtFunc(
+  const char*, int, int,
+  void (*)(sqlite3_context*,int,sqlite3_value**),
+  void (*)(sqlite3_context*)
+);
+void *doltliteVec1ModuleAux(sqlite3*);
+#endif
+
 /* System include files */
 # include <assert.h>
 # include <string.h>
@@ -1238,58 +1247,60 @@ static double vec1CosDist(
   int n
 ){
   int i = 0;
-  float dot = 0.0f;
-  float a1s = 0.0f;
-  float a2s = 0.0f;
+  double dot = 0.0;
+  double a1s = 0.0;
+  double a2s = 0.0;
 
 #ifdef VEC1_HAVE_AVX2
-  __m256 va1s = _mm256_setzero_ps();
-  __m256 va2s = _mm256_setzero_ps();
-  __m256 vdot = _mm256_setzero_ps();
+  __m256d va1s = _mm256_setzero_pd();
+  __m256d va2s = _mm256_setzero_pd();
+  __m256d vdot = _mm256_setzero_pd();
 
-  for(; i<=(n-8); i+=8){
-    __m256 va1 = _mm256_loadu_ps(&a1[i]);
-    __m256 va2 = _mm256_loadu_ps(&a2[i]);
+  for(; i<=(n-4); i+=4){
+    __m256d va1 = _mm256_cvtps_pd(_mm_loadu_ps(&a1[i]));
+    __m256d va2 = _mm256_cvtps_pd(_mm_loadu_ps(&a2[i]));
 
-    va1s = FMADD(va1, va1, va1s);
-    va2s = FMADD(va2, va2, va2s);
-    vdot = FMADD(va1, va2, vdot);
+    va1s = FMADD64(va1, va1, va1s);
+    va2s = FMADD64(va2, va2, va2s);
+    vdot = FMADD64(va1, va2, vdot);
   }
 
-  HORIZONTAL_SUM(a1s, va1s);
-  HORIZONTAL_SUM(a2s, va2s);
-  HORIZONTAL_SUM(dot, vdot);
+  HORIZONTAL_SUM64(a1s, va1s);
+  HORIZONTAL_SUM64(a2s, va2s);
+  HORIZONTAL_SUM64(dot, vdot);
 #endif /* VEC1_HAVE_AVX2 */
 
 #ifdef VEC1_HAVE_NEON
-  float32x4_t va1s = vdupq_n_f32(0.0f);
-  float32x4_t va2s = vdupq_n_f32(0.0f);
-  float32x4_t vdot = vdupq_n_f32(0.0f);
+  float64x2_t va1s = vdupq_n_f64(0.0);
+  float64x2_t va2s = vdupq_n_f64(0.0);
+  float64x2_t vdot = vdupq_n_f64(0.0);
 
-  for(; i<=(n-4); i+=4){
-    float32x4_t va1 = vld1q_f32(&a1[i]);
-    float32x4_t va2 = vld1q_f32(&a2[i]);
+  for(; i<=(n-2); i+=2){
+    float64x2_t va1 = vcvt_f64_f32(vld1_f32(&a1[i]));
+    float64x2_t va2 = vcvt_f64_f32(vld1_f32(&a2[i]));
 
-    va1s = vmlaq_f32(va1s, va1, va1);
-    va2s = vmlaq_f32(va2s, va2, va2);
-    vdot = vmlaq_f32(vdot, va1, va2);
+    va1s = vfmaq_f64(va1s, va1, va1);
+    va2s = vfmaq_f64(va2s, va2, va2);
+    vdot = vfmaq_f64(vdot, va1, va2);
   }
-  a1s = vaddvq_f32(va1s);
-  a2s = vaddvq_f32(va2s);
-  dot = vaddvq_f32(vdot);
+  a1s = vaddvq_f64(va1s);
+  a2s = vaddvq_f64(va2s);
+  dot = vaddvq_f64(vdot);
 #endif /* VEC1_HAVE_NEON */
 
   for(; i<n; i++){
-    dot += a1[i] * a2[i];
-    a1s += a1[i] * a1[i];
-    a2s += a2[i] * a2[i];
+    double v1 = (double)a1[i];
+    double v2 = (double)a2[i];
+    dot += v1 * v2;
+    a1s += v1 * v1;
+    a2s += v2 * v2;
   }
 
   /* If either vector was a zero vector, assume the two inputs are 
   ** perfectly orthogonal. */
   if( a1s==0.0 || a2s==0.0 ) return 1.0;
 
-  return 1.0 - ((double)dot / sqrt((double)a1s * (double)a2s));
+  return 1.0 - (dot / (sqrt(a1s) * sqrt(a2s)));
 }
 
 /*
@@ -3450,6 +3461,18 @@ static void vec1TrainStep(
     /* Configure default values */
     p->eDistance = VEC1_TRAINING_DEFAULT_DISTANCE;
     p->nBucket = VEC1_TRAINING_DEFAULT_NBUCKET;
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+    if( pList==0 ){
+      pList = (Vec1TabList*)doltliteVec1ModuleAux(
+          sqlite3_context_db_handle(pCtx)
+      );
+      if( pList==0 ){
+        p->rc = SQLITE_NOMEM;
+        sqlite3_result_error_nomem(pCtx);
+        return;
+      }
+    }
+#endif
     p->nThread = pList->nThread;
     p->nOpqRound = VEC1_TRAINING_DEFAULT_NOPQ_ROUND;
     p->bSvdVerify = VEC1_TRAINING_DEFAULT_SVD_VERIFY;
@@ -4146,23 +4169,78 @@ static void vec1JacobiSVD(
   /*
   ** Columns of A are now orthogonal. The singular value j is the norm
   ** of column j of A. Column j of U is column j of A, normalised.
+  ** First populate all non-degenerate columns (norm > fTol), then complete
+  ** any degenerate columns to an orthonormal basis via two-pass modified
+  ** Gram-Schmidt so U remains orthogonal even for rank-deficient A.
   */
-  for(j=0; j<d; j++){
-    int r;
-    double *Aj = A + j * d;
-    double *Uj = U + j * d;
+  {
+    int nDegen = 0;
+    for(j=0; j<d; j++){
+      int r;
+      double *Aj = A + j * d;
+      double *Uj = U + j * d;
 
-    double norm = 0.0;
-    for(r=0; r<d; r++){
-      norm += Aj[r] * Aj[r];
+      double norm = 0.0;
+      for(r=0; r<d; r++){
+        norm += Aj[r] * Aj[r];
+      }
+      norm = sqrt(norm);
+      S[j] = norm;
+
+      if( norm>fTol ){
+        for(r=0; r<d; r++) Uj[r] = Aj[r] / norm;
+      }else{
+        nDegen++;
+      }
     }
-    norm = sqrt(norm);
-    S[j] = norm;
 
-    if( norm>fTol ){
-      for (r=0; r<d; r++) Uj[r] = Aj[r] / norm;
-    } else {
-      for (r=0; r<d; r++) Uj[r] = (r == j) ? 1.0 : 0.0;
+    if( nDegen>0 ){
+      for(j=0; j<d; j++){
+        int r, k, m, pass;
+        int bestK = 0;
+        double bestProj2 = 0.0;
+        double norm = 0.0;
+        double *Uj = U + j * d;
+
+        if( S[j]>fTol ) continue;
+
+        /* Pick the standard basis vector e_k with the largest residual norm
+        ** orthogonal to all already-populated columns (those with S[m]>fTol
+        ** or degenerate columns m<j completed in earlier iterations). */
+        for(k=0; k<d; k++){
+          double proj2 = 0.0;
+          for(m=0; m<d; m++){
+            if( S[m]>fTol || m<j ){
+              double v = U[m * d + k];
+              proj2 += v * v;
+            }
+          }
+          if( k==0 || proj2<bestProj2 ){
+            bestProj2 = proj2;
+            bestK = k;
+          }
+        }
+
+        for(r=0; r<d; r++) Uj[r] = (r == bestK) ? 1.0 : 0.0;
+
+        /* Two-pass modified Gram-Schmidt against all populated columns. */
+        for(pass=0; pass<2; pass++){
+          for(m=0; m<d; m++){
+            if( S[m]>fTol || m<j ){
+              const double *Um = U + m * d;
+              double dot = 0.0;
+              for(r=0; r<d; r++) dot += Um[r] * Uj[r];
+              for(r=0; r<d; r++) Uj[r] -= dot * Um[r];
+            }
+          }
+        }
+
+        for(r=0; r<d; r++) norm += Uj[r] * Uj[r];
+        norm = sqrt(norm);
+        if( norm>0.0 ){
+          for(r=0; r<d; r++) Uj[r] /= norm;
+        }
+      }
     }
   }
 
@@ -5983,7 +6061,8 @@ struct Vec1Query {
   float *aVector;                 /* Vector to query NN of */
   float *aTransform;              /* Vector to query NN of */
   u8 *aBit;                       /* Space for bitwise encode of 1 vector */
-  float fResidualNorm2;           /* Cached ||aEncode||^2 for BQ */
+  double fResidualNorm2;          /* Cached ||aEncode||^2 for BQ */
+  i64 iModelVersion;              /* Model version when query was initialized */
 
   /* Used by streaming queries only */
   int nBucket;                    /* Size of aBucket array */ 
@@ -6756,15 +6835,23 @@ static int vec1AnnResultSort(Vec1AnnResult *a, i64 n){
   return rc;
 }
 
+static int vec1LoadConfigIfRequired(Vec1Tab*);
 static int vec1DoKANNBucket(Vec1Query*,int,Vec1Buffer*,Vec1Buffer*,Vec1Buffer*);
 
 static int vec1StreamingNext(Vec1Csr *pCsr){
   int rc = SQLITE_OK;
   Vec1Query *pQuery = pCsr->pQuery;
+  Vec1Tab *pTab = pQuery->pTab;
   Vec1AnnHeap *pHeap = &pQuery->heap;
 
   int ii;
   int nSort;
+
+  rc = vec1LoadConfigIfRequired(pTab);
+  if( rc!=SQLITE_OK ) return rc;
+  if( pQuery->iModelVersion!=pTab->cfg.iModelVersion ){
+    pQuery->nBucket = 0;
+  }
 
   {
     i64 nRes = pHeap->nRes;
@@ -7543,6 +7630,26 @@ static int vec1MetaValueRead(
 #define COMPARE(a, b) ((a)==(b) ? 0 : ((a)>(b) ? +1 : -1))
 
 /*
+** Compare 64-bit signed integer i against IEEE-754 double r, returning
+** -1, 0, or +1 if i is less than, equal to, or greater than r.
+** Matches SQLite's sqlite3IntFloatCompare().
+*/
+static int vec1IntFloatCompare(i64 i, double r){
+  if( r!=r ){
+    /* SQLite considers NaN to be NULL, and all integers are greater than NULL */
+    return +1;
+  }else{
+    i64 y;
+    if( r<-9223372036854775808.0 ) return +1;
+    if( r>=9223372036854775808.0 ) return -1;
+    y = (i64)r;
+    if( i<y ) return -1;
+    if( i>y ) return +1;
+    return (((double)i)<r) ? -1 : (((double)i)>r ? +1 : 0);
+  }
+}
+
+/*
 ** Return 0 if the meta value passes the filter, or 1 if it is excluded
 ** by the filter. This is the slow path that can do any operator for
 ** any types of values.
@@ -7567,7 +7674,7 @@ static int vec1MetaValueFilter(Vec1Filter *pFilter, Vec1MetaValue *pMeta){
         break;
       }
       case SQLITE_FLOAT: {
-        cmp = COMPARE(pFilter->fVal, (double)pMeta->iVal);
+        cmp = -vec1IntFloatCompare(pMeta->iVal, pFilter->fVal);
         break;
       }
       default: {
@@ -7582,7 +7689,7 @@ static int vec1MetaValueFilter(Vec1Filter *pFilter, Vec1MetaValue *pMeta){
       case SQLITE_NULL:  return 1;
 
       case SQLITE_INTEGER: {
-        cmp = COMPARE((double)pFilter->iVal, pMeta->fVal);
+        cmp = vec1IntFloatCompare(pFilter->iVal, pMeta->fVal);
         break;
       }
       case SQLITE_FLOAT: {
@@ -8467,7 +8574,7 @@ static void vec1ScanBlocked(
   int szRowid,
   int nEntry,
   int nNorm,
-  float fResidualNorm2
+  double fResidualNorm2
 ){
   const int szBlk = VEC1_PQ_BLOCKSIZE * (nCodebook + nNorm);
   int iOff = 0;
@@ -8511,17 +8618,13 @@ static void vec1ScanBlocked(
       }
     }
 
-    if( nNorm ){
-      int jj;
-      for(jj=0; jj<nSlot; jj++){
-        float norm;
-        memcpy(&norm, &aBlk[jj*sizeof_f32], sizeof_f32);
-        aAcc[jj] = (float)(fResidualNorm2 + (norm - 2.0 * aAcc[jj]) * norm);
-      }
-    }
-
     for(ii=0; ii<nSlot; ii++){
-      float dist = aAcc[ii];
+      double dist = aAcc[ii];
+      if( nNorm ){
+        float norm;
+        memcpy(&norm, &aBlk[ii*sizeof_f32], sizeof_f32);
+        dist = fResidualNorm2 + ((double)norm - 2.0 * dist) * (double)norm;
+      }
 
       if( (dist==dist)
        && (dist<pHeap->fMin || pHeap->nRes<pHeap->nMax || pHeap->bStreaming)
@@ -8595,8 +8698,13 @@ static int vec1DoKANNBucket(
       if( bUsePQ ){
         vec1PQLUTBuild(pTab, aEncode, aDist);
       }else{
+        double fNorm2 = 0.0;
+        int jj;
         vec1BinaryQuantLUTBuild(pTab, aEncode, aDist);
-        pQuery->fResidualNorm2 = (float)vec1VectorNorm2(aEncode, nElem);
+        for(jj=0; jj<nElem; jj++){
+          fNorm2 += (double)aEncode[jj] * (double)aEncode[jj];
+        }
+        pQuery->fResidualNorm2 = fNorm2;
         vec1EncodeVectorBit(&pTab->mod, aEncode, pQuery->aBit);
       }
       VEC1_QINSTR_STOP(pTab, VEC1_QINSTR_LUT);
@@ -9214,6 +9322,7 @@ static int vec1SetupKANNQuery(
   ** If somebody specifies this value via a JSON query parameter, they
   ** may get a slightly inaccurate error message. So be it.  */
   p->pTab = pTab;
+  p->iModelVersion = pTab->cfg.iModelVersion;
   p->K = VEC1_SMALLEST_INT64;
   p->nProbe = vec1InterpretNProbe(pTab, pTab->pTabList->nProbeArg);
   p->bStreaming = 0;
@@ -9648,7 +9757,10 @@ static int vec1GetVector(
 ){
   int rc = SQLITE_OK;
   Vec1Tab *pTab = (Vec1Tab*)(pCsr->base.pVtab);
-  rc = vec1SeekCsr(pCsr);
+  rc = vec1LoadConfigIfRequired(pTab);
+  if( rc==SQLITE_OK ){
+    rc = vec1SeekCsr(pCsr);
+  }
   if( rc==SQLITE_OK ){
     if( vec1ModelIsFlat(&pTab->mod) ){
       i64 iRowid = sqlite3_column_int64(pCsr->pStmt, 0);
@@ -9747,12 +9859,15 @@ static void vec1DistanceStats(sqlite3_context *ctx, Vec1Csr *pCsr){
   int rc = SQLITE_OK;
 
   if( pCsr->zDistance==0 ){
+    Vec1Tab *pTab = (Vec1Tab*)(pCsr->base.pVtab);
     const float *aVec = 0;
     int nVec = 0;
     u8 *pFree = 0;
-    rc = vec1GetVector(pCsr, (const u8**)&aVec, &nVec, &pFree);
+    rc = vec1LoadConfigIfRequired(pTab);
+    if( rc==SQLITE_OK ){
+      rc = vec1GetVector(pCsr, (const u8**)&aVec, &nVec, &pFree);
+    }
     if( rc==SQLITE_OK && aVec ){
-      Vec1Tab *pTab = (Vec1Tab*)(pCsr->base.pVtab);
       int nElem = pTab->cfg.nElem;
       Vec1Model *pMod = &pTab->mod;
       int iBucket = 0;
@@ -11706,7 +11821,7 @@ static int vec1FilterMethod(
   );
   vec1ResetCsr(pCsr);
 
-  if( pCsr->bLoadConfig==0 && (idxNum & 0x01) ){
+  if( (pCsr->bLoadConfig==0 || pTab->cfg.nElem==0) && (idxNum & 0x01) ){
     rc = vec1LoadConfig(pTab);
     if( rc!=SQLITE_OK ) return rc;
     pCsr->bLoadConfig = 1;
@@ -12174,6 +12289,17 @@ static int vec1UpdateMethod(
       }else{
         bDeleteRow = 1;
       }
+    }
+
+    /* If this is an INSERT OR REPLACE, or a rowid-changing UPDATE OR REPLACE,
+    ** delete any existing row with the target rowid before inserting. */
+    if( rc==SQLITE_OK
+     && sqlite3_value_type(argv[1])==SQLITE_INTEGER
+     && sqlite3_vtab_on_conflict(pTab->db)==SQLITE_REPLACE
+     && (sqlite3_value_type(argv[0])!=SQLITE_INTEGER
+         || sqlite3_value_int64(argv[0])!=sqlite3_value_int64(argv[1]))
+    ){
+      rc = vec1DeleteByRowid(pTab, sqlite3_value_int64(argv[1]));
     }
   
     /* If this is an INSERT or UPDATE, write the new row. */
@@ -13188,10 +13314,24 @@ static void vec1ConfigFunc(
 ){
   Vec1TabList *pList = (Vec1TabList*)sqlite3_user_data(pCtx);
   const char *zParam = (const char*)sqlite3_value_text(aVal[0]);
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+  if( pList==0 ){
+    pList = (Vec1TabList*)doltliteVec1ModuleAux(
+        sqlite3_context_db_handle(pCtx)
+    );
+    if( pList==0 ){
+      sqlite3_result_error_nomem(pCtx);
+      return;
+    }
+  }
+#endif
 
   if( 0==sqlite3_stricmp(zParam, "nthread") ){
     if( nVal==2 ){
-      int nNew = sqlite3_value_int(aVal[1]);
+      i64 nNew = 0;
+      if( vecIsIntegerValue(aVal[1]) ){
+        nNew = sqlite3_value_int64(aVal[1]);
+      }
       if( nNew<1 || nNew>VEC1_MAX_NTHREAD ){
         vec1ResultErrorF(pCtx, "vec1: "
             "nthread requires an integer value between 1 and %d",
@@ -13200,7 +13340,7 @@ static void vec1ConfigFunc(
         return;
       }
 #if VEC1_THREADS
-      pList->nThread = nNew;
+      pList->nThread = (int)nNew;
 #endif
     }
     sqlite3_result_int(pCtx, pList->nThread);
@@ -13340,6 +13480,7 @@ static int initExtension(
     vec1IntegrityMethod   /* xIntegrity */
   };
   
+#if !defined(SQLITE_CORE) || !defined(DOLTLITE_PROLLY)
   static struct Func {
     const char *zName;
     int nArg;
@@ -13376,6 +13517,7 @@ static int initExtension(
   };
 
   int ii = 0;
+#endif
   int rc = SQLITE_OK;
   Vec1TabList *pList = vec1MallocZero(sizeof(Vec1TabList));
 
@@ -13402,6 +13544,7 @@ static int initExtension(
     );
   }
 
+#if !defined(SQLITE_CORE) || !defined(DOLTLITE_PROLLY)
   /* Create the scalar functions */
   for(ii=0; rc==SQLITE_OK && ii<size_of_array(aFunc); ii++){
     rc = sqlite3_create_function(
@@ -13418,12 +13561,14 @@ static int initExtension(
         p->xStep, p->xFinal
     );
   }
+#endif
 
   /* If an error occurred, unregister everything */
   if( rc!=SQLITE_OK ){
     sqlite3_create_module(db, "vec1", 0, 0);
     sqlite3_create_module(db, "vec1cat", 0, 0);
 
+#if !defined(SQLITE_CORE) || !defined(DOLTLITE_PROLLY)
     for(ii=0; ii<size_of_array(aFunc); ii++){
       const char *z = aFunc[ii].zName;
       sqlite3_create_function(db, z, aFunc[ii].nArg, SQLITE_UTF8, 0, 0, 0, 0);
@@ -13432,6 +13577,7 @@ static int initExtension(
       const char *z = aAgg[ii].zName;
       sqlite3_create_function(db, z, aAgg[ii].nArg, SQLITE_UTF8, 0, 0, 0, 0);
     }
+#endif
   }
 
   return rc;
@@ -13472,22 +13618,41 @@ int sqlite3Vec1InitAVX2(
 #  include <intrin.h>
 static int vec1HasAvx2(void)
 {
-  int regs[4];
-  __cpuid(regs, 1);
-  int ecx = regs[2];
-  if (!(ecx & (1 << 28))) return 0;  // AVX
-  if (!(ecx & (1 << 27))) return 0;  // OSXSAVE
-  unsigned long long xcr0 = _xgetbv(0);
-  if ((xcr0 & 0x6) != 0x6) return 0;
-  __cpuidex(regs, 7, 0);
-  int ebx = regs[1];
-  return (ebx & (1 << 5)) != 0;      // AVX2
+  static int sAvx2 = -1;
+  int v = sAvx2;
+  if( v<0 ){
+    int regs[4];
+    int ecx, ebx;
+    unsigned long long xcr0;
+    __cpuid(regs, 1);
+    ecx = regs[2];
+    if( !(ecx & (1 << 28)) || !(ecx & (1 << 27)) ){
+      v = 0;
+    }else{
+      xcr0 = _xgetbv(0);
+      if( (xcr0 & 0x6) != 0x6 ){
+        v = 0;
+      }else{
+        __cpuidex(regs, 7, 0);
+        ebx = regs[1];
+        v = (ebx & (1 << 5)) != 0;
+      }
+    }
+    sAvx2 = v;
+  }
+  return v;
 }
 # else
 static int vec1HasAvx2(void){
-  /* Clang/GCC */
-  __builtin_cpu_init();
-  return __builtin_cpu_supports("avx2");
+  static int sAvx2 = -1;
+  int v = __atomic_load_n(&sAvx2, __ATOMIC_RELAXED);
+  if( v<0 ){
+    /* Clang/GCC */
+    __builtin_cpu_init();
+    v = __builtin_cpu_supports("avx2") ? 1 : 0;
+    __atomic_store_n(&sAvx2, v, __ATOMIC_RELAXED);
+  }
+  return v;
 }
 # endif
 
@@ -13512,6 +13677,28 @@ static int initMultiExtension(
 #endif  /* defined(VEC1SIMD) */
 
 #if !defined(VEC1SIMD) || VEC1SIMD==SCALAR
+
+#if defined(SQLITE_CORE) && defined(DOLTLITE_PROLLY)
+void doltliteVec1RegisterBuiltins(void){
+  const int innoc = SQLITE_UTF8 | SQLITE_INNOCUOUS;
+  const int direct = SQLITE_UTF8 | SQLITE_DIRECTONLY;
+  doltliteRegisterBuiltinExtFunc("vec1_info", 0, innoc, vec1InfoFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_to_json", 1, innoc, vec1ToJsonFFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_from_json", 1, innoc, vec1FromJsonFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_l2_distance", 2, innoc, vec1DistanceFuncL2, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_cos_distance", 2, innoc, vec1DistanceFuncCos, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_config", 1, innoc, vec1ConfigFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_config", 2, innoc, vec1ConfigFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_to_json_f", 1, innoc, vec1ToJsonFFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_to_json_i", 1, innoc, vec1ToJsonIFunc, 0);
+#ifdef SQLITE_TEST
+  doltliteRegisterBuiltinExtFunc("vec1_test_codebook_alloc", 4, innoc, vec1TestCodebookAllocFunc, 0);
+  doltliteRegisterBuiltinExtFunc("vec1_test_kmeans_alloc", 3, innoc, vec1TestKMeansAllocFunc, 0);
+#endif
+  doltliteRegisterBuiltinExtFunc("vec1_train", 1, direct, vec1TrainStep, vec1TrainFinal);
+  doltliteRegisterBuiltinExtFunc("vec1_train", 2, direct, vec1TrainStep, vec1TrainFinal);
+}
+#endif
 
 #ifndef VEC1_STATIC
 SQLITE_EXTENSION_INIT1

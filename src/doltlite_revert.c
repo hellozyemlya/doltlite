@@ -11,6 +11,9 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
+#include "doltlite_merge_int.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 
@@ -19,21 +22,6 @@
 #include <time.h>
 
 
-
-static int revertSchemaEntriesDiffer(
-  const SchemaEntry *pA,
-  const SchemaEntry *pB
-){
-  if( (pA==0) != (pB==0) ) return 1;
-  if( !pA ) return 0;
-  if( (pA->zType==0) != (pB->zType==0) ) return 1;
-  if( pA->zType && sqlite3_stricmp(pA->zType, pB->zType)!=0 ) return 1;
-  if( (pA->zTblName==0) != (pB->zTblName==0) ) return 1;
-  if( pA->zTblName && sqlite3_stricmp(pA->zTblName, pB->zTblName)!=0 ) return 1;
-  if( (pA->zSql==0) != (pB->zSql==0) ) return 1;
-  if( pA->zSql && strcmp(pA->zSql, pB->zSql)!=0 ) return 1;
-  return 0;
-}
 
 static int revertTouchesSchemaObject(
   SchemaEntry *aCommitSchema, int nCommitSchema,
@@ -46,7 +34,7 @@ static int revertTouchesSchemaObject(
   if( !zType || !zName ) return 0;
   pInCommit = findSchemaEntryByType(aCommitSchema, nCommitSchema, zType, zName);
   pInParent = findSchemaEntryByType(aParentSchema, nParentSchema, zType, zName);
-  return revertSchemaEntriesDiffer(pInCommit, pInParent);
+  return !doltliteSchemaEntriesSame(pInCommit, pInParent);
 }
 
 static int revertTouchesTable(
@@ -121,15 +109,9 @@ static int doltliteRevertCheckDirty(
   ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyHash headCatHash, stagedHash, workingCatHash;
   u8 *wBuf = 0; int nWBuf = 0;
-  struct TableEntry *aCommit = 0, *aParent = 0;
-  struct TableEntry *aWorking = 0, *aCompare = 0;
-  SchemaEntry *aCommitSchema = 0, *aParentSchema = 0;
-  SchemaEntry *aWorkingSchema = 0, *aCompareSchema = 0;
-  int nCommit = 0, nParent = 0;
-  int nWorking = 0, nCompare = 0;
-  int nCommitSchema = 0, nParentSchema = 0;
-  int nWorkingSchema = 0, nCompareSchema = 0;
-  int i, rc;
+  DoltliteCatSchema commitCs = {0}, parentCs = {0};
+  DoltliteCatSchema workingCs = {0}, compareCs = {0};
+  int pass, i, rc;
 
   *pConflict = 0;
 
@@ -153,113 +135,78 @@ static int doltliteRevertCheckDirty(
 
   if( prollyHashCompare(&headCatHash, &workingCatHash)==0 ) return SQLITE_OK;
 
-  rc = doltliteLoadCatalog(db, pCommitCat, &aCommit, &nCommit, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = doltliteLoadCatalog(db, pParentCat, &aParent, &nParent, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = doltliteLoadCatalog(db, &workingCatHash, &aWorking, &nWorking, 0);
-  if( rc!=SQLITE_OK ) goto done;
-  if( !prollyHashIsEmpty(&headCatHash) ){
-    rc = doltliteLoadCatalog(db, &headCatHash, &aCompare, &nCompare, 0);
-    if( rc!=SQLITE_OK ) goto done;
+  rc = doltliteLoadCatalogAndSchema(db, pCommitCat, 0, &commitCs);
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalogAndSchema(db, pParentCat, 0, &parentCs);
   }
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pCommitCat,
-                             &aCommitSchema, &nCommitSchema);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pParentCat,
-                             &aParentSchema, &nParentSchema);
-  if( rc!=SQLITE_OK ) goto done;
-  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingCatHash,
-                             &aWorkingSchema, &nWorkingSchema);
-  if( rc!=SQLITE_OK ) goto done;
-  if( !prollyHashIsEmpty(&headCatHash) ){
-    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
-                               &aCompareSchema, &nCompareSchema);
-    if( rc!=SQLITE_OK ) goto done;
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalogAndSchema(db, &workingCatHash, 0, &workingCs);
   }
+  if( rc==SQLITE_OK ){
+    rc = doltliteLoadCatalogAndSchema(db, &headCatHash, 0, &compareCs);
+  }
+  if( rc!=SQLITE_OK ) goto done;
 
-  for(i=0; i<nWorking; i++){
-    struct TableEntry *pCmp;
-    if( !aWorking[i].zName ) continue;
-    pCmp = doltliteFindTableByName(aCompare, nCompare, aWorking[i].zName);
-    if( !doltliteTableEntryDiffers(pCmp, &aWorking[i]) ) continue;
-    if( revertTouchesTable(aCommit, nCommit, aParent, nParent,
-                           aCommitSchema, nCommitSchema,
-                           aParentSchema, nParentSchema,
-                           aWorking[i].zName)
-     || revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
-                                  aParentSchema, nParentSchema,
-                                  "view", aWorking[i].zName) ){
-      *pConflict = 1;
-      goto done;
+  for(pass=0; pass<2; pass++){
+    const DoltliteCatSchema *pFrom = pass==0 ? &workingCs : &compareCs;
+    const DoltliteCatSchema *pTo = pass==0 ? &compareCs : &workingCs;
+    for(i=0; i<pFrom->nCat; i++){
+      struct TableEntry *pOther;
+      if( !pFrom->aCat[i].zName ) continue;
+      pOther = doltliteFindTableByName(pTo->aCat, pTo->nCat,
+                                       pFrom->aCat[i].zName);
+      if( pass==0 ? !doltliteTableEntryDiffers(pOther, &pFrom->aCat[i])
+                  : pOther!=0 ){
+        continue;
+      }
+      if( revertTouchesTable(commitCs.aCat, commitCs.nCat,
+                             parentCs.aCat, parentCs.nCat,
+                             commitCs.aSchema, commitCs.nSchema,
+                             parentCs.aSchema, parentCs.nSchema,
+                             pFrom->aCat[i].zName)
+       || revertTouchesSchemaObject(commitCs.aSchema, commitCs.nSchema,
+                                    parentCs.aSchema, parentCs.nSchema,
+                                    "view", pFrom->aCat[i].zName) ){
+        *pConflict = 1;
+        goto done;
+      }
     }
   }
-  for(i=0; i<nCompare; i++){
-    if( !aCompare[i].zName ) continue;
-    if( doltliteFindTableByName(aWorking, nWorking, aCompare[i].zName) ) continue;
-    if( revertTouchesTable(aCommit, nCommit, aParent, nParent,
-                           aCommitSchema, nCommitSchema,
-                           aParentSchema, nParentSchema,
-                           aCompare[i].zName)
-     || revertTouchesSchemaObject(aCommitSchema, nCommitSchema,
-                                  aParentSchema, nParentSchema,
-                                  "view", aCompare[i].zName) ){
-      *pConflict = 1;
-      goto done;
-    }
-  }
-  for(i=0; i<nWorkingSchema; i++){
-    SchemaEntry *pSe = &aWorkingSchema[i];
-    SchemaEntry *pCmp;
-    if( !pSe->zType || !pSe->zName ) continue;
-    if( strcmp(pSe->zType, "view")!=0
-     && strcmp(pSe->zType, "trigger")!=0
-     && strcmp(pSe->zType, "index")!=0 ){
-      continue;
-    }
-    pCmp = findSchemaEntryByType(aCompareSchema, nCompareSchema,
-                                 pSe->zType, pSe->zName);
-    if( !revertSchemaEntriesDiffer(pCmp, pSe) ) continue;
-    if( revertSchemaEntryConflicts(aCommit, nCommit, aParent, nParent,
-                                   aCommitSchema, nCommitSchema,
-                                   aParentSchema, nParentSchema,
-                                   aWorkingSchema, nWorkingSchema,
-                                   aCompareSchema, nCompareSchema, pSe) ){
-      *pConflict = 1;
-      goto done;
-    }
-  }
-  for(i=0; i<nCompareSchema; i++){
-    SchemaEntry *pSe = &aCompareSchema[i];
-    if( !pSe->zType || !pSe->zName ) continue;
-    if( strcmp(pSe->zType, "view")!=0
-     && strcmp(pSe->zType, "trigger")!=0
-     && strcmp(pSe->zType, "index")!=0 ){
-      continue;
-    }
-    if( findSchemaEntryByType(aWorkingSchema, nWorkingSchema,
-                              pSe->zType, pSe->zName) ){
-      continue;
-    }
-    if( revertSchemaEntryConflicts(aCommit, nCommit, aParent, nParent,
-                                   aCommitSchema, nCommitSchema,
-                                   aParentSchema, nParentSchema,
-                                   aWorkingSchema, nWorkingSchema,
-                                   aCompareSchema, nCompareSchema, pSe) ){
-      *pConflict = 1;
-      goto done;
+  for(pass=0; pass<2; pass++){
+    const DoltliteCatSchema *pFrom = pass==0 ? &workingCs : &compareCs;
+    const DoltliteCatSchema *pTo = pass==0 ? &compareCs : &workingCs;
+    for(i=0; i<pFrom->nSchema; i++){
+      SchemaEntry *pSe = &pFrom->aSchema[i];
+      SchemaEntry *pOther;
+      if( !pSe->zType || !pSe->zName ) continue;
+      if( strcmp(pSe->zType, "view")!=0
+       && strcmp(pSe->zType, "trigger")!=0
+       && strcmp(pSe->zType, "index")!=0 ){
+        continue;
+      }
+      pOther = findSchemaEntryByType(pTo->aSchema, pTo->nSchema,
+                                     pSe->zType, pSe->zName);
+      if( pass==0 ? doltliteSchemaEntriesSame(pOther, pSe) : pOther!=0 ){
+        continue;
+      }
+      if( revertSchemaEntryConflicts(commitCs.aCat, commitCs.nCat,
+                                     parentCs.aCat, parentCs.nCat,
+                                     commitCs.aSchema, commitCs.nSchema,
+                                     parentCs.aSchema, parentCs.nSchema,
+                                     workingCs.aSchema, workingCs.nSchema,
+                                     compareCs.aSchema, compareCs.nSchema,
+                                     pSe) ){
+        *pConflict = 1;
+        goto done;
+      }
     }
   }
 
 done:
-  doltliteFreeCatalog(aCommit, nCommit);
-  doltliteFreeCatalog(aParent, nParent);
-  doltliteFreeCatalog(aWorking, nWorking);
-  doltliteFreeCatalog(aCompare, nCompare);
-  freeSchemaEntries(aCommitSchema, nCommitSchema);
-  freeSchemaEntries(aParentSchema, nParentSchema);
-  freeSchemaEntries(aWorkingSchema, nWorkingSchema);
-  freeSchemaEntries(aCompareSchema, nCompareSchema);
+  doltliteFreeCatalogAndSchema(&commitCs);
+  doltliteFreeCatalogAndSchema(&parentCs);
+  doltliteFreeCatalogAndSchema(&workingCs);
+  doltliteFreeCatalogAndSchema(&compareCs);
   return rc;
 }
 
@@ -323,12 +270,26 @@ static int doltliteRevertOne(
       goto revert_error;
     }
 
-    rc = applyMergedCatalogAndCommit(db, context,
-        &revertCommit.catalogHash, &liveOurCatalog,
-        &parentCommit.catalogHash, &ourHead, pCommitOurs, msg,
-        zAuthorName, zAuthorEmail, 1, 1,
-        doltliteCommitParentHash(&revertCommit, 0),
-        &nConflicts, 0, &zApplyErr, hexBuf);
+    {
+      DoltliteApplyMergeOpts opts;
+      memset(&opts, 0, sizeof(opts));
+      opts.context = context;
+      opts.ancCatHash = &revertCommit.catalogHash;
+      opts.ourCatHash = &liveOurCatalog;
+      opts.theirCatHash = &parentCommit.catalogHash;
+      opts.ourHead = &ourHead;
+      opts.pCommitOurCatHash = pCommitOurs;
+      opts.zMessage = msg;
+      opts.zAuthorName = zAuthorName;
+      opts.zAuthorEmail = zAuthorEmail;
+      opts.bPreferOurMaster = 1;
+      opts.bRejectUnchanged = 1;
+      opts.pTheirCommit = doltliteCommitParentHash(&revertCommit, 0);
+      opts.pnConflicts = &nConflicts;
+      opts.pzApplyErr = &zApplyErr;
+      opts.hexBuf = hexBuf;
+      rc = applyMergedCatalogAndCommit(db, &opts);
+    }
     sqlite3_free(msg);
   }
 
@@ -403,7 +364,9 @@ static int revertSeriesRun(
       int clearRc = doltliteSetSessionReplaySeries(db, 0);
       if( clearRc!=SQLITE_OK ) return clearRc;
     }
-    if( rc!=SQLITE_OK ) return rc;
+    if( rc!=SQLITE_OK || context->isError ){
+      return rc!=SQLITE_OK ? rc : context->isError;
+    }
     if( !prollyHashIsEmpty(&pSeries->remaining) ){
       rc = doltliteCheckpointCommand(context);
       if( rc!=SQLITE_OK ) return rc;
@@ -436,12 +399,9 @@ static void doltliteRevertFunc(
   memset(&series, 0, sizeof(series));
   rc = doltliteCmdParseArgs(context, argc, argv, options, ArraySize(options), 0, &args);
   if( rc!=SQLITE_OK ) return;
-  if( isAbort && isContinue ){
-    sqlite3_result_error(context, "--continue and --abort are mutually exclusive", -1);
-    goto done;
-  }
-  if( (isAbort || isContinue) && (args.nPositional || (isAbort && zAuthor)) ){
-    sqlite3_result_error(context, "replay lifecycle does not take a revision", -1);
+  if( doltliteMergeRejectLifecycleArgs(context, isAbort, isContinue,
+      args.nPositional || (isAbort && zAuthor),
+      "replay lifecycle does not take a revision") ){
     goto done;
   }
   if( !isAbort && !isContinue && !args.nPositional ){
@@ -458,45 +418,40 @@ static void doltliteRevertFunc(
     }
   }
   if( isAbort || isContinue ){
+    DoltliteCommit snapshot;
+    const char *zSeriesName = zName;
+    const char *zSeriesEmail = zEmail;
+    memset(&snapshot, 0, sizeof(snapshot));
     doltliteGetSessionReplaySeries(db, &series);
+    if( isContinue && !zAuthor && !prollyHashIsEmpty(&series.remaining) ){
+      u8 pendingKind = 0;
+      ProllyHash snapshotHash;
+      doltliteGetSessionReplayState(db, &pendingKind, &snapshotHash, 0, 0, 0);
+      if( pendingKind==DOLTLITE_REPLAY_REVERT
+       && !prollyHashIsEmpty(&snapshotHash) ){
+        rc = doltliteLoadCommit(db, &snapshotHash, &snapshot);
+        if( rc==SQLITE_OK ){
+          zSeriesName = snapshot.zName;
+          zSeriesEmail = snapshot.zEmail;
+        }else{
+          doltliteCommitClear(&snapshot);
+          doltliteCmdSourceResultErrorOrCode(context, cs, rc);
+          goto done;
+        }
+      }
+    }
     doltliteReplayFinish(context, DOLTLITE_REPLAY_REVERT, isAbort, zName, zEmail);
     if( !isAbort && !context->isError && !prollyHashIsEmpty(&series.remaining) ){
       rc = doltliteCheckpointCommand(context);
-      if( rc==SQLITE_OK ) rc = revertSeriesRun(context, &series, zName, zEmail);
+      if( rc==SQLITE_OK ){
+        rc = revertSeriesRun(context, &series, zSeriesName, zSeriesEmail);
+      }
       if( rc!=SQLITE_OK && !context->isError ) sqlite3_result_error_code(context, rc);
     }
+    doltliteCommitClear(&snapshot);
     goto done;
   }
-  if( doltliteSessionHasConstraintViolations(db) ){
-    sqlite3_result_error(context,
-      "cannot revert with unresolved constraint violations", -1);
-    goto done;
-  }
-  if( doltliteSessionHasPendingReplayCommit(db) ){
-    sqlite3_result_error(context, "a replay is already in progress", -1);
-    goto done;
-  }
-  if( doltliteSessionHasUnresolvedConflicts(db) ){
-    sqlite3_result_error(context,
-      "cannot revert with unresolved conflicts", -1);
-    goto done;
-  }
-  {
-    u8 isMerging = 0;
-    u8 isRebasing = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( isMerging ){
-      sqlite3_result_error(context,
-        "cannot revert while a merge is in progress", -1);
-      goto done;
-    }
-    doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
-    if( isRebasing ){
-      sqlite3_result_error(context,
-        "cannot revert while a rebase is in progress", -1);
-      goto done;
-    }
-  }
+  if( doltliteMergeRejectActiveOpState(context, "revert", 0) ) goto done;
   aHashes = sqlite3_malloc64((sqlite3_uint64)args.nPositional*sizeof(*aHashes));
   if( !aHashes ){ sqlite3_result_error_nomem(context); goto done; }
   for(i=0; i<args.nPositional; i++){
@@ -532,9 +487,10 @@ done:
 }
 
 
-int doltliteRevertRegister(sqlite3 *db){
-  return doltliteCreateCommandFunc(db, "dolt_revert", -1,
-                                 doltliteRevertFunc);
+void doltliteRevertRegisterBuiltins(void){
+  static FuncDef def;
+  doltliteRegisterBuiltinCommandFunc(&def, "dolt_revert", -1,
+                                     doltliteRevertFunc);
 }
 
 #endif

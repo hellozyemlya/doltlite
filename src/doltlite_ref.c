@@ -30,6 +30,12 @@ static int doltliteLoadCommitFromStore(
   return rc;
 }
 
+static int doltliteFindTrackingRef(
+  ChunkStore *cs,
+  const char *zRef,
+  ProllyHash *pCommit
+);
+
 static int doltliteOpenRevisionBase(
   ChunkStore *cs,
   const char *zRef,
@@ -53,6 +59,10 @@ static int doltliteOpenRevisionBase(
     if( !*pzBranch ) return SQLITE_NOMEM;
   }else{
     rc = chunkStoreFindTag(cs, zRef, pCommit);
+    if( rc==SQLITE_NOTFOUND ){
+      rc = doltliteFindTrackingRef(cs, zRef, pCommit);
+      if( rc==SQLITE_NOMEM ) return SQLITE_NOMEM;
+    }
     if( rc!=SQLITE_OK && strlen(zRef)==PROLLY_HASH_SIZE*2 ){
       rc = doltliteHexToHash(zRef, pCommit);
       eMissing = OPEN_REVISION_MISSING_HASH;
@@ -65,18 +75,79 @@ static int doltliteOpenRevisionBase(
   return rc;
 }
 
-static int doltliteOpenRevisionParent(
-  ChunkStore *cs,
+/* Peel ~N/^N suffixes right-to-left so the base ref and suffix span can be
+** processed iteratively (a long ^^^... argument cannot exhaust the stack). */
+static int refPeelSuffixes(const char *zRef, int nRef){
+  int nBase = nRef;
+  for(;;){
+    int q = nBase;
+    while( q>0 && zRef[q-1]>='0' && zRef[q-1]<='9' ) q--;
+    if( q>0 && (zRef[q-1]=='~' || zRef[q-1]=='^') ){
+      nBase = q - 1;
+    }else{
+      break;
+    }
+  }
+  return nBase;
+}
+
+static int refWalkSuffixes(
+  const char *zRef,
+  int nBase,
+  int nRef,
   ProllyHash *pCommit,
-  int iParent,
-  int *pMissing
+  int (*xStepParent)(void*, ProllyHash*, int),
+  void *pCtx,
+  int errRc
 ){
+  int i;
+  for(i=nBase; i<nRef; ){
+    char op = zRef[i++];
+    int d = i;
+    int n, j;
+    int rc = SQLITE_OK;
+    while( i<nRef && zRef[i]>='0' && zRef[i]<='9' ) i++;
+    if( i==d ){
+      n = 1;
+    }else{
+      uint64_t value;
+      if( doltliteParseDecimal(zRef+d, zRef+i, 0x7fffffff, &value)
+          !=DOLTLITE_DECIMAL_OK ){
+        return errRc;
+      }
+      n = (int)value;
+      if( n==0 && op=='^' ) return errRc;
+    }
+    if( op=='~' ){
+      for(j=0; j<n && rc==SQLITE_OK; j++){
+        rc = xStepParent(pCtx, pCommit, 0);
+      }
+    }else{
+      rc = xStepParent(pCtx, pCommit, n-1);
+    }
+    if( rc!=SQLITE_OK ) return rc;
+  }
+  return SQLITE_OK;
+}
+
+typedef struct OpenRevParentCtx OpenRevParentCtx;
+struct OpenRevParentCtx {
+  ChunkStore *cs;
+  int *pMissing;
+};
+
+static int doltliteOpenRevisionParent(
+  void *pCtx,
+  ProllyHash *pCommit,
+  int iParent
+){
+  OpenRevParentCtx *p = (OpenRevParentCtx*)pCtx;
   DoltliteCommit commit;
   const ProllyHash *pParent;
   int rc;
 
   memset(&commit, 0, sizeof(commit));
-  rc = doltliteLoadCommitFromStore(cs, pCommit, &commit, pMissing,
+  rc = doltliteLoadCommitFromStore(p->cs, pCommit, &commit, p->pMissing,
                                    OPEN_REVISION_MISSING_CHUNK);
   if( rc!=SQLITE_OK ) return rc;
   pParent = doltliteCommitParentHash(&commit, iParent);
@@ -98,8 +169,9 @@ int doltliteResolveOpenRevision(
   int *pMissing
 ){
   DoltliteCommit commit;
+  OpenRevParentCtx parentCtx;
   char *zBase = 0;
-  int nRef, nBase, i, rc;
+  int nRef, nBase, rc;
 
   if( !cs || !zRef || !pCommit || !pCatalog || !pzBranch ){
     return SQLITE_MISUSE;
@@ -107,16 +179,7 @@ int doltliteResolveOpenRevision(
   *pzBranch = 0;
   if( pMissing ) *pMissing = OPEN_REVISION_MISSING_NONE;
   nRef = (int)strlen(zRef);
-  nBase = nRef;
-  for(;;){
-    int q = nBase;
-    while( q>0 && zRef[q-1]>='0' && zRef[q-1]<='9' ) q--;
-    if( q>0 && (zRef[q-1]=='~' || zRef[q-1]=='^') ){
-      nBase = q - 1;
-    }else{
-      break;
-    }
-  }
+  nBase = refPeelSuffixes(zRef, nRef);
   if( nBase==0 ) return SQLITE_NOTFOUND;
   if( nBase==nRef ){
     rc = doltliteOpenRevisionBase(cs, zRef, pCommit, pzBranch, pMissing);
@@ -130,29 +193,12 @@ int doltliteResolveOpenRevision(
   }
   if( rc!=SQLITE_OK ) return rc;
 
-  for(i=nBase; i<nRef; ){
-    char op = zRef[i++];
-    int d = i;
-    int n, j;
-    while( i<nRef && zRef[i]>='0' && zRef[i]<='9' ) i++;
-    if( i==d ){
-      n = 1;
-    }else{
-      uint64_t value;
-      if( doltliteParseDecimal(zRef+d, zRef+i, 0x7fffffff, &value)
-          !=DOLTLITE_DECIMAL_OK ) return SQLITE_NOTFOUND;
-      n = (int)value;
-      if( n==0 && op=='^' ) return SQLITE_NOTFOUND;
-    }
-    if( op=='~' ){
-      for(j=0; j<n && rc==SQLITE_OK; j++){
-        rc = doltliteOpenRevisionParent(cs, pCommit, 0, pMissing);
-      }
-    }else{
-      rc = doltliteOpenRevisionParent(cs, pCommit, n-1, pMissing);
-    }
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  parentCtx.cs = cs;
+  parentCtx.pMissing = pMissing;
+  rc = refWalkSuffixes(zRef, nBase, nRef, pCommit,
+                       doltliteOpenRevisionParent, &parentCtx,
+                       SQLITE_NOTFOUND);
+  if( rc!=SQLITE_OK ) return rc;
 
   memset(&commit, 0, sizeof(commit));
   rc = doltliteLoadCommitFromStore(cs, pCommit, &commit, pMissing,
@@ -316,10 +362,11 @@ static int doltliteResolveBaseRef(
 }
 
 static int doltliteSelectParent(
-  sqlite3 *db,
+  void *pCtx,
   ProllyHash *pCommit,
   int iParent
 ){
+  sqlite3 *db = (sqlite3*)pCtx;
   DoltliteCommit commit;
   const ProllyHash *pParent;
   int rc;
@@ -337,39 +384,15 @@ static int doltliteSelectParent(
   return SQLITE_OK;
 }
 
-static int doltliteWalkFirstParent(
-  sqlite3 *db,
-  ProllyHash *pCommit,
-  int n
-){
-  int i;
-  for(i=0; i<n; i++){
-    int rc = doltliteSelectParent(db, pCommit, 0);
-    if( rc!=SQLITE_OK ) return rc;
-  }
-  return SQLITE_OK;
-}
-
 int doltliteResolveRef(sqlite3 *db, const char *zRef, ProllyHash *pCommit){
   ChunkStore *cs = doltliteGetChunkStore(db);
-  int len, base_len, i, rc;
+  int len, base_len, rc;
   char *base_buf = 0;
 
   if( !zRef || !cs ) return SQLITE_ERROR;
 
-  /* Peel ~N/^N suffixes right-to-left, apply left-to-right. Iterative so
-  ** a long ^^^... argument cannot exhaust the stack. */
   len = (int)strlen(zRef);
-  base_len = len;
-  for(;;){
-    int q = base_len;
-    while( q>0 && zRef[q-1]>='0' && zRef[q-1]<='9' ) q--;
-    if( q>0 && (zRef[q-1]=='~' || zRef[q-1]=='^') ){
-      base_len = q-1;
-    }else{
-      break;
-    }
-  }
+  base_len = refPeelSuffixes(zRef, len);
 
   if( base_len==len ){
     /* No suffix: resolve as-is. "" is not HEAD. */
@@ -387,30 +410,10 @@ int doltliteResolveRef(sqlite3 *db, const char *zRef, ProllyHash *pCommit){
   }
   if( rc!=SQLITE_OK ) return rc;
 
-  for(i=base_len; i<len; ){
-    char op = zRef[i++];
-    int d = i;
-    int n;
-    while( i<len && zRef[i]>='0' && zRef[i]<='9' ) i++;
-    if( i==d ){
-      n = 1;
-    }else{
-      uint64_t value;
-      if( doltliteParseDecimal(zRef+d, zRef+i, 0x7fffffff, &value)
-          !=DOLTLITE_DECIMAL_OK ){
-        return SQLITE_ERROR;
-      }
-      n = (int)value;
-      if( n==0 && op=='^' ) return SQLITE_ERROR;
-    }
-    if( op=='~' ){
-      rc = doltliteWalkFirstParent(db, pCommit, n);
-    }else{
-      rc = doltliteSelectParent(db, pCommit, n-1);
-    }
-    if( rc==SQLITE_NOTFOUND && !cs->pChunkSource ) rc = SQLITE_ERROR;
-    if( rc!=SQLITE_OK ) return rc;
-  }
+  rc = refWalkSuffixes(zRef, base_len, len, pCommit,
+                       doltliteSelectParent, db, SQLITE_ERROR);
+  if( rc==SQLITE_NOTFOUND && !cs->pChunkSource ) rc = SQLITE_ERROR;
+  if( rc!=SQLITE_OK ) return rc;
   if( db->pVcCommand && !prollyHashIsEmpty(pCommit) ){
     chunkStoreNoteSourceCommit(cs, pCommit);
   }
@@ -489,11 +492,12 @@ int doltliteLoadCommit(sqlite3 *db, const ProllyHash *pHash,
   return rc;
 }
 
-int doltliteForEachUserTableInCatalog(
+static int forEachUserTableInCatalog(
   sqlite3 *db,
   const char *zPrefix,
   const sqlite3_module *pModule,
-  const ProllyHash *pCatalog
+  const ProllyHash *pCatalog,
+  int bSkipExisting
 ){
   struct TableEntry *aTables = 0;
   int nTables = 0, i, rc;
@@ -508,7 +512,9 @@ int doltliteForEachUserTableInCatalog(
         doltliteFreeCatalog(aTables, nTables);
         return SQLITE_NOMEM;
       }
-      rc = doltliteCreateShieldedModule(db, zMod, pModule, 0);
+      if( !bSkipExisting || sqlite3HashFind(&db->aModule, zMod)==0 ){
+        rc = doltliteCreateShieldedModule(db, zMod, pModule, 0);
+      }
       sqlite3_free(zMod);
       if( rc!=SQLITE_OK ){
         doltliteFreeCatalog(aTables, nTables);
@@ -518,6 +524,15 @@ int doltliteForEachUserTableInCatalog(
   }
   doltliteFreeCatalog(aTables, nTables);
   return SQLITE_OK;
+}
+
+int doltliteForEachUserTableInCatalog(
+  sqlite3 *db,
+  const char *zPrefix,
+  const sqlite3_module *pModule,
+  const ProllyHash *pCatalog
+){
+  return forEachUserTableInCatalog(db, zPrefix, pModule, pCatalog, 0);
 }
 
 int doltliteForEachUserTable(
@@ -531,7 +546,21 @@ int doltliteForEachUserTable(
   if( prollyHashIsEmpty(&headCommit) ) return SQLITE_OK;
   rc = doltliteCommitCatalogHash(db, &headCommit, &headCat);
   if( rc!=SQLITE_OK ) return rc;
-  return doltliteForEachUserTableInCatalog(db, zPrefix, pModule, &headCat);
+  return forEachUserTableInCatalog(db, zPrefix, pModule, &headCat, 0);
+}
+
+int doltliteForEachUserTableMissing(
+  sqlite3 *db,
+  const char *zPrefix,
+  const sqlite3_module *pModule
+){
+  ProllyHash headCommit, headCat;
+  int rc;
+  doltliteGetSessionHead(db, &headCommit);
+  if( prollyHashIsEmpty(&headCommit) ) return SQLITE_OK;
+  rc = doltliteCommitCatalogHash(db, &headCommit, &headCat);
+  if( rc!=SQLITE_OK ) return rc;
+  return forEachUserTableInCatalog(db, zPrefix, pModule, &headCat, 1);
 }
 
 #endif

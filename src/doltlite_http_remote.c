@@ -9,25 +9,15 @@
 #include "prolly_hash.h"
 #include "chunk_store.h"
 #include "doltlite_remote.h"
+#include "doltlite_http_wire.h"
 #include "doltlite_commit.h"
 #include "doltlite_creds.h"
 #include "doltlite_net.h"
 #include "doltlite_parse.h"
-#ifdef DOLTLITE_HAVE_AUTH
 #include "doltlite_tls.h"
-#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#ifndef _WIN32
-#include <errno.h>
-#endif
-
-#ifdef DOLTLITE_HAVE_AUTH
-typedef DoltliteConn HttpConn;
-#else
-typedef struct HttpConn HttpConn;
-#endif
 
 typedef struct HttpRemote HttpRemote;
 struct HttpRemote {
@@ -39,16 +29,14 @@ struct HttpRemote {
   i64 retryDeadlineMs;
   char *zBasePath;
 #if !defined(__EMSCRIPTEN__)
-  HttpConn *pConn;
+  DoltliteConn *pConn;
 #endif
 
-#ifdef DOLTLITE_HAVE_AUTH
   DoltliteCreds *cred;
   char *zAudience;      /* JWT audience */
   sqlite3 *db;
   int authState;
   int authResolved;
-#endif
 
   u8 *pUploadBuf;
   i64 nUploadBuf;
@@ -65,18 +53,8 @@ struct HttpRemote {
 
 static int httpPrepareAuth(HttpRemote*, const char*, const char*);
 
-#define HTTP_RESP_MAX_BYTES ((i64)1024 * 1024 * 1024)
-#define HTTP_HEADER_MAX_BYTES ((i64)64 * 1024)
 #define HTTP_UPLOAD_BATCH_MAX ((i64)32 * 1024 * 1024)
 #define HTTP_TIMEOUT_MS 30000
-#define HTTP_BUSY_RETRY_MAX 20
-#define HTTP_BUSY_RETRY_MS 50
-
-static int httpBusyRetry(int nBusy){
-  if( nBusy>=HTTP_BUSY_RETRY_MAX ) return 0;
-  sqlite3_sleep(HTTP_BUSY_RETRY_MS);
-  return 1;
-}
 
 static void httpClearLastError(HttpRemote *p){
   sqlite3_free(p->zLastError);
@@ -90,72 +68,30 @@ static void httpSetLastError(HttpRemote *p, const char *zMsg){
   }
 }
 
-static char *httpJsonStringField(const u8 *p, int n, const char *zKey){
-  char zNeedle[64];
-  int nNeedle;
-  int i;
-  if( !p || n<=0 || !zKey ) return 0;
-  sqlite3_snprintf(sizeof(zNeedle), zNeedle, "\"%s\"", zKey);
-  nNeedle = (int)strlen(zNeedle);
-  for(i=0; i+nNeedle<n; i++){
-    int j, k, start, end;
-    if( memcmp(p+i, zNeedle, (size_t)nNeedle)!=0 ) continue;
-    j = i + nNeedle;
-    while( j<n && (p[j]==' ' || p[j]=='\t' || p[j]=='\r' || p[j]=='\n') ) j++;
-    if( j>=n || p[j]!=':' ) continue;
-    j++;
-    while( j<n && (p[j]==' ' || p[j]=='\t' || p[j]=='\r' || p[j]=='\n') ) j++;
-    if( j>=n || p[j]!='"' ) continue;
-    start = ++j;
-    while( j<n && p[j]!='"' ){
-      if( p[j]=='\\' ) j++;
-      j++;
-    }
-    if( j>=n ) return 0;
-    end = j;
-    {
-      char *z = sqlite3_malloc(end - start + 1);
-      if( !z ) return 0;
-      /* Emitted bodies are plain ASCII (no escapes). */
-      for(k=0; k<end-start; k++) z[k] = (char)p[start+k];
-      z[end-start] = 0;
-      return z;
-    }
-  }
-  return 0;
+static char *httpJsonStringField(const char *zJson, const char *zKey){
+  const char *p = doltliteJsonObjectValue(zJson, zKey);
+  const char *end;
+  if( !p || *p!='"' ) return 0;
+  end = doltliteJsonSkipString(p);
+  if( !end ) return 0;
+  /* Emitted bodies are plain ASCII (no escapes). */
+  return sqlite3_mprintf("%.*s", (int)(end - p - 2), p + 1);
 }
 
-static int httpJsonIntField(const u8 *p, int n, const char *zKey, int *pOut){
-  char zNeedle[64];
-  int nNeedle;
-  int i;
-  if( !p || n<=0 || !zKey || !pOut ) return 0;
-  sqlite3_snprintf(sizeof(zNeedle), zNeedle, "\"%s\"", zKey);
-  nNeedle = (int)strlen(zNeedle);
-  for(i=0; i+nNeedle<n; i++){
-    int j;
-    uint64_t value;
-    int neg = 0;
-    if( memcmp(p+i, zNeedle, (size_t)nNeedle)!=0 ) continue;
-    j = i + nNeedle;
-    while( j<n && (p[j]==' ' || p[j]=='\t' || p[j]=='\r' || p[j]=='\n') ) j++;
-    if( j>=n || p[j]!=':' ) continue;
-    j++;
-    while( j<n && (p[j]==' ' || p[j]=='\t' || p[j]=='\r' || p[j]=='\n') ) j++;
-    if( j<n && p[j]=='-' ){ neg = 1; j++; }
-    if( j>=n || p[j]<'0' || p[j]>'9' ) continue;
-    {
-      int k = j;
-      while( k<n && p[k]>='0' && p[k]<='9' ) k++;
-      if( doltliteParseDecimal((const char*)p+j, (const char*)p+k,
-                              0x7fffffff, &value)!=DOLTLITE_DECIMAL_OK ){
-        return 0;
-      }
-      *pOut = neg ? -(int)value : (int)value;
-      return 1;
-    }
+static int httpJsonIntField(const char *zJson, const char *zKey, int *pOut){
+  const char *p = doltliteJsonObjectValue(zJson, zKey);
+  const char *k;
+  uint64_t value;
+  int neg = 0;
+  if( !p || !pOut ) return 0;
+  if( *p=='-' ){ neg = 1; p++; }
+  k = p;
+  while( *k>='0' && *k<='9' ) k++;
+  if( k==p || doltliteParseDecimal(p, k, 0x7fffffff, &value)!=DOLTLITE_DECIMAL_OK ){
+    return 0;
   }
-  return 0;
+  *pOut = neg ? -(int)value : (int)value;
+  return 1;
 }
 
 /* Map HTTP status to an SQLite code; stash xErrMsg. */
@@ -165,521 +101,128 @@ static int httpMapError(
   const u8 *pResp,
   int nResp
 ){
+  static const struct {
+    const char *zCode;
+    const char *zCode2;
+    int sqliteMatch;
+    int status1;
+    int status2;
+    int rc;
+    int bResumeScan;
+    const char *zFallback;
+  } aMap[] = {
+    { "working_set", 0, SQLITE_LOCKED, 0, 0, SQLITE_LOCKED, 0,
+      "remote branch has uncommitted changes and cannot be overwritten by push" },
+    { "busy", 0, SQLITE_BUSY, 0, 0, SQLITE_BUSY, 0,
+      "database is locked by another connection" },
+    { "missing_chunks", 0, 0, 0, 0, SQLITE_BUSY_SNAPSHOT, 1,
+      "remote is missing chunks of the pushed history; retry the push" },
+    { "refs_changed", 0, SQLITE_BUSY_SNAPSHOT, 409, 0, SQLITE_BUSY_SNAPSHOT, 0,
+      "remote refs changed; pull and retry" },
+    /* 403 is auth failure; SQLite has no authz code. */
+    { "unauthorized", "forbidden", SQLITE_AUTH, 401, 403, SQLITE_AUTH, 0, 0 },
+    { "not_found", 0, SQLITE_NOTFOUND, 404, 0, SQLITE_NOTFOUND, 0,
+      "not found" },
+    { "toobig", 0, SQLITE_TOOBIG, 413, 0, SQLITE_TOOBIG, 0,
+      "payload too large" },
+    { "non_ff", 0, SQLITE_CONSTRAINT, 0, 0, SQLITE_CONSTRAINT, 0,
+      "not a fast-forward of the remote branch (use force to overwrite)" },
+  };
+  char *zBody = 0;
   char *zCode = 0;
   char *zMsg = 0;
   int sqliteRc = 0;
   int hasSqlite = 0;
-  int rc;
+  int bRefsChanged;
+  int rc = SQLITE_ERROR;
+  int i;
 
   httpClearLastError(p);
-  if( pResp && nResp>0 && pResp[0]=='{' ){
-    zCode = httpJsonStringField(pResp, nResp, "code");
-    zMsg = httpJsonStringField(pResp, nResp, "message");
-    hasSqlite = httpJsonIntField(pResp, nResp, "sqlite", &sqliteRc);
-  }
-
-  if( zMsg ){
-    httpSetLastError(p, zMsg);
-  }else if( pResp && nResp>0 && pResp[0]!='{' ){
-    /* Plain-text body from older servers. */
-    char *zPlain = sqlite3_malloc(nResp + 1);
-    if( zPlain ){
-      memcpy(zPlain, pResp, (size_t)nResp);
-      zPlain[nResp] = 0;
-      while( nResp>0 && (zPlain[nResp-1]=='\n' || zPlain[nResp-1]=='\r') ){
-        zPlain[--nResp] = 0;
+  if( pResp && nResp>0 ){
+    zBody = sqlite3_malloc64((sqlite3_uint64)nResp + 1);
+    if( zBody ){
+      memcpy(zBody, pResp, (size_t)nResp);
+      zBody[nResp] = 0;
+      if( zBody[0]=='{' ){
+        zCode = httpJsonStringField(zBody, "code");
+        zMsg = httpJsonStringField(zBody, "message");
+        hasSqlite = httpJsonIntField(zBody, "sqlite", &sqliteRc);
+      }else{
+        /* Plain-text body from older servers. */
+        int nPlain = nResp;
+        while( nPlain>0 && (zBody[nPlain-1]=='\n' || zBody[nPlain-1]=='\r') ){
+          zBody[--nPlain] = 0;
+        }
+        if( zBody[0] ) httpSetLastError(p, zBody);
       }
-      if( zPlain[0] ) httpSetLastError(p, zPlain);
-      sqlite3_free(zPlain);
+    }
+  }
+  if( zMsg ) httpSetLastError(p, zMsg);
+
+  bRefsChanged = zCode && strcmp(zCode, "refs_changed")==0;
+  for(i=0; i<ArraySize(aMap); i++){
+    if( (zCode && strcmp(zCode, aMap[i].zCode)==0)
+     || (zCode && aMap[i].zCode2 && strcmp(zCode, aMap[i].zCode2)==0)
+     || (hasSqlite && aMap[i].sqliteMatch && sqliteRc==aMap[i].sqliteMatch
+         && !(aMap[i].sqliteMatch==SQLITE_BUSY && bRefsChanged))
+     || (aMap[i].status1 && status==aMap[i].status1)
+     || (aMap[i].status2 && status==aMap[i].status2) ){
+      rc = aMap[i].rc;
+      if( aMap[i].bResumeScan ) p->base.bForceResumeScan = 1;
+      if( !p->zLastError ){
+        httpSetLastError(p, aMap[i].zFallback ? aMap[i].zFallback
+            : (status==403 ? "forbidden" : "unauthorized"));
+      }
+      break;
+    }
+  }
+  if( i==ArraySize(aMap) ){
+    if( hasSqlite && sqliteRc!=0 ){
+      rc = sqliteRc;
+    }else if( status>=500 ){
+      rc = SQLITE_IOERR;
+      if( !p->zLastError ) httpSetLastError(p, "remote server error");
+    }else{
+      rc = SQLITE_ERROR;
+      if( !p->zLastError ) httpSetLastError(p, "remote request failed");
     }
   }
 
-  if( (zCode && strcmp(zCode, "working_set")==0)
-   || (hasSqlite && sqliteRc==SQLITE_LOCKED) ){
-    rc = SQLITE_LOCKED;
-    if( !p->zLastError ){
-      httpSetLastError(p,
-        "remote branch has uncommitted changes and cannot be overwritten by push");
-    }
-  }else if( (zCode && strcmp(zCode, "busy")==0)
-         || (hasSqlite && sqliteRc==SQLITE_BUSY
-             && !(zCode && strcmp(zCode, "refs_changed")==0)) ){
-    rc = SQLITE_BUSY;
-    if( !p->zLastError ){
-      httpSetLastError(p, "database is locked by another connection");
-    }
-  }else if( zCode && strcmp(zCode, "missing_chunks")==0 ){
-    rc = SQLITE_BUSY_SNAPSHOT;
-    p->base.bForceResumeScan = 1;
-    if( !p->zLastError ){
-      httpSetLastError(p,
-        "remote is missing chunks of the pushed history; retry the push");
-    }
-  }else if( (zCode && strcmp(zCode, "refs_changed")==0)
-         || (hasSqlite && sqliteRc==SQLITE_BUSY_SNAPSHOT)
-         || status==409 ){
-    rc = SQLITE_BUSY_SNAPSHOT;
-    if( !p->zLastError ){
-      httpSetLastError(p, "remote refs changed; pull and retry");
-    }
-  }else if( status==401 || status==403
-         || (zCode && (strcmp(zCode, "unauthorized")==0
-                    || strcmp(zCode, "forbidden")==0))
-         || (hasSqlite && sqliteRc==SQLITE_AUTH) ){
-    /* 403 is auth failure; SQLite has no authz code. */
-    rc = SQLITE_AUTH;
-    if( !p->zLastError ){
-      httpSetLastError(p, status==403 ? "forbidden" : "unauthorized");
-    }
-  }else if( status==404
-         || (zCode && strcmp(zCode, "not_found")==0)
-         || (hasSqlite && sqliteRc==SQLITE_NOTFOUND) ){
-    rc = SQLITE_NOTFOUND;
-    if( !p->zLastError ) httpSetLastError(p, "not found");
-  }else if( status==413
-         || (zCode && strcmp(zCode, "toobig")==0)
-         || (hasSqlite && sqliteRc==SQLITE_TOOBIG) ){
-    rc = SQLITE_TOOBIG;
-    if( !p->zLastError ) httpSetLastError(p, "payload too large");
-  }else if( (zCode && strcmp(zCode, "non_ff")==0)
-         || (hasSqlite && sqliteRc==SQLITE_CONSTRAINT) ){
-    rc = SQLITE_CONSTRAINT;
-    if( !p->zLastError ){
-      httpSetLastError(p,
-        "not a fast-forward of the remote branch (use force to overwrite)");
-    }
-  }else if( hasSqlite && sqliteRc!=0 ){
-    rc = sqliteRc;
-  }else if( status>=500 ){
-    rc = SQLITE_IOERR;
-    if( !p->zLastError ) httpSetLastError(p, "remote server error");
-  }else{
-    rc = SQLITE_ERROR;
-    if( !p->zLastError ) httpSetLastError(p, "remote request failed");
-  }
-
+  sqlite3_free(zBody);
   sqlite3_free(zCode);
   sqlite3_free(zMsg);
   return rc;
 }
 
-static int httpHeaderNameEquals(
-  const u8 *zName,
-  int nName,
-  const char *zExpected
+static int httpRequestInterrupted(void *pArg){
+  return doltliteRemoteInterrupted(&((HttpRemote*)pArg)->base);
+}
+
+static int httpPathEndsWith(const char *zPath, const char *zSuffix){
+  size_t nPath = strlen(zPath);
+  size_t nSuffix = strlen(zSuffix);
+  return nPath>=nSuffix && memcmp(zPath + nPath - nSuffix, zSuffix, nSuffix)==0;
+}
+
+static int httpFormatAuthHeader(
+  HttpRemote *p,
+  int bIncludeHeaderName,
+  char **pzAuth
 ){
-  int nExpected = (int)strlen(zExpected);
-  return nName==nExpected
-      && sqlite3_strnicmp((const char*)zName, zExpected, nExpected)==0;
-}
-
-char *doltliteHttpFormatHostHeader(const char *zHost, int port, int useTls){
-  int isDefaultPort;
-  int needsBrackets;
-  if( !zHost ) return 0;
-  isDefaultPort = useTls ? (port == 443) : (port == 80);
-  needsBrackets = strchr(zHost, ':') != 0 && zHost[0] != '[';
-  if( isDefaultPort ){
-    return sqlite3_mprintf(needsBrackets ? "[%s]" : "%s", zHost);
-  }
-  return sqlite3_mprintf(needsBrackets ? "[%s]:%d" : "%s:%d", zHost, port);
-}
-
-#ifdef DOLTLITE_HAVE_AUTH
-#define httpConnOpen(H,P,T,M) doltliteConnOpenTimeout((H),(P),(T),(M))
-#define httpConnWriteAll(C,B,N) doltliteConnWriteAll((C),(B),(N))
-#define httpConnRead(C,B,N) doltliteConnRead((C),(B),(N))
-#define httpConnSetTimeout(C,M,I) doltliteConnSetIdleTimeout((C),(M),(I))
-#define httpConnTimeoutRemaining(C) doltliteConnTimeoutRemaining((C))
-#define httpConnClose(C) doltliteConnClose((C))
-#else
-struct HttpConn {
-  int fd;
-  i64 deadlineMs;
-  int timeoutMs;
-  int timedOut;
-};
-
-static int httpConnApplyDeadline(HttpConn *pConn){
-  i64 remaining = pConn->deadlineMs - doltliteMonotonicMs();
-  if( remaining<=0 ){ pConn->timedOut = 1; return 1; }
-  if( remaining>0x7fffffff ) remaining = 0x7fffffff;
-  return doltliteSocketSetTimeout(pConn->fd, (int)remaining);
-}
-
-static HttpConn *httpConnOpen(
-  const char *zHost,
-  int port,
-  int useTls,
-  int timeoutMs
-){
-  char zPort[16];
-  i64 deadlineMs = doltliteMonotonicMs() + timeoutMs;
-  int fd;
-  HttpConn *pConn;
-
-  if( useTls ) return 0;
-  sqlite3_snprintf(sizeof(zPort), zPort, "%d", port);
-  fd = doltliteTcpConnect(zHost, zPort, timeoutMs);
-  if( fd<0 ) return 0;
-#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
-  {
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-  }
-#endif
-
-  pConn = sqlite3_malloc(sizeof(HttpConn));
-  if( !pConn ){
-    doltliteCloseSocket(fd);
-    return 0;
-  }
-  memset(pConn, 0, sizeof(*pConn));
-  pConn->fd = fd;
-  pConn->deadlineMs = deadlineMs;
-  if( httpConnApplyDeadline(pConn)!=0 ){
-    doltliteCloseSocket(fd);
-    sqlite3_free(pConn);
-    return 0;
-  }
-  return pConn;
-}
-
-static int httpConnSetTimeout(HttpConn *pConn, int timeoutMs, int initialMs){
-  pConn->timeoutMs = timeoutMs;
-  pConn->timedOut = 0;
-  pConn->deadlineMs = initialMs>0 ? doltliteMonotonicMs() + initialMs : 0;
-  if( initialMs<=0 ) return doltliteSocketSetTimeout(pConn->fd, 0);
-  return httpConnApplyDeadline(pConn);
-}
-
-static int httpSocketInterrupted(void){
-#ifdef _WIN32
-  return WSAGetLastError()==WSAEINTR;
-#else
-  return errno==EINTR;
-#endif
-}
-
-static int httpConnWriteAll(HttpConn *pConn, const void *pBuf, int nBuf){
-  const char *z = (const char*)pBuf;
-  int nSent = 0;
-  int flags = 0;
-#ifdef MSG_NOSIGNAL
-  flags = MSG_NOSIGNAL;
-#endif
-  while( nSent<nBuf ){
-    int n;
-    if( httpConnApplyDeadline(pConn)!=0 ) return 1;
-    n = send(pConn->fd, z+nSent, nBuf-nSent, flags);
-    if( n<0 && httpSocketInterrupted() ) continue;
-    if( n<=0 ){
-      pConn->timedOut = n<0 && doltliteSocketTimedOut();
-      return 1;
+  *pzAuth = 0;
+  if( p->useTls && p->cred ){
+    char *jwt = 0;
+    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)!=0 || !jwt ){
+      sqlite3_free(jwt);
+      httpSetLastError(p, "failed to create bearer token");
+      return SQLITE_AUTH;
     }
-    if( pConn->timeoutMs ) pConn->deadlineMs = doltliteMonotonicMs() + pConn->timeoutMs;
-    nSent += n;
+    *pzAuth = sqlite3_mprintf(
+        bIncludeHeaderName ? "Authorization: Bearer %s\r\n" : "Bearer %s",
+        jwt);
+    sqlite3_free(jwt);
+    if( !*pzAuth ) return SQLITE_NOMEM;
   }
-  return 0;
-}
-
-static int httpConnRead(HttpConn *pConn, void *pBuf, int nBuf){
-  int n;
-  for(;;){
-    if( httpConnApplyDeadline(pConn)!=0 ) return -1;
-    n = recv(pConn->fd, (char*)pBuf, nBuf, 0);
-    if( n<0 && httpSocketInterrupted() ) continue;
-    if( n>0 && pConn->timeoutMs ) pConn->deadlineMs = doltliteMonotonicMs() + pConn->timeoutMs;
-    else if( n<0 ) pConn->timedOut = doltliteSocketTimedOut();
-    return n;
-  }
-}
-
-static int httpConnTimeoutRemaining(HttpConn *pConn){
-  i64 remaining = pConn->deadlineMs - doltliteMonotonicMs();
-  if( pConn->timedOut || remaining<=0 ) return 0;
-  return remaining>0x7fffffff ? 0x7fffffff : (int)remaining;
-}
-
-static void httpConnClose(HttpConn *pConn){
-  if( pConn ){
-    doltliteCloseSocket(pConn->fd);
-    sqlite3_free(pConn);
-  }
-}
-#endif
-
-typedef struct HttpResponseInfo HttpResponseInfo;
-struct HttpResponseInfo {
-  int status;
-  int bodyStart;
-  int contentLength;
-  int closeConnection;
-};
-
-static int httpHeaderValueHasToken(
-  const u8 *zValue,
-  int nValue,
-  const char *zToken
-){
-  int i = 0;
-  int nToken = (int)strlen(zToken);
-  while( i<nValue ){
-    int start;
-    int end;
-    while( i<nValue && (zValue[i]==' ' || zValue[i]=='\t' || zValue[i]==',') ){
-      i++;
-    }
-    start = i;
-    while( i<nValue && zValue[i]!=',' ) i++;
-    end = i;
-    while( end>start && (zValue[end-1]==' ' || zValue[end-1]=='\t') ) end--;
-    if( end-start==nToken
-     && sqlite3_strnicmp((const char*)zValue+start, zToken, nToken)==0 ){
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static int httpParseResponseHeaders(
-  const u8 *pRaw,
-  int nRaw,
-  HttpResponseInfo *pInfo
-){
-  int i = 0;
-  int seenContentLength = 0;
-  int seenTransferEncoding = 0;
-  int statusStart;
-  int statusEnd;
-  int versionEnd;
-  uint64_t value;
-
-  memset(pInfo, 0, sizeof(*pInfo));
-  pInfo->bodyStart = -1;
-  pInfo->contentLength = -1;
-
-  while( i<nRaw && pRaw[i]!=' ' && pRaw[i]!='\r' && pRaw[i]!='\n' ) i++;
-  if( i>=nRaw || pRaw[i]!=' ' ) return SQLITE_PROTOCOL;
-  versionEnd = i;
-  if( versionEnd!=8 || memcmp(pRaw, "HTTP/1.1", 8)!=0 ){
-    pInfo->closeConnection = 1;
-  }
-  statusStart = ++i;
-  while( i<nRaw && pRaw[i]!=' ' && pRaw[i]!='\r' && pRaw[i]!='\n' ) i++;
-  statusEnd = i;
-  if( statusEnd-statusStart!=3
-   || doltliteParseDecimal(
-        (const char*)pRaw+statusStart, (const char*)pRaw+statusEnd,
-        999, &value)!=DOLTLITE_DECIMAL_OK
-   || value<100 ){
-    return SQLITE_PROTOCOL;
-  }
-  pInfo->status = (int)value;
-
-  while( i+1<nRaw && !(pRaw[i]=='\r' && pRaw[i+1]=='\n') ) i++;
-  if( i+1>=nRaw ) return SQLITE_PROTOCOL;
-  i += 2;
-  while( i<nRaw ){
-    int lineStart = i;
-    int lineEnd;
-    int colon;
-    int valueStart;
-    int valueEnd;
-    int parseRc;
-
-    if( i+1<nRaw && pRaw[i]=='\r' && pRaw[i+1]=='\n' ){
-      pInfo->bodyStart = i + 2;
-      break;
-    }
-    while( i+1<nRaw && !(pRaw[i]=='\r' && pRaw[i+1]=='\n') ) i++;
-    if( i+1>=nRaw ) return SQLITE_PROTOCOL;
-    lineEnd = i;
-    i += 2;
-
-    colon = lineStart;
-    while( colon<lineEnd && pRaw[colon]!=':' ) colon++;
-    if( colon==lineStart || colon==lineEnd ) continue;
-
-    valueStart = colon + 1;
-    while( valueStart<lineEnd
-        && (pRaw[valueStart]==' ' || pRaw[valueStart]=='\t') ){
-      valueStart++;
-    }
-    valueEnd = lineEnd;
-    while( valueEnd>valueStart
-        && (pRaw[valueEnd-1]==' ' || pRaw[valueEnd-1]=='\t') ){
-      valueEnd--;
-    }
-
-    if( httpHeaderNameEquals(
-          pRaw+lineStart, colon-lineStart, "Content-Length") ){
-      if( seenContentLength ) return SQLITE_PROTOCOL;
-      seenContentLength = 1;
-      parseRc = doltliteParseDecimal(
-          (const char*)pRaw+valueStart, (const char*)pRaw+valueEnd,
-          (uint64_t)HTTP_RESP_MAX_BYTES, &value);
-      if( parseRc!=DOLTLITE_DECIMAL_OK ){
-        return parseRc==DOLTLITE_DECIMAL_RANGE
-             ? SQLITE_TOOBIG : SQLITE_PROTOCOL;
-      }
-      pInfo->contentLength = (int)value;
-    }else if( httpHeaderNameEquals(
-                 pRaw+lineStart, colon-lineStart, "Transfer-Encoding") ){
-      seenTransferEncoding = 1;
-    }else if( httpHeaderNameEquals(
-                 pRaw+lineStart, colon-lineStart, "Connection")
-           && httpHeaderValueHasToken(
-                pRaw+valueStart, valueEnd-valueStart, "close") ){
-      pInfo->closeConnection = 1;
-    }
-  }
-
-  if( pInfo->bodyStart<0 || seenTransferEncoding ) return SQLITE_PROTOCOL;
-  if( pInfo->contentLength<0
-   && ((pInfo->status>=100 && pInfo->status<200)
-       || pInfo->status==204 || pInfo->status==304) ){
-    pInfo->contentLength = 0;
-  }
-  return SQLITE_OK;
-}
-
-static int readHttpResponse(
-  HttpConn *conn,
-  u8 **ppOut,
-  int *pnOut,
-  int *pCloseConnection,
-  int *pTransportError
-){
-  i64 nAlloc = 4096;
-  i64 nUsed = 0;
-  i64 nTarget = -1;
-  i64 nMax = HTTP_HEADER_MAX_BYTES + HTTP_RESP_MAX_BYTES;
-  HttpResponseInfo info;
-  int headersParsed = 0;
-  int rc = SQLITE_OK;
-  u8 *pBuf = sqlite3_malloc64(nAlloc);
-
-  *ppOut = 0;
-  *pnOut = 0;
-  *pCloseConnection = 0;
-  *pTransportError = 0;
-  if( !pBuf ) return SQLITE_NOMEM;
-
-  for(;;){
-    int n;
-    int nRead;
-    if( nTarget>=0 && nUsed==nTarget ) break;
-    if( nUsed==nAlloc ){
-      u8 *pNew;
-      i64 nNew = nAlloc * 2;
-      if( nNew>nMax ) nNew = nMax;
-      if( nNew<=nAlloc ){
-        rc = SQLITE_TOOBIG;
-        break;
-      }
-      pNew = sqlite3_realloc64(pBuf, nNew);
-      if( !pNew ){
-        rc = SQLITE_NOMEM;
-        break;
-      }
-      pBuf = pNew;
-      nAlloc = nNew;
-    }
-    nRead = (int)(nAlloc - nUsed);
-    if( nTarget>=0 && nTarget-nUsed<nRead ) nRead = (int)(nTarget-nUsed);
-    n = httpConnRead(conn, pBuf+nUsed, nRead);
-    if( n<0 ){
-      *pTransportError = 1;
-      rc = SQLITE_IOERR;
-      break;
-    }
-    if( n==0 ){
-      *pCloseConnection = 1;
-      if( !headersParsed || (nTarget>=0 && nUsed!=nTarget) ){
-        *pTransportError = 1;
-        rc = SQLITE_PROTOCOL;
-      }
-      break;
-    }
-    nUsed += n;
-
-    if( !headersParsed ){
-      int i;
-      for(i=0; i+3<nUsed; i++){
-        if( pBuf[i]=='\r' && pBuf[i+1]=='\n'
-         && pBuf[i+2]=='\r' && pBuf[i+3]=='\n' ){
-          rc = httpParseResponseHeaders(pBuf, (int)nUsed, &info);
-          if( rc!=SQLITE_OK ) break;
-          headersParsed = 1;
-          *pCloseConnection = info.closeConnection;
-          if( info.contentLength>=0 ){
-            nTarget = (i64)info.bodyStart + info.contentLength;
-            if( nTarget>nMax ) rc = SQLITE_TOOBIG;
-            if( nUsed>nTarget ) rc = SQLITE_PROTOCOL;
-          }
-          break;
-        }
-      }
-      if( rc!=SQLITE_OK ) break;
-      if( !headersParsed && nUsed>=HTTP_HEADER_MAX_BYTES ){
-        rc = SQLITE_TOOBIG;
-        break;
-      }
-    }
-  }
-
-  if( rc==SQLITE_OK && !headersParsed ) rc = SQLITE_PROTOCOL;
-  if( rc==SQLITE_OK && info.contentLength<0 ) *pCloseConnection = 1;
-  if( rc==SQLITE_OK ){
-    u8 *pNew;
-    if( nUsed==nAlloc ){
-      pNew = sqlite3_realloc64(pBuf, nUsed+1);
-      if( !pNew ) rc = SQLITE_NOMEM;
-      else pBuf = pNew;
-    }
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_free(pBuf);
-    return rc;
-  }
-  pBuf[nUsed] = 0;
-  *ppOut = pBuf;
-  *pnOut = (int)nUsed;
-  return SQLITE_OK;
-}
-
-static int httpParseResponse(
-  const u8 *pRaw,
-  int nRaw,
-  int *pStatus,
-  u8 **ppResp,
-  int *pnResp
-){
-  HttpResponseInfo info;
-  int rc;
-  int nAvail;
-  int nCopy;
-
-  *pStatus = 0;
-  *ppResp = 0;
-  *pnResp = 0;
-
-  rc = httpParseResponseHeaders(pRaw, nRaw, &info);
-  if( rc!=SQLITE_OK ) return rc;
-  nAvail = nRaw - info.bodyStart;
-  nCopy = info.contentLength>=0 ? info.contentLength : nAvail;
-  if( info.contentLength>=0 && info.contentLength!=nAvail ){
-    return SQLITE_PROTOCOL;
-  }
-  *pStatus = info.status;
-  if( nCopy>0 ){
-    *ppResp = sqlite3_malloc(nCopy);
-    if( !*ppResp ) return SQLITE_NOMEM;
-    memcpy(*ppResp, pRaw + info.bodyStart, nCopy);
-    *pnResp = nCopy;
-  }
-
   return SQLITE_OK;
 }
 
@@ -875,6 +418,7 @@ static int httpRequest(
   *ppResp = 0;
   *pnResp = 0;
   httpClearLastError(p);
+  if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
   status = httpPrepareAuth(p, zMethod, zPath);
   if( status!=SQLITE_OK ) return status;
 
@@ -887,16 +431,11 @@ static int httpRequest(
   sqlite3_free(zHost);
   if( !zUrl ) return SQLITE_NOMEM;
 
-#ifdef DOLTLITE_HAVE_AUTH
-  if( p->useTls && p->cred ){
-    char *jwt = 0;
-    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)==0 && jwt ){
-      zAuth = sqlite3_mprintf("Bearer %s", jwt);
-    }
-    if( jwt ) sqlite3_free(jwt);
-    if( !zAuth ){ sqlite3_free(zUrl); return SQLITE_NOMEM; }
+  status = httpFormatAuthHeader(p, 0, &zAuth);
+  if( status!=SQLITE_OK ){
+    sqlite3_free(zUrl);
+    return status;
   }
-#endif
 
   status = doltliteWasmHttpSend(zUrl, zMethod, zAuth, pBody, (int)nBody,
                                 p->timeoutMs);
@@ -924,7 +463,7 @@ static int httpRequest(
 
 #else
 static void httpDisconnect(HttpRemote *p){
-  httpConnClose(p->pConn);
+  doltliteConnClose(p->pConn);
   p->pConn = 0;
 }
 
@@ -937,10 +476,14 @@ static int httpTimeout(HttpRemote *p, const char *phase){
 }
 
 static int httpConnectionLost(HttpRemote *p, int *pTransportError, const char *phase){
-  int remaining = p->pConn ? httpConnTimeoutRemaining(p->pConn) : 0;
+  int remaining = p->pConn ? doltliteConnTimeoutRemaining(p->pConn) : 0;
   *pTransportError = remaining>0;
   p->retryDeadlineMs = doltliteMonotonicMs() + remaining;
   httpDisconnect(p);
+  if( httpRequestInterrupted(p) ){
+    *pTransportError = 0;
+    return SQLITE_INTERRUPT;
+  }
   if( !remaining ) return httpTimeout(p, phase);
   httpSetLastError(p, "connection to remote lost");
   return SQLITE_ERROR;
@@ -953,12 +496,19 @@ static int httpRetryTimeout(HttpRemote *p, i64 deadlineMs){
 }
 
 static int httpRequestMayRetry(const char *zMethod, const char *zPath){
-  int nPath = (int)strlen(zPath);
   if( sqlite3_stricmp(zMethod, "GET")==0 ) return 1;
+  if( sqlite3_stricmp(zMethod, "PUT")==0 ){
+    return httpPathEndsWith(zPath, "/refs-if");
+  }
   if( sqlite3_stricmp(zMethod, "POST")!=0 ) return 0;
-  return (nPath>=11 && strcmp(zPath+nPath-11, "/get-chunks")==0)
-      || (nPath>=11 && strcmp(zPath+nPath-11, "/has-chunks")==0)
-      || (nPath>=7 && strcmp(zPath+nPath-7, "/chunks")==0);
+  return httpPathEndsWith(zPath, "/get-chunks")
+      || httpPathEndsWith(zPath, "/has-chunks")
+      || httpPathEndsWith(zPath, "/chunks")
+      || httpPathEndsWith(zPath, "/commit");
+}
+
+static int httpConnReadAdapter(void *pCtx, void *pBuf, int nBuf){
+  return doltliteConnRead((DoltliteConn*)pCtx, pBuf, nBuf);
 }
 
 static int httpRequestOnce(
@@ -969,14 +519,15 @@ static int httpRequestOnce(
   int *pStatus,
   u8 **ppResp, int *pnResp,
   i64 retryDeadlineMs,
-  int *pTransportError
+  int *pTransportError,
+  int *pReusedConn,
+  int *pReceivedBytes
 ){
   char *zAuth = 0;
-  char *zHost = 0;
   char *zHdr;
-  u8 *pRaw = 0;
-  int nRaw = 0;
   int closeConnection = 0;
+  int reusedConn = 0;
+  int receivedBytes = 0;
   i64 connectStart;
   int timeoutMs = httpRetryTimeout(p, retryDeadlineMs);
   int rc = SQLITE_ERROR;
@@ -985,72 +536,51 @@ static int httpRequestOnce(
   *ppResp = 0;
   *pnResp = 0;
   *pTransportError = 0;
+  if( pReusedConn ) *pReusedConn = 0;
+  if( pReceivedBytes ) *pReceivedBytes = 0;
+  if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
   if( !timeoutMs ){
     httpDisconnect(p);
     return httpTimeout(p, "request");
   }
 
-  if( !p->pConn ){
+  if( p->pConn && doltliteConnIsStale(p->pConn) ){
+    httpDisconnect(p);
+  }
+  if( p->pConn ){
+    reusedConn = 1;
+  }else{
     connectStart = doltliteMonotonicMs();
-    p->pConn = httpConnOpen(p->zHost, p->port, p->useTls, timeoutMs);
+    p->pConn = doltliteConnOpenTimeout(
+        p->zHost, p->port, p->useTls, timeoutMs,
+        p->base.db ? httpRequestInterrupted : 0, p);
     if( !p->pConn ){
+      if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
       httpSetLastError(p, doltliteMonotonicMs()-connectStart>=timeoutMs
           ? "connection to remote timed out" : "could not connect to remote");
       return SQLITE_ERROR;
     }
   }
+  if( pReusedConn ) *pReusedConn = reusedConn;
   timeoutMs = httpRetryTimeout(p, retryDeadlineMs);
   if( !timeoutMs ){
     httpDisconnect(p);
     return httpTimeout(p, "request");
   }
-  if( httpConnSetTimeout(p->pConn, retryDeadlineMs ? 0 : p->timeoutMs, timeoutMs)!=0 ){
+  if( doltliteConnSetIdleTimeout(p->pConn, retryDeadlineMs ? 0 : p->timeoutMs, timeoutMs)!=0 ){
     return httpConnectionLost(p, pTransportError, "request");
   }
 
-#ifdef DOLTLITE_HAVE_AUTH
-  if( p->useTls && p->cred ){
-    char *jwt = 0;
-    if( doltliteCredsBearerToken(p->cred, p->zAudience, &jwt)==0 && jwt ){
-      zAuth = sqlite3_mprintf("Authorization: Bearer %s\r\n", jwt);
-    }
-    if( jwt ) sqlite3_free(jwt);
-    if( !zAuth ) return SQLITE_NOMEM;
-  }
-#endif
+  rc = httpFormatAuthHeader(p, 1, &zAuth);
+  if( rc!=SQLITE_OK ) return rc;
 
-  zHost = doltliteHttpFormatHostHeader(p->zHost, p->port, p->useTls);
-  if( !zHost ){
-    sqlite3_free(zAuth);
-    return SQLITE_NOMEM;
-  }
-
-  if( pBody && nBody > 0 ){
-    zHdr = sqlite3_mprintf(
-      "%s %s HTTP/1.1\r\n"
-      "Host: %s\r\n"
-      "%s"
-      "Content-Length: %lld\r\n"
-      "Content-Type: application/octet-stream\r\n"
-      "Connection: keep-alive\r\n"
-      "\r\n",
-      zMethod, zPath, zHost, zAuth ? zAuth : "", nBody);
-  }else{
-    zHdr = sqlite3_mprintf(
-      "%s %s HTTP/1.1\r\n"
-      "Host: %s\r\n"
-      "%s"
-      "%s"
-      "Connection: keep-alive\r\n"
-      "\r\n",
-      zMethod, zPath, zHost, zAuth ? zAuth : "",
-      sqlite3_stricmp(zMethod, "GET")==0 ? "" : "Content-Length: 0\r\n");
-  }
-  sqlite3_free(zHost);
+  zHdr = doltliteHttpFormatRequestHeaders(
+      zMethod, zPath, p->zHost, p->port, p->useTls, zAuth,
+      (pBody && nBody > 0) ? nBody : 0);
   sqlite3_free(zAuth);
   if( !zHdr ) return SQLITE_NOMEM;
 
-  rc = httpConnWriteAll(p->pConn, zHdr, (int)strlen(zHdr))
+  rc = doltliteConnWriteAll(p->pConn, zHdr, (int)strlen(zHdr))
      ? SQLITE_IOERR : SQLITE_OK;
   sqlite3_free(zHdr);
   if( rc != SQLITE_OK ){
@@ -1061,7 +591,7 @@ static int httpRequestOnce(
     while( off<nBody ){
       i64 nRemain = nBody - off;
       int nWrite = nRemain>0x7fffffff ? 0x7fffffff : (int)nRemain;
-      if( httpConnWriteAll(p->pConn, pBody+off, nWrite) ){
+      if( doltliteConnWriteAll(p->pConn, pBody+off, nWrite) ){
         return httpConnectionLost(p, pTransportError, "upload");
       }
       off += nWrite;
@@ -1074,12 +604,14 @@ static int httpRequestOnce(
       httpDisconnect(p);
       return httpTimeout(p, "request");
     }
-    if( httpConnSetTimeout(p->pConn, p->timeoutMs, timeoutMs)!=0 ){
+    if( doltliteConnSetIdleTimeout(p->pConn, p->timeoutMs, timeoutMs)!=0 ){
       return httpConnectionLost(p, pTransportError, "response");
     }
   }
-  rc = readHttpResponse(p->pConn, &pRaw, &nRaw, &closeConnection,
-                        pTransportError);
+  rc = doltliteHttpReadResponse(httpConnReadAdapter, p->pConn, pStatus, ppResp,
+                                pnResp, &closeConnection, pTransportError,
+                                &receivedBytes);
+  if( pReceivedBytes ) *pReceivedBytes = receivedBytes;
   if( rc != SQLITE_OK ){
     if( *pTransportError && (rc==SQLITE_IOERR || rc==SQLITE_PROTOCOL) ){
       return httpConnectionLost(p, pTransportError, "response");
@@ -1088,10 +620,7 @@ static int httpRequestOnce(
     return rc;
   }
   if( closeConnection ) httpDisconnect(p);
-  rc = httpParseResponse(pRaw, nRaw, pStatus, ppResp, pnResp);
-  sqlite3_free(pRaw);
-  if( rc!=SQLITE_OK ) httpDisconnect(p);
-  return rc;
+  return SQLITE_OK;
 }
 
 static int httpRequest(
@@ -1103,83 +632,108 @@ static int httpRequest(
   u8 **ppResp, int *pnResp
 ){
   int transportError = 0;
+  int reusedConn = 0;
+  int receivedBytes = 0;
   int rc;
 
   httpClearLastError(p);
   *pStatus = 0;
   *ppResp = 0;
   *pnResp = 0;
+  if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
   rc = httpPrepareAuth(p, zMethod, zPath);
   if( rc!=SQLITE_OK ) return rc;
   rc = httpRequestOnce(p, zMethod, zPath, pBody, nBody,
                        pStatus, ppResp, pnResp, 0,
-                       &transportError);
+                       &transportError, &reusedConn, &receivedBytes);
   if( rc!=SQLITE_OK && transportError
-   && httpRequestMayRetry(zMethod, zPath) ){
-    int nPath = (int)strlen(zPath);
+   && (httpRequestMayRetry(zMethod, zPath) || (reusedConn && !receivedBytes)) ){
     i64 deadline = sqlite3_stricmp(zMethod, "POST")==0
-        && nPath>=7 && strcmp(zPath+nPath-7, "/chunks")==0 ? 0 : p->retryDeadlineMs;
+        && httpPathEndsWith(zPath, "/chunks") ? 0 : p->retryDeadlineMs;
     httpClearLastError(p);
     rc = httpRequestOnce(p, zMethod, zPath, pBody, nBody,
                          pStatus, ppResp, pnResp, deadline,
-                         &transportError);
+                         &transportError, 0, 0);
   }
   return rc;
 }
 #endif /* __EMSCRIPTEN__ */
 
 static int uploadBufAppend(HttpRemote *p, const u8 *pData, int nData){
-  if( p->nUploadBuf + nData > p->nUploadBufAlloc ){
-    i64 nNew = p->nUploadBufAlloc ? p->nUploadBufAlloc * 2 : 4096;
-    u8 *pNew;
-    while( nNew < p->nUploadBuf + nData ) nNew *= 2;
-    pNew = sqlite3_realloc64(p->pUploadBuf, nNew);
-    if( !pNew ) return SQLITE_NOMEM;
-    p->pUploadBuf = pNew;
-    p->nUploadBufAlloc = nNew;
-  }
-  memcpy(p->pUploadBuf + p->nUploadBuf, pData, nData);
+  int rc;
+  if( nData<=0 ) return SQLITE_OK;
+  if( (i64)nData > (i64)0x7fffffff - p->nUploadBuf ) return SQLITE_TOOBIG;
+  rc = doltliteHttpBufReserve(&p->pUploadBuf, &p->nUploadBufAlloc,
+                              p->nUploadBuf + nData, (i64)0x7fffffff);
+  if( rc!=SQLITE_OK ) return rc;
+  memcpy(p->pUploadBuf + p->nUploadBuf, pData, (size_t)nData);
   p->nUploadBuf += nData;
   return SQLITE_OK;
 }
 
 static char *buildPath(HttpRemote *p, const char *zSuffix){
-  int nBase = (int)strlen(p->zBasePath);
-  int nSuffix = (int)strlen(zSuffix);
-  char *z = sqlite3_malloc(nBase + nSuffix + 1);
-  if( z ){
-    memcpy(z, p->zBasePath, nBase);
-    memcpy(z + nBase, zSuffix, nSuffix + 1);
+  return sqlite3_mprintf("%s%s", p->zBasePath, zSuffix);
+}
+
+#define HTTP_REQ_RETRY_BUSY  0x01
+#define HTTP_REQ_ALLOW_204   0x02
+#define HTTP_REQ_PUBLISH     0x04
+
+static int httpRequestChecked(
+  HttpRemote *p,
+  const char *zMethod,
+  const char *zSuffix,
+  const u8 *pBody,
+  int nBody,
+  int flags,
+  u8 **ppResp,
+  int *pnResp
+){
+  char *zPath = buildPath(p, zSuffix);
+  u8 *pResp = 0;
+  int nResp = 0;
+  int nBusy = 0;
+  int rc;
+
+  if( ppResp ) *ppResp = 0;
+  if( pnResp ) *pnResp = 0;
+  if( !zPath ) return SQLITE_NOMEM;
+
+  do {
+    int status = 0;
+    sqlite3_free(pResp);
+    pResp = 0;
+    nResp = 0;
+    if( (flags & HTTP_REQ_PUBLISH) && httpRequestInterrupted(p) ){
+      rc = SQLITE_INTERRUPT;
+      break;
+    }
+    /* A lost reply cannot tell us whether the server published the refs. */
+    if( flags & HTTP_REQ_PUBLISH ) doltliteRemoteInstalled(&p->base);
+    rc = httpRequest(p, zMethod, zPath, pBody, nBody, &status, &pResp, &nResp);
+    if( rc==SQLITE_OK
+     && status!=200
+     && !((flags & HTTP_REQ_ALLOW_204) && status==204) ){
+      rc = httpMapError(p, status, pResp, nResp);
+    }
+  }while( (flags & HTTP_REQ_RETRY_BUSY)
+       && rc==SQLITE_BUSY && doltliteRemoteDefaultBusyRetry(nBusy++) );
+
+  sqlite3_free(zPath);
+  if( rc==SQLITE_OK && ppResp && pnResp ){
+    *ppResp = pResp;
+    *pnResp = nResp;
+  }else{
+    sqlite3_free(pResp);
   }
-  return z;
+  return rc;
 }
 
 static int httpFlushUploadBatch(HttpRemote *p){
-  char *zPath;
-  int status = 0;
-  u8 *pResp = 0;
-  int nResp = 0;
   int rc;
-
   if( p->nUploadBuf==0 ) return SQLITE_OK;
-  zPath = buildPath(p, "/chunks");
-  if( !zPath ) return SQLITE_NOMEM;
-  {
-    int nBusy = 0;
-    do {
-      sqlite3_free(pResp);
-      pResp = 0;
-      nResp = 0;
-      status = 0;
-      rc = httpRequest(p, "POST", zPath, p->pUploadBuf, p->nUploadBuf,
-                       &status, &pResp, &nResp);
-      if( rc==SQLITE_OK && status!=200 && status!=204 ){
-        rc = httpMapError(p, status, pResp, nResp);
-      }
-    }while( rc==SQLITE_BUSY && httpBusyRetry(nBusy++) );
-  }
-  sqlite3_free(zPath);
-  sqlite3_free(pResp);
+  rc = httpRequestChecked(p, "POST", "/chunks", p->pUploadBuf, p->nUploadBuf,
+                          HTTP_REQ_RETRY_BUSY | HTTP_REQ_ALLOW_204, 0, 0);
   if( rc==SQLITE_OK ) p->nUploadBuf = 0;
   return rc;
 }
@@ -1187,10 +741,8 @@ static int httpFlushUploadBatch(HttpRemote *p){
 static int httpHasChunks(DoltliteRemote *pRemote, const ProllyHash *aHash,
                          int nHash, u8 *aResult){
   HttpRemote *p = (HttpRemote*)pRemote;
-  char *zPath;
   u8 *pReqBody;
   int nReqBody;
-  int status = 0;
   u8 *pResp = 0;
   int nResp = 0;
   int rc;
@@ -1202,26 +754,10 @@ static int httpHasChunks(DoltliteRemote *pRemote, const ProllyHash *aHash,
   if( !pReqBody ) return SQLITE_NOMEM;
   memcpy(pReqBody, aHash, nReqBody);
 
-  zPath = buildPath(p, "/has-chunks");
-  if( !zPath ){
-    sqlite3_free(pReqBody);
-    return SQLITE_NOMEM;
-  }
-
-  rc = httpRequest(p, "POST", zPath,
-                   pReqBody, nReqBody, &status, &pResp, &nResp);
+  rc = httpRequestChecked(p, "POST", "/has-chunks",
+                          pReqBody, nReqBody, 0, &pResp, &nResp);
   sqlite3_free(pReqBody);
-  sqlite3_free(zPath);
-
-  if( rc != SQLITE_OK ){
-    sqlite3_free(pResp);
-    return rc;
-  }
-  if( status != 200 ){
-    rc = httpMapError(p, status, pResp, nResp);
-    sqlite3_free(pResp);
-    return rc;
-  }
+  if( rc != SQLITE_OK ) return rc;
 
   if( nResp!=nHash ){
     sqlite3_free(pResp);
@@ -1246,37 +782,10 @@ static int httpGetChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
   HttpRemote *p = (HttpRemote*)pRemote;
   char zHex[PROLLY_HASH_SIZE*2+1];
   char zSuffix[PROLLY_HASH_SIZE*2+10];
-  char *zPath;
-  int status = 0;
-  u8 *pResp = 0;
-  int nResp = 0;
-  int rc;
-
-  *ppData = 0;
-  *pnData = 0;
 
   doltliteHashToHex(pHash, zHex);
   snprintf(zSuffix, sizeof(zSuffix), "/chunk/%s", zHex);
-  zPath = buildPath(p, zSuffix);
-  if( !zPath ) return SQLITE_NOMEM;
-
-  rc = httpRequest(p, "GET", zPath,
-                   0, 0, &status, &pResp, &nResp);
-  sqlite3_free(zPath);
-
-  if( rc != SQLITE_OK ){
-    sqlite3_free(pResp);
-    return rc;
-  }
-  if( status != 200 ){
-    rc = httpMapError(p, status, pResp, nResp);
-    sqlite3_free(pResp);
-    return rc;
-  }
-
-  *ppData = pResp;
-  *pnData = nResp;
-  return SQLITE_OK;
+  return httpRequestChecked(p, "GET", zSuffix, 0, 0, 0, ppData, pnData);
 }
 
 static int httpPutChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
@@ -1315,68 +824,14 @@ put_error:
   return rc;
 }
 
-static int httpParseChunkBatch(
-  const u8 *pResp,
-  int nResp,
-  int nHash,
-  u8 **apData,
-  int *anData
-){
-  i64 poff = 0;
-  int rc = SQLITE_OK;
-  int i;
-
-  for(i=0; i<nHash; i++){ apData[i] = 0; anData[i] = 0; }
-  for(i=0; i<nHash; i++){
-    u32 len;
-    if( poff + 4 > nResp ){ rc = SQLITE_ERROR; break; }
-    len = ((u32)pResp[poff] << 24) | ((u32)pResp[poff+1] << 16)
-        | ((u32)pResp[poff+2] << 8) | (u32)pResp[poff+3];
-    poff += 4;
-    if( len == 0xFFFFFFFFu ) continue;
-    if( poff + (i64)len > nResp ){ rc = SQLITE_ERROR; break; }
-    apData[i] = sqlite3_malloc(len ? (int)len : 1);
-    if( !apData[i] ){ rc = SQLITE_NOMEM; break; }
-    memcpy(apData[i], pResp + poff, len);
-    anData[i] = (int)len;
-    poff += len;
-  }
-  return rc;
-}
-
-int doltliteHttpParseResponseForTest(
-  const u8 *pRaw,
-  int nRaw,
-  int nHash
-){
-  u8 *apData[64];
-  int anData[64];
-  u8 *pResp = 0;
-  int nResp = 0;
-  int status = 0;
-  int rc;
-  int i;
-
-  if( nHash<0 || nHash>64 ) return SQLITE_MISUSE;
-  rc = httpParseResponse(pRaw, nRaw, &status, &pResp, &nResp);
-  if( rc==SQLITE_OK && status==200 ){
-    rc = httpParseChunkBatch(pResp, nResp, nHash, apData, anData);
-    for(i=0; i<nHash; i++) sqlite3_free(apData[i]);
-  }
-  sqlite3_free(pResp);
-  return rc;
-}
-
 /* POST hashes to /get-chunks; reply is per-hash [u32be len][bytes],
 ** 0xFFFFFFFF if absent. */
 static int httpGetChunks(DoltliteRemote *pRemote, const ProllyHash *aHash,
                          int nHash, u8 **apData, int *anData){
   HttpRemote *p = (HttpRemote*)pRemote;
-  char *zPath;
   u8 *pReq = 0;
   u8 *pResp = 0;
   int nResp = 0;
-  int status = 0;
   int rc;
   int i;
 
@@ -1389,66 +844,34 @@ static int httpGetChunks(DoltliteRemote *pRemote, const ProllyHash *aHash,
     memcpy(pReq + (i * PROLLY_HASH_SIZE), aHash[i].data, PROLLY_HASH_SIZE);
   }
 
-  zPath = buildPath(p, "/get-chunks");
-  if( !zPath ){ sqlite3_free(pReq); return SQLITE_NOMEM; }
-
-  rc = httpRequest(p, "POST", zPath, pReq, nHash * PROLLY_HASH_SIZE,
-                   &status, &pResp, &nResp);
-  sqlite3_free(zPath);
+  rc = httpRequestChecked(p, "POST", "/get-chunks",
+                          pReq, nHash * PROLLY_HASH_SIZE, 0, &pResp, &nResp);
   sqlite3_free(pReq);
-  if( rc != SQLITE_OK ){ sqlite3_free(pResp); return rc; }
-  if( status != 200 ){
-    rc = httpMapError(p, status, pResp, nResp);
-    sqlite3_free(pResp);
-    return rc;
-  }
-  rc = httpParseChunkBatch(pResp, nResp, nHash, apData, anData);
+  if( rc != SQLITE_OK ) return rc;
+  rc = doltliteHttpParseChunkBatch(pResp, nResp, nHash, apData, anData);
   sqlite3_free(pResp);
   return rc;   /* caller frees apData[i] set before an error */
 }
 
 static int httpGetRefs(DoltliteRemote *pRemote, u8 **ppData, int *pnData){
-  HttpRemote *p = (HttpRemote*)pRemote;
-  char *zPath;
-  int status = 0;
-  u8 *pResp = 0;
-  int nResp = 0;
-  int rc;
+  return httpRequestChecked((HttpRemote*)pRemote, "GET", "/refs",
+                            0, 0, 0, ppData, pnData);
+}
 
-  *ppData = 0;
-  *pnData = 0;
-
-  zPath = buildPath(p, "/refs");
-  if( !zPath ) return SQLITE_NOMEM;
-
-  rc = httpRequest(p, "GET", zPath,
-                   0, 0, &status, &pResp, &nResp);
-  sqlite3_free(zPath);
-
-  if( rc != SQLITE_OK ){
-    sqlite3_free(pResp);
-    return rc;
-  }
-  if( status != 200 ){
-    rc = httpMapError(p, status, pResp, nResp);
-    sqlite3_free(pResp);
-    return rc;
-  }
-
-  *ppData = pResp;
-  *pnData = nResp;
-  return SQLITE_OK;
+static void httpClearPendingRefs(HttpRemote *p){
+  sqlite3_free(p->pPendingRefs);
+  p->pPendingRefs = 0;
+  p->nPendingRefs = 0;
+  p->hasExpectedRefsHash = 0;
+  sqlite3_free(p->zPushBranch);
+  p->zPushBranch = 0;
 }
 
 static int httpSetRefs(DoltliteRemote *pRemote, const char *zBranch,
                        int bForce, const u8 *pData, int nData){
   HttpRemote *p = (HttpRemote*)pRemote;
 
-  sqlite3_free(p->pPendingRefs);
-  p->pPendingRefs = 0;
-  p->nPendingRefs = 0;
-  p->hasExpectedRefsHash = 0;
-  sqlite3_free(p->zPushBranch);
+  httpClearPendingRefs(p);
   p->zPushBranch = zBranch ? sqlite3_mprintf("%s", zBranch) : 0;
   if( zBranch && !p->zPushBranch ) return SQLITE_NOMEM;
   p->bPushForce = bForce;
@@ -1482,19 +905,16 @@ static int httpSetRefsIf(
   return SQLITE_OK;
 }
 
-static int httpSendPendingRefs(HttpRemote *p){
+static int httpSendPendingRefs(HttpRemote *p, int bPublish){
   size_t nBranchLen;
   int nBranch;
   int nHashPart;
   i64 nReq64;
   int nReq;
-  int status = 0;
-  int nResp = 0;
   int off = 0;
+  int flags;
   int rc;
   u8 *pReq;
-  u8 *pResp = 0;
-  char *zPath;
 
   if( !p->pPendingRefs || p->nPendingRefs<=0 ) return SQLITE_OK;
   nBranchLen = p->zPushBranch ? strlen(p->zPushBranch) : 0;
@@ -1504,13 +924,8 @@ static int httpSendPendingRefs(HttpRemote *p){
   nReq64 = 2 + (i64)nBranch + 1 + nHashPart + (i64)p->nPendingRefs;
   if( nReq64 > 0x7fffffff ) return SQLITE_TOOBIG;
   nReq = (int)nReq64;
-  zPath = buildPath(p, p->hasExpectedRefsHash ? "/refs-if" : "/refs");
-  if( !zPath ) return SQLITE_NOMEM;
   pReq = sqlite3_malloc(nReq);
-  if( !pReq ){
-    sqlite3_free(zPath);
-    return SQLITE_NOMEM;
-  }
+  if( !pReq ) return SQLITE_NOMEM;
   pReq[off++] = (u8)(nBranch & 0xff);
   pReq[off++] = (u8)((nBranch >> 8) & 0xff);
   if( nBranch>0 ){
@@ -1523,22 +938,12 @@ static int httpSendPendingRefs(HttpRemote *p){
     off += PROLLY_HASH_SIZE;
   }
   memcpy(pReq+off, p->pPendingRefs, p->nPendingRefs);
-  {
-    int nBusy = 0;
-    do {
-      sqlite3_free(pResp);
-      pResp = 0;
-      nResp = 0;
-      status = 0;
-      rc = httpRequest(p, "PUT", zPath, pReq, nReq, &status, &pResp, &nResp);
-      if( rc==SQLITE_OK && status!=200 && status!=204 ){
-        rc = httpMapError(p, status, pResp, nResp);
-      }
-    }while( rc==SQLITE_BUSY && httpBusyRetry(nBusy++) );
-  }
+  flags = HTTP_REQ_RETRY_BUSY | HTTP_REQ_ALLOW_204
+        | (bPublish ? HTTP_REQ_PUBLISH : 0);
+  rc = httpRequestChecked(p, "PUT",
+                          p->hasExpectedRefsHash ? "/refs-if" : "/refs",
+                          pReq, nReq, flags, 0, 0);
   sqlite3_free(pReq);
-  sqlite3_free(zPath);
-  sqlite3_free(pResp);
   return rc;
 }
 
@@ -1553,61 +958,30 @@ static int httpCheckRefsIf(
   HttpRemote *p = (HttpRemote*)pRemote;
   int rc = httpSetRefsIf(pRemote, pExpectedRefsHash, zBranch, bForce,
                          pData, nData);
-  if( rc==SQLITE_OK ) rc = httpSendPendingRefs(p);
-  sqlite3_free(p->pPendingRefs);
-  p->pPendingRefs = 0;
-  p->nPendingRefs = 0;
-  p->hasExpectedRefsHash = 0;
-  sqlite3_free(p->zPushBranch);
-  p->zPushBranch = 0;
+  if( rc==SQLITE_OK ) rc = httpSendPendingRefs(p, 0);
+  httpClearPendingRefs(p);
   return rc;
 }
 
 static int httpCommit(DoltliteRemote *pRemote){
   HttpRemote *p = (HttpRemote*)pRemote;
-  int status = 0;
-  u8 *pResp = 0;
-  int nResp = 0;
   int rc;
-  char *zPath;
 
   rc = httpFlushUploadBatch(p);
   if( rc!=SQLITE_OK ) return rc;
 
-  rc = httpSendPendingRefs(p);
+  rc = httpSendPendingRefs(p, 1);
   if( rc!=SQLITE_OK ) return rc;
 
-  {
-    pResp = 0; nResp = 0; status = 0;
-    zPath = buildPath(p, "/commit");
-    if( !zPath ) return SQLITE_NOMEM;
-
-    rc = httpRequest(p, "POST", zPath,
-                     0, 0, &status, &pResp, &nResp);
-    sqlite3_free(zPath);
-    if( rc != SQLITE_OK ){
-      sqlite3_free(pResp);
-      return rc;
-    }
-    if( status != 200 && status != 204 ){
-      rc = httpMapError(p, status, pResp, nResp);
-      sqlite3_free(pResp);
-      return rc;
-    }
-    sqlite3_free(pResp);
-  }
+  rc = httpRequestChecked(p, "POST", "/commit", 0, 0,
+                          HTTP_REQ_RETRY_BUSY | HTTP_REQ_ALLOW_204, 0, 0);
+  if( rc!=SQLITE_OK ) return rc;
 
   sqlite3_free(p->pUploadBuf);
   p->pUploadBuf = 0;
   p->nUploadBuf = 0;
   p->nUploadBufAlloc = 0;
-  p->hasExpectedRefsHash = 0;
-
-  sqlite3_free(p->pPendingRefs);
-  p->pPendingRefs = 0;
-  p->nPendingRefs = 0;
-  sqlite3_free(p->zPushBranch);
-  p->zPushBranch = 0;
+  httpClearPendingRefs(p);
 
   return SQLITE_OK;
 }
@@ -1622,28 +996,23 @@ static void httpClose(DoltliteRemote *pRemote){
 #if !defined(__EMSCRIPTEN__)
   httpDisconnect(p);
 #endif
-#ifdef DOLTLITE_HAVE_AUTH
   doltliteCredsFree(p->cred);
   sqlite3_free(p->zAudience);
-#endif
   sqlite3_free(p->zHost);
   sqlite3_free(p->zBasePath);
   sqlite3_free(p->pUploadBuf);
-  sqlite3_free(p->pPendingRefs);
-  sqlite3_free(p->zPushBranch);
+  httpClearPendingRefs(p);
   httpClearLastError(p);
   sqlite3_free(p);
 }
 
 static int httpPrepareAuth(HttpRemote *p, const char *method, const char *path){
-#ifdef DOLTLITE_HAVE_AUTH
   const char *selected = 0;
   const char *aud;
   char *zHost, *url, *error = 0;
-  int nPath = (int)strlen(path);
   int readOnly = strcmp(method, "GET")==0
-      || (nPath>=11 && strcmp(path+nPath-11, "/get-chunks")==0)
-      || (nPath>=11 && strcmp(path+nPath-11, "/has-chunks")==0);
+      || httpPathEndsWith(path, "/get-chunks")
+      || httpPathEndsWith(path, "/has-chunks");
   if( !p->useTls ) return SQLITE_OK;
   if( !p->authResolved ){
     if( p->db ) selected = sqlite3_get_clientdata(p->db, DOLTLITE_CREDS_SESSION);
@@ -1671,6 +1040,12 @@ static int httpPrepareAuth(HttpRemote *p, const char *method, const char *path){
         p->zAudience = sqlite3_mprintf("doltremoteapi.%s", p->zHost+18);
       }else p->zAudience = sqlite3_mprintf("%s", p->zHost);
       if( !p->zAudience ) return SQLITE_NOMEM;
+      if( !doltliteJwtAudienceValid(p->zAudience) ){
+        sqlite3_free(p->zAudience);
+        p->zAudience = 0;
+        httpSetLastError(p, "invalid JWT audience");
+        return SQLITE_AUTH;
+      }
     }
     p->authResolved = 1;
   }
@@ -1678,128 +1053,76 @@ static int httpPrepareAuth(HttpRemote *p, const char *method, const char *path){
     httpSetLastError(p, "no credential selected; use dolt_creds_use() or explicitly select 'anonymous'");
     return SQLITE_AUTH;
   }
-#else
-  (void)p; (void)method; (void)path;
-#endif
   return SQLITE_OK;
 }
 
 void doltliteHttpRemoteSetConnection(DoltliteRemote *remote, sqlite3 *db){
-#ifdef DOLTLITE_HAVE_AUTH
   if( remote && remote->xClose==httpClose ){
     HttpRemote *p = (HttpRemote*)remote;
     p->db = db;
     p->authResolved = 0;
   }
-#else
-  (void)remote; (void)db;
-#endif
 }
 
-static int httpValidUrlComponent(const char *z, int n){
-  int i;
-  for(i=0; i<n; i++){
-    unsigned char c = (unsigned char)z[i];
-    if( c <= 0x20 || c == 0x7f || c == '?' || c == '#' ||
-        c == '"' || c == '\\' ){
-      return 0;
-    }
+int doltliteHttpRemotePrepareAuthForTest(
+  DoltliteRemote *pRemote,
+  char **ppHost,
+  char **ppAudience
+){
+  HttpRemote *p = (HttpRemote*)pRemote;
+  char *zHostCopy = 0;
+  char *zAudCopy = 0;
+  int rc;
+  if( ppHost ) *ppHost = 0;
+  if( ppAudience ) *ppAudience = 0;
+  if( !p || p->base.xClose!=httpClose ) return SQLITE_MISUSE;
+  rc = httpPrepareAuth(p, "GET", "/refs");
+  if( rc!=SQLITE_OK ) return rc;
+  if( ppAudience && p->zAudience ){
+    zAudCopy = sqlite3_mprintf("%s", p->zAudience);
+    if( !zAudCopy ) return SQLITE_NOMEM;
   }
-  return 1;
+  if( ppHost ){
+    zHostCopy = sqlite3_mprintf("%s", p->zHost);
+    if( !zHostCopy ){
+      sqlite3_free(zAudCopy);
+      return SQLITE_NOMEM;
+    }
+    *ppHost = zHostCopy;
+  }
+  if( ppAudience ) *ppAudience = zAudCopy;
+  return SQLITE_OK;
 }
 
 DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
   HttpRemote *p;
-  const char *zAfterScheme;
-  const char *zHostStart;
-  const char *zPortStart;
-  const char *zPathStart;
-  int nHost;
-  int port;
-  int useTls;
-  int nUserPath;
-  int nBasePath;
+  DoltliteHttpUrl parsed;
   const char *zTimeout;
   uint64_t timeoutMs;
+  size_t i;
 
-  if( !zUrl ) return 0;
-
-  if( strncmp(zUrl, "https://", 8) == 0 ){
-#ifndef DOLTLITE_HAVE_AUTH
+  if( !doltliteParseHttpUrl(zUrl, &parsed) ) return 0;
+  if( parsed.nPath==0
+   || parsed.nHost > (size_t)0x7fffffff - 1
+   || parsed.nPath > (size_t)0x7fffffff - 1 ){
     return 0;
-#else
-    useTls = 1;
-    port = 443;
-    zAfterScheme = zUrl + 8;
-#endif
-  }else if( strncmp(zUrl, "http://", 7) == 0 ){
-    useTls = 0;
-    port = 80;
-    zAfterScheme = zUrl + 7;
-  }else{
-    return 0;
-  }
-  zHostStart = zAfterScheme;
-
-  zPortStart = 0;
-  zPathStart = 0;
-  {
-    const char *c = zHostStart;
-    if( *c == '[' ){
-      zHostStart = c + 1;
-      c = zHostStart;
-      while( *c && *c != ']' && *c != '[' && *c != '/' ) c++;
-      if( *c != ']' ) return 0;
-      nHost = (int)(c - zHostStart);
-      c++;
-      if( *c && *c != ':' && *c != '/' ) return 0;
-    }else{
-      while( *c && *c != ':' && *c != '/' ) c++;
-      nHost = (int)(c - zHostStart);
-    }
-    if( *c == ':' ){
-      uint64_t value;
-      zPortStart = c + 1;
-      c = zPortStart;
-      while( *c && *c != '/' ) c++;
-      if( doltliteParseDecimal(zPortStart, c, 65535, &value)
-          !=DOLTLITE_DECIMAL_OK
-       || value==0 ){
-        return 0;
-      }
-      port = (int)value;
-      if( *c == '/' ) zPathStart = c;
-    }else if( *c == '/' ){
-      zPathStart = c;
-    }
-  }
-
-  if( nHost <= 0 ) return 0;
-  if( !httpValidUrlComponent(zHostStart, nHost) ) return 0;
-
-  nUserPath = 0;
-  if( zPathStart ){
-    nUserPath = (int)strlen(zPathStart);
-    if( !httpValidUrlComponent(zPathStart, nUserPath) ) return 0;
-
-    while( nUserPath > 0 && zPathStart[nUserPath-1] == '/' ){
-      nUserPath--;
-    }
   }
 
   p = sqlite3_malloc(sizeof(HttpRemote));
   if( !p ) return 0;
   memset(p, 0, sizeof(HttpRemote));
 
-  p->zHost = sqlite3_malloc(nHost + 1);
+  p->zHost = sqlite3_malloc((int)parsed.nHost + 1);
   if( !p->zHost ){
     sqlite3_free(p);
     return 0;
   }
-  memcpy(p->zHost, zHostStart, nHost);
-  p->zHost[nHost] = 0;
+  for(i=0; i<parsed.nHost; i++){
+    p->zHost[i] = (char)doltliteAsciiLower((unsigned char)parsed.zHost[i]);
+  }
+  p->zHost[parsed.nHost] = 0;
 
-  p->port = port;
+  p->port = parsed.port;
   timeoutMs = HTTP_TIMEOUT_MS;
   zTimeout = getenv("DOLTLITE_HTTP_TIMEOUT_MS");
   if( zTimeout && zTimeout[0] ){
@@ -1812,23 +1135,16 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
   }
   p->timeoutMs = (int)timeoutMs;
 
-  nBasePath = nUserPath;
-  if( nBasePath <= 0 ){
-
-    sqlite3_free(p->zHost);
-    sqlite3_free(p);
-    return 0;
-  }
-  p->zBasePath = sqlite3_malloc(nBasePath + 1);
+  p->zBasePath = sqlite3_malloc((int)parsed.nPath + 1);
   if( !p->zBasePath ){
     sqlite3_free(p->zHost);
     sqlite3_free(p);
     return 0;
   }
-  memcpy(p->zBasePath, zPathStart, nBasePath);
-  p->zBasePath[nBasePath] = '\0';
+  memcpy(p->zBasePath, parsed.zPath, parsed.nPath);
+  p->zBasePath[parsed.nPath] = '\0';
 
-  p->useTls = useTls;
+  p->useTls = parsed.useTls;
 
   p->base.xGetChunk = httpGetChunk;
   p->base.xPutChunk = httpPutChunk;

@@ -7,76 +7,17 @@
 # for malformed framing, unknown endpoints, or 5xx responses, and the suite
 # fails if a single one is recorded.
 set -uo pipefail
-. "$(dirname "$0")/lib/stop_process.sh"
+. "$(dirname "$0")/lib/remotesrv_test_common.sh"
 
-DOLTLITE="${1:-$(dirname "$0")/../build/doltlite}"
-REMOTESRV="${2:-$(dirname "$0")/../build/doltlite-remotesrv}"
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "SKIP: python3 not available"
-  exit 0
-fi
-if [ ! -x "$DOLTLITE" ] || [ ! -x "$REMOTESRV" ]; then
-  echo "SKIP: doltlite/doltlite-remotesrv binaries not found ($DOLTLITE, $REMOTESRV)"
-  exit 0
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/doltlite-remotesrv-http.XXXXXX")"
-SRV_PID=""
-PROXY_PID=""
-cleanup() {
-  [ -n "$PROXY_PID" ] && { stop_process "$PROXY_PID" 2>/dev/null || true; wait "$PROXY_PID" 2>/dev/null || true; }
-  [ -n "$SRV_PID" ] && { stop_process "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; }
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
-
-pass=0
-fail=0
-check() {
-  local desc="$1" expected="${2//$'\r'/}" actual="${3//$'\r'/}"
-  if [ "$expected" = "$actual" ]; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    expected: |$(echo "$expected" | head -5)|"
-    echo "    actual:   |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
-check_match() {
-  local desc="$1" pattern="$2" actual="${3//$'\r'/}"
-  if echo "$actual" | grep -qE "$pattern"; then
-    echo "  PASS: $desc"; pass=$((pass+1))
-  else
-    echo "  FAIL: $desc"
-    echo "    pattern: |$pattern|"
-    echo "    actual:  |$(echo "$actual" | head -5)|"
-    fail=$((fail+1))
-  fi
-}
+remotesrv_require_python3
+remotesrv_init "doltlite-remotesrv-http" "${1:-}" "${2:-}"
 
 start_server() {
-  "$REMOTESRV" -p 0 --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv.log" 2>&1 &
-  SRV_PID=$!
-  SRV_PORT=""
-  for _ in $(seq 1 50); do
-    SRV_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/srv.log" | head -1)"
-    [ -n "$SRV_PORT" ] && break
-    sleep 0.1
-  done
-  if [ -z "$SRV_PORT" ]; then
-    echo "FAIL: server did not start"; cat "$TMP/srv.log"; exit 1
-  fi
+  remotesrv_start "$TMP/srv.log" SRV_PID SRV_PORT -- "$TMP/srv"
 }
 
 restart_server_same_port() {
-  "$REMOTESRV" -p "$SRV_PORT" --bind 127.0.0.1 "$TMP/srv" >"$TMP/srv2.log" 2>&1 &
-  SRV_PID=$!
-  for _ in $(seq 1 50); do
-    grep -q "$SRV_PORT" "$TMP/srv2.log" 2>/dev/null && break
-    sleep 0.1
-  done
+  remotesrv_start "$TMP/srv2.log" SRV_PID SRV_PORT -- -p "$SRV_PORT" "$TMP/srv"
 }
 
 mkdir -p "$TMP/srv"
@@ -197,18 +138,8 @@ for i in $(seq 1 14); do
   LONG_DIR="$LONG_DIR/$(printf 'd%02d_' "$i")aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 done
 mkdir -p "$LONG_DIR"
-"$REMOTESRV" -p 0 --bind 127.0.0.1 "$LONG_DIR" >"$TMP/longsrv.log" 2>&1 &
-LONG_SRV_PID=$!
-LONG_SRV_PORT=""
-for _ in $(seq 1 50); do
-  LONG_SRV_PORT="$(sed -n 's#.*://127.0.0.1:\([0-9][0-9]*\).*#\1#p' "$TMP/longsrv.log" | head -1)"
-  [ -n "$LONG_SRV_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$LONG_SRV_PORT" ]; then
-  echo "FAIL: long-dir server did not start"; cat "$TMP/longsrv.log"; fail=$((fail+1))
-else
-  result=$(python3 - "$LONG_SRV_PORT" "$LONG_DIR" <<'PY'
+remotesrv_start "$TMP/longsrv.log" LONG_SRV_PID LONG_SRV_PORT -- "$LONG_DIR"
+result=$(python3 - "$LONG_SRV_PORT" "$LONG_DIR" <<'PY'
 import os
 import socket
 import sys
@@ -245,14 +176,12 @@ print(f"short={status_of(short_db)}")
 print(f"exact_1024={status_of(exact_limit_db)}")
 print(f"overlong={status_of(overlong_db)}")
 PY
-  )
-  check "overlong db path rejected with 400" \
+)
+check "overlong db path rejected with 400" \
 "short=200
 exact_1024=400
 overlong=400" "$result"
-fi
-stop_process "$LONG_SRV_PID" 2>/dev/null || true
-wait "$LONG_SRV_PID" 2>/dev/null || true
+remotesrv_stop "$LONG_SRV_PID"
 
 echo "--- 0b. unknown methods and endpoints do not create database files ---"
 result=$(python3 - "$SRV_PORT" "$TMP/srv" <<'PY'
@@ -309,6 +238,60 @@ put_chunks=404|404|0
 delete_unknown=400|400|0
 patch_refs=400|400|0
 get_bogus=404|404|0" "$result"
+
+echo "--- 0b2. trailing-dot and Windows reserved device DB names are rejected (#6154) ---"
+result=$(python3 - "$SRV_PORT" "$TMP/srv" <<'PY'
+import os
+import socket
+import sys
+
+port = int(sys.argv[1])
+srv_dir = sys.argv[2]
+
+def status_of(request):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while True:
+            try:
+                chunk = sock.recv(4096)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            response += chunk
+    line = response.split(b"\r\n", 1)[0]
+    return line.split(b" ", 2)[1].decode("ascii")
+
+names = [
+    "prod.db.",
+    "a.",
+    "CON",
+    "con.db",
+    "PRN.db",
+    "AUX",
+    "NUL",
+    "nul.db",
+    "COM1",
+    "com9.db",
+    "LPT1.db",
+    "LPT9",
+]
+bad = []
+for db in names:
+    req = (
+        f"POST /{db}/chunks HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Length: 0\r\n\r\n"
+    ).encode("ascii")
+    st = status_of(req)
+    if st != "404":
+        bad.append(f"{db}:{st}")
+print("ok" if not bad else ",".join(bad))
+PY
+)
+check "trailing-dot and Windows device DB names return 404" "ok" "$result"
 
 echo "--- 0c. request line and chunk hash validation ---"
 reqline_hash=$("$DOLTLITE" "$TMP/srv/reqline.db" \
@@ -367,6 +350,240 @@ extra_spaces=400
 trailing_hash=400
 valid_chunk=200|1
 valid_http10=200|1" "$result"
+
+echo "--- 0d. POST /<db>/commit checks existence, no-ops when clean, and preserves local writes (#6167) ---"
+result=$(python3 - "$SRV_PORT" "$TMP/srv" "$DOLTLITE" "$reqline_hash" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+
+port = int(sys.argv[1])
+srv_dir = sys.argv[2]
+doltlite = sys.argv[3]
+chunk_hex = sys.argv[4].strip()
+
+def exchange(method, path, body=b""):
+    req = (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(req)
+        resp = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            resp += chunk
+    head, _, rbody = resp.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+    return status, rbody
+
+# 1. Missing DB: POST /commit must return 404 and create neither db nor lock.
+st_missing, _ = exchange("POST", "/commit-missing.db/commit")
+missing_created = int(
+    os.path.exists(os.path.join(srv_dir, "commit-missing.db"))
+    or os.path.exists(os.path.join(srv_dir, ".commit-missing.db-lock"))
+)
+st_missing_refs, _ = exchange("GET", "/commit-missing.db/refs")
+
+# 2. Chunks-only DB (no refs yet): POST /commit is a 200 OK no-op and must not
+#    write an empty refs blob chunk.
+st_ch, chunk_bytes = exchange("GET", f"/reqline.db/chunk/{chunk_hex}")
+assert st_ch == "200" and len(chunk_bytes) > 0
+chunk_rec = bytes.fromhex(chunk_hex) + len(chunk_bytes).to_bytes(4, "little") + chunk_bytes
+st_put_ch, _ = exchange("POST", "/chunks-only.db/chunks", chunk_rec)
+st_refs_before, _ = exchange("GET", "/chunks-only.db/refs")
+size_before = os.path.getsize(os.path.join(srv_dir, "chunks-only.db"))
+st_commit_clean, _ = exchange("POST", "/chunks-only.db/commit")
+st_refs_after, _ = exchange("GET", "/chunks-only.db/refs")
+size_after = os.path.getsize(os.path.join(srv_dir, "chunks-only.db"))
+
+# 3. Existing DB updated externally by a local writer: POST /commit must not
+#    serialize stale cached refs over the local commit.
+st_root_before, root_before = exchange("GET", "/reqline.db/root")
+assert st_root_before == "200" and len(root_before) == 20
+local_commit = subprocess.check_output(
+    [doltlite, os.path.join(srv_dir, "reqline.db"),
+     "INSERT INTO t VALUES(2); SELECT dolt_commit('-Am','external local');"],
+    stderr=subprocess.STDOUT,
+).decode("utf-8").strip().splitlines()[-1].strip()
+st_commit_existing, _ = exchange("POST", "/reqline.db/commit")
+st_root_after, root_after = exchange("GET", "/reqline.db/root")
+assert st_root_after == "200" and len(root_after) == 20
+integrity = subprocess.check_output(
+    [doltlite, os.path.join(srv_dir, "reqline.db"), "PRAGMA integrity_check;"],
+    stderr=subprocess.STDOUT,
+).decode("utf-8").strip()
+
+print(f"missing={st_missing}|{missing_created}|{st_missing_refs}")
+print(f"chunks_only={st_put_ch}|{st_refs_before}|{st_commit_clean}|{st_refs_after}|{int(size_after == size_before)}")
+print(f"local_preserved={st_commit_existing}|{int(root_after.hex() == local_commit)}|{int(root_after != root_before)}|{integrity}")
+PY
+)
+check "POST /commit rejects missing DB, no-ops when clean, and preserves local writes" \
+"missing=404|0|404
+chunks_only=200|404|200|404|1
+local_preserved=200|1|1|ok" "$result"
+
+echo "--- 0e. get-chunks/get-chunk response memory budget and zero double-buffering (#6153) ---"
+mkdir -p "$TMP/budget_srv"
+budget_hash=$("$DOLTLITE" "$TMP/budget_srv/budget.db" \
+  "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); INSERT INTO t VALUES(1, randomblob(32768)); SELECT dolt_commit('-Am','budget');")
+DOLTLITE_REMOTESRV_RESP_BUFFER_MAX=10485760 \
+  remotesrv_start "$TMP/budget_srv.log" BUDGET_SRV_PID BUDGET_PORT -- --timeout-ms 15000 "$TMP/budget_srv"
+result=$(python3 - "$BUDGET_PORT" "$budget_hash" <<'PY'
+import json
+import socket
+import sys
+import threading
+import time
+
+port = int(sys.argv[1])
+commit_hex = sys.argv[2].strip()
+
+def exchange(method, path, body=b"", timeout=15):
+    req = (
+        f"{method} {path} HTTP/1.1\r\n"
+        f"Host: localhost\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(req)
+        resp = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            resp += chunk
+    head, sep, rbody = resp.partition(b"\r\n\r\n")
+    assert sep, resp[:80]
+    status = head.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+    return status, rbody
+
+root_bytes = bytes.fromhex(commit_hex)
+st_one, one_body = exchange("POST", "/budget.db/get-chunks", root_bytes)
+assert st_one == "200" and len(one_body) >= 4
+unit = len(one_body)
+# Build a ~6 MiB response (> half of 10 MiB budget, proving no double copy)
+# and an ~11 MiB response (> 10 MiB budget, triggering 503).
+rep_6m = (6 * 1024 * 1024 + unit - 1) // unit
+rep_11m = (11 * 1024 * 1024 + unit - 1) // unit
+payload_6m = root_bytes * rep_6m
+payload_11m = root_bytes * rep_11m
+expected_6m = rep_6m * unit
+
+# 1. Single 6 MiB response fits within 10 MiB budget (double-buffering needs 12 MiB).
+st_6m, body_6m = exchange("POST", "/budget.db/get-chunks", payload_6m)
+assert st_6m == "200" and len(body_6m) == expected_6m, (st_6m, len(body_6m), expected_6m)
+
+# 2. Single 11 MiB response exceeds 10 MiB budget -> 503, no reservation leak.
+st_11m, body_11m = exchange("POST", "/budget.db/get-chunks", payload_11m)
+err_11m = json.loads(body_11m.decode("utf-8"))
+st_after_err, body_after_err = exchange("POST", "/budget.db/get-chunks", payload_6m)
+assert st_after_err == "200" and len(body_after_err) == expected_6m
+
+# 3. Hold one 6 MiB response open in a slow reader; a concurrent 6 MiB response
+#    must hit the shared 10 MiB budget (503), while GET /root still returns 200.
+ready = threading.Event()
+release = threading.Event()
+holder_err = []
+
+def holder():
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        req = (
+            f"POST /budget.db/get-chunks HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"Content-Length: {len(payload_6m)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + payload_6m
+        sock.sendall(req)
+        sock.settimeout(10)
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            ch = sock.recv(1)
+            if not ch:
+                raise AssertionError("holder eof before headers")
+            hdr += ch
+        if not hdr.startswith(b"HTTP/1.1 200 "):
+            holder_err.append(f"holder status {hdr!r}")
+        ready.set()
+        release.wait(timeout=15)
+        sock.close()
+    except Exception as exc:
+        holder_err.append(repr(exc))
+        ready.set()
+
+t = threading.Thread(target=holder)
+t.start()
+assert ready.wait(timeout=10), "holder never got headers"
+assert not holder_err, holder_err
+
+st_conc, body_conc = exchange("POST", "/budget.db/get-chunks", payload_6m)
+st_root, body_root = exchange("GET", "/budget.db/root")
+release.set()
+t.join(timeout=10)
+
+# Wait briefly for worker to notice peer close and release reservation.
+st_recover = "0"
+for _ in range(30):
+    st_recover, body_rec = exchange("POST", "/budget.db/get-chunks", payload_6m)
+    if st_recover == "200" and len(body_rec) == expected_6m:
+        break
+    time.sleep(0.1)
+
+print(f"single_6m={st_6m}")
+print(f"over_11m={st_11m}|{err_11m.get('code')}")
+print(f"after_over={st_after_err}")
+print(f"concurrent_over={st_conc}|root_ok={st_root}|{len(body_root)}")
+print(f"recovered={st_recover}")
+PY
+)
+check "shared response memory budget prevents double-buffering and leaks" \
+"single_6m=200
+over_11m=503|busy
+after_over=200
+concurrent_over=503|root_ok=200|20
+recovered=200" "$result"
+remotesrv_stop "$BUDGET_SRV_PID"
+
+# Also verify GET /<db>/chunk/<hash> enforces the response memory budget cleanly.
+DOLTLITE_REMOTESRV_RESP_BUFFER_MAX=64 \
+  remotesrv_start "$TMP/budget_small.log" BUDGET_SMALL_PID BUDGET_SMALL_PORT -- --timeout-ms 5000 "$TMP/budget_srv"
+result=$(python3 - "$BUDGET_SMALL_PORT" "$budget_hash" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+commit_hex = sys.argv[2].strip()
+
+def status_of(path):
+    req = f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii")
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(req)
+        resp = b""
+        while True:
+            ch = sock.recv(4096)
+            if not ch:
+                break
+            resp += ch
+    return resp.split(b"\r\n", 1)[0].split(b" ", 2)[1].decode("ascii")
+
+print(f"chunk_over={status_of(f'/budget.db/chunk/{commit_hex}')}")
+print(f"root_small={status_of('/budget.db/root')}")
+PY
+)
+check "GET /chunk/<hash> enforces global response memory budget" \
+"chunk_over=503
+root_small=200" "$result"
+remotesrv_stop "$BUDGET_SMALL_PID"
 
 cat >"$TMP/proxy.py" <<'PY'
 import re
@@ -507,17 +724,8 @@ PY
 : >"$TMP/violations.log"
 : >"$TMP/counts.log"
 : >"$TMP/response-mode"
-python3 "$TMP/proxy.py" "$SRV_PORT" "$TMP/violations.log" "$TMP/counts.log" "$TMP/response-mode" >"$TMP/proxy.log" 2>"$TMP/proxy.err" &
-PROXY_PID=$!
-PROXY_PORT=""
-for _ in $(seq 1 50); do
-  PROXY_PORT="$(head -1 "$TMP/proxy.log" 2>/dev/null || true)"
-  [ -n "$PROXY_PORT" ] && break
-  sleep 0.1
-done
-if [ -z "$PROXY_PORT" ]; then
-  echo "FAIL: proxy did not start"; cat "$TMP/proxy.err" 2>/dev/null || true; exit 1
-fi
+remotesrv_start_proxy "$TMP/proxy.log" "$TMP/proxy.err" PROXY_PID PROXY_PORT -- \
+  python3 "$TMP/proxy.py" "$SRV_PORT" "$TMP/violations.log" "$TMP/counts.log" "$TMP/response-mode"
 
 URL="http://127.0.0.1:$PROXY_PORT/repo.db"
 DB="$DOLTLITE"
@@ -733,7 +941,7 @@ check "local db intact after failed push" "$a_users
 echo "--- 11. server death mid-stream: error now, success after restart ---"
 result=$("$DB" "$A" "SELECT dolt_pull('origin','main');" 2>&1 | tail -1)
 check "A syncs with origin before the outage" "0" "$result"
-stop_process "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null || true; SRV_PID=""
+remotesrv_stop "$SRV_PID"; SRV_PID=""
 "$DB" "$A" "INSERT INTO blobs VALUES(2, randomblob(2097152)); SELECT dolt_commit('-am','blob2');" >/dev/null 2>&1
 result=$("$DB" "$A" "SELECT dolt_push('origin','main');" 2>&1)
 check_match "push with server down errors" "ERROR|Error|error|failed|refused" "$result"
@@ -829,6 +1037,4 @@ else
   pass=$((pass+1))
 fi
 
-echo ""
-echo "Results: $pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+remotesrv_finish

@@ -5,22 +5,8 @@
 
 set -u
 
-DOLTLITE="${1:-./doltlite}"
-DOLT="${2:-dolt}"
-TMPROOT=$(mktemp -d)
-trap "rm -rf $TMPROOT" EXIT
-pass=0; fail=0
-FAILED_NAMES=""
 source "$(dirname "$0")/lib/vc_oracle_common.sh"
-
-translate_for_dolt() {
-  sed -E '
-    s/SELECT[[:space:]]+(dolt_[a-z_]+\()/CALL \1/g
-    s/dolt_diff_(stat|summary)([^a-zA-Z0-9_])/@@DOLT_DIFF_\1@@\2/g
-    s/dolt_diff_([a-zA-Z0-9_]+)\(([^)]*)\)/dolt_diff(\2, "\1")/g
-    s/@@DOLT_DIFF_(stat|summary)@@/dolt_diff_\1/g
-  '
-}
+vc_oracle_setup "$@" || exit 1
 
 # Setup runs once per engine; every query emits R|<label>|... rows and each
 # label is compared on its own.
@@ -38,8 +24,8 @@ oracle_scenario() {
     cd "$dir/dt" || exit 1
     vc_oracle_init_repo
     {
-      echo "$setup" | translate_for_dolt
-      echo "$queries" | translate_for_dolt
+      vc_oracle_translate_diff_for_dolt "$setup"
+      vc_oracle_translate_diff_for_dolt "$queries"
     } | "$DOLT" sql -c -r csv 2>"$dir/dt.err"
   ) > "$dir/dt.raw"
   dt_all=$(tr -d '"\r' < "$dir/dt.raw" | grep '^R|' | sort)

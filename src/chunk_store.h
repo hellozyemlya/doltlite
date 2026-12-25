@@ -116,10 +116,15 @@
 # define CS_WAL_CHECKPOINT_CHUNKS 2048
 #endif
 
-/* A run of small commits zero-fills this much past the logical end, so the
-** commits that follow overwrite written blocks instead of growing the file:
-** syncing a file that grew costs a filesystem journal commit as well.
-** Larger batches gain nothing and append as before.
+/* A run of small commits zero-fills CS_ZERO_TAIL_BYTES past the logical end,
+** so the commits that follow overwrite written blocks instead of growing the
+** file: syncing a file that grew costs a filesystem journal commit as well.
+** Both small (<= 128 KiB) and medium (128 KiB..192 KiB, e.g. consecutive
+** CREATE INDEX commits) bursts refill 1 MiB past the commit end so every
+** refill lands in a single pwrite without stalling mid-burst or spilling an
+** oversized unused tail into subsequent read workloads. Larger commits (> 192
+** KiB) gain nothing and append as before. Open and recovery still recognize
+** up to CS_ZERO_TAIL_MAX_BYTES (4 MiB) of zeros.
 ** The inherited suites that testfixture runs measure the file and count
 ** its writes, so that build appends as stock expects. */
 #ifdef SQLITE_TEST
@@ -127,8 +132,11 @@
 #else
 # define CS_ZERO_TAIL_ENABLED   1
 #endif
-#define CS_ZERO_TAIL_BYTES      (1024*1024)
-#define CS_ZERO_TAIL_MAX_COMMIT 65536
+#define CS_ZERO_TAIL_BYTES        (1024*1024)
+#define CS_ZERO_TAIL_MEDIUM_BYTES (1024*1024)
+#define CS_ZERO_TAIL_MAX_BYTES    (4*1024*1024)
+#define CS_ZERO_TAIL_SMALL_COMMIT (128*1024)
+#define CS_ZERO_TAIL_MAX_COMMIT   (192*1024)
 /* Minimum zero-tail probe; larger sectors scale up to CS_MAX_SECTOR_SIZE. */
 #define CS_ZERO_TAIL_PROBE      4096
 #define CS_MIN_SECTOR_SIZE      512
@@ -185,14 +193,6 @@
 
 int chunkStoreValidateWorkingSetBlob(const u8 *data, int nData);
 
-/* Field decode of a working-set blob. Branch-name outputs are sqlite3_malloc'd. */
-int btreeParseWorkingSetBlob(const u8 *data, int nData,
-  ProllyHash *pWorkingCat, ProllyHash *pWorkingCommit, ProllyHash *pStaged,
-  u8 *pIsMerging, ProllyHash *pMergeCommit, ProllyHash *pConflicts,
-  u8 *pIsRebasing, ProllyHash *pPreRebaseCat, ProllyHash *pRebaseOnto,
-  char **pzRebaseOrigBranch, char **pzRebaseReturnBranch,
-  ProllyHash *pConstraintViolations);
-
 #define CATALOG_FORMAT_V3       0x44
 #define CATALOG_FORMAT_V4       0x45
 #define CATALOG_FORMAT_V5       0x46
@@ -208,6 +208,7 @@ static SQLITE_INLINE int catalogParseHeaderEx(
   const u8 *data, int nData, int *pVersion, int *pnTables, const u8 **ppEntries
 ){
   const u8 *q;
+  u32 nTablesU;
   if( nData < CAT_HEADER_SIZE_V3 ) return 0;
   if( data[0] != CATALOG_FORMAT_V3
    && data[0] != CATALOG_FORMAT_V4
@@ -215,11 +216,85 @@ static SQLITE_INLINE int catalogParseHeaderEx(
     return 0;
   }
   if( data[0]==CATALOG_FORMAT_V5 && nData < CAT_HEADER_SIZE_V5 ) return 0;
-  if( pVersion ) *pVersion = data[0];
   q = data + CAT_HEADER_SIZE_V3 - 4;
-  *pnTables = (int)(q[0] | (q[1]<<8) | (q[2]<<16) | (q[3]<<24));
+  nTablesU = (u32)q[0] | ((u32)q[1]<<8) | ((u32)q[2]<<16) | ((u32)q[3]<<24);
+  if( nTablesU > (u32)0x7fffffff ) return 0;
+  if( pVersion ) *pVersion = data[0];
+  *pnTables = (int)nTablesU;
   *ppEntries = data + (data[0]==CATALOG_FORMAT_V5 ?
                        CAT_HEADER_SIZE_V5 : CAT_HEADER_SIZE_V3);
+  return 1;
+}
+
+typedef struct CatalogRawEntry CatalogRawEntry;
+struct CatalogRawEntry {
+  u32 iTable;
+  u8 flags;
+  const u8 *pRoot;
+  const u8 *pSchemaHash;
+  const u8 *pType;
+  int nType;
+  const u8 *pName;
+  int nName;
+  const u8 *pTbl;
+  int nTbl;
+  const u8 *pStrSection;
+  int nStrSection;
+};
+
+static SQLITE_INLINE int catalogReadEntry(
+  const u8 **pp,
+  const u8 *pEnd,
+  int iFormat,
+  CatalogRawEntry *pOut
+){
+  const u8 *q = *pp;
+  if( pEnd - q < CAT_ENTRY_ITABLE_SIZE + CAT_ENTRY_FLAGS_SIZE
+                 + PROLLY_HASH_SIZE + PROLLY_HASH_SIZE ){
+    return 0;
+  }
+  pOut->iTable = CS_READ_U32(q);
+  q += CAT_ENTRY_ITABLE_SIZE;
+  pOut->flags = *q++;
+  pOut->pRoot = q;
+  q += PROLLY_HASH_SIZE;
+  pOut->pSchemaHash = q;
+  q += PROLLY_HASH_SIZE;
+  pOut->pStrSection = q;
+  if( iFormat!=CATALOG_FORMAT_V3 ){
+    int nType, nName, nTbl;
+    if( pEnd - q < 6 ) return 0;
+    nType = (int)q[0] | ((int)q[1]<<8);
+    nName = (int)q[2] | ((int)q[3]<<8);
+    nTbl  = (int)q[4] | ((int)q[5]<<8);
+    q += 6;
+    if( pEnd - q < nType + nName + nTbl ) return 0;
+    pOut->pType = q;
+    pOut->nType = nType;
+    q += nType;
+    pOut->pName = q;
+    pOut->nName = nName;
+    q += nName;
+    pOut->pTbl = q;
+    pOut->nTbl = nTbl;
+    q += nTbl;
+    pOut->nStrSection = 6 + nType + nName + nTbl;
+  }else{
+    int nName;
+    if( pEnd - q < 2 ) return 0;
+    nName = (int)q[0] | ((int)q[1]<<8);
+    q += 2;
+    if( pEnd - q < nName ) return 0;
+    pOut->pType = 0;
+    pOut->nType = 0;
+    pOut->pName = q;
+    pOut->nName = nName;
+    pOut->pTbl = 0;
+    pOut->nTbl = 0;
+    q += nName;
+    pOut->nStrSection = 2 + nName;
+  }
+  *pp = q;
   return 1;
 }
 
@@ -304,6 +379,7 @@ struct ChunkStore {
   ** its steps; the outermost step still reloads as it would alone. */
   u8 nOuterLockHold;
   u8 bLockHoldOnly;
+  u8 bLockWaitOnBusy;
   ChunkIndex index;
   ChunkIndexCache *pIndexCache;
   int nIndexCacheSlot;
@@ -368,8 +444,11 @@ struct ChunkStore {
   u8 bTailTrusted;        /* Under the publish lock this handle saw nothing
                           ** past the logical end but zeros. Live writers
                           ** keep that true; a reload forgets it. */
-  u8 nTailStreak;         /* Consecutive small commits that grew the file */
+  u8 bTailVerifiedUnderLock; /* Under current graph lock, no record found in
+                             ** [iFileSize, iTailVerifiedSize). */
+  u8 nTailStreak;         /* Consecutive small commits / refills */
   u8 bTailFull;           /* Zero-fill hit a size limit: stop trying */
+  i64 iTailVerifiedSize;  /* Physical size verified under current graph lock */
   u8 corruptHeader;       /* Header failed its seal or bounds: nothing was
                           ** served, so a reload must not adopt it as empty */
   u8 notADatabase;        /* Wrong/missing magic. Open succeeds; first use
@@ -378,6 +457,8 @@ struct ChunkStore {
   char *pGraphLockName;        /* owned name for pGraphLockFile (xOpen) */
   sqlite3_mutex *pLockMutex;
   int lockDepth;
+  u8 bCoalesceUnlock;          /* Defer publish unlock to coalesce with guard */
+  sqlite3_file *pDeferredPubUnlock;
 
   /* Block checkpoint reentry via VFS write hooks. */
   int checkpointActive;
@@ -393,11 +474,67 @@ struct ChunkStore {
 void csManifestSeal(u8 *aBuf, i64 iOffset);
 int csManifestHashState(const u8 *aBuf, i64 iOffset);
 
+typedef struct ChunkStoreProbedOpen ChunkStoreProbedOpen;
+struct ChunkStoreProbedOpen {
+  char *zCanonical;
+  sqlite3_file *pFile;
+  int bKnownExists;
+  int exists;
+  int bReadOnly;
+  int bHaveManifest;
+  u8 aManifest[CHUNK_MANIFEST_SIZE];
+};
+
+static SQLITE_INLINE void chunkStoreProbedOpenClear(ChunkStoreProbedOpen *p){
+  if( !p ) return;
+  if( p->pFile ){ sqlite3OsCloseFree(p->pFile); p->pFile = 0; }
+  sqlite3_free(p->zCanonical);
+  p->zCanonical = 0;
+  p->bKnownExists = 0;
+  p->exists = 0;
+  p->bReadOnly = 0;
+  p->bHaveManifest = 0;
+}
+
+typedef struct DoltliteFileIdent DoltliteFileIdent;
+struct DoltliteFileIdent {
+  u64 dev;
+  u64 ino;
+  i64 fileSize;
+  i64 mtimeSec;
+  i64 mtimeNsec;
+  i64 ctimeSec;
+  i64 ctimeNsec;
+  int pid;
+  int bHasLivePeer;
+};
+
+#if SQLITE_OS_UNIX && !defined(SQLITE_WASI) && !defined(__EMSCRIPTEN__)
+int doltliteOsFileIdent(sqlite3_file *id, DoltliteFileIdent *pOut);
+int doltliteOsHasLivePeer(sqlite3_file *id);
+#if defined(__APPLE__)
+int doltliteOsCanonicalizeOpenFile(sqlite3_file *id, char **pzOut);
+#endif
+int doltliteOsPresenceTryJoin(sqlite3_vfs *pVfs, const char *zPath,
+                              const char *zBranch, sqlite3_int64 *piOffset);
+int doltliteOsPresenceRegister(sqlite3_vfs *pVfs, const char *zPath,
+                               const char *zBranch, sqlite3_file *pHolderFile,
+                               sqlite3_int64 iOffset);
+void doltliteOsPresenceRelease(sqlite3_vfs *pVfs, const char *zPath,
+                               const char *zBranch, sqlite3_file *pHolderFile,
+                               const char *zLockPath, int *pbReleaseOs);
+int doltliteOsPresenceCheckLocal(sqlite3_vfs *pVfs, const char *zPath,
+                                 const char *zBranch, int bSelfHolds,
+                                 int *pbHandled, int *pbInUse);
+#endif
+void doltliteTailCacheEvictInode(u64 dev, u64 ino);
+
 int chunkStoreOpen(ChunkStore *cs, sqlite3_vfs *pVfs,
                    const char *zFilename, int flags);
 
 int chunkStoreOpenDeferred(ChunkStore *cs, sqlite3_vfs *pVfs,
-                           const char *zFilename, int flags);
+                           const char *zFilename, int flags,
+                           ChunkStoreProbedOpen *pProbe);
 
 int chunkStoreClose(ChunkStore *cs);
 
@@ -407,6 +544,9 @@ int chunkStoreLockAndRefresh(ChunkStore *cs);
 int chunkStoreLockAndRefreshChanged(ChunkStore *cs, int *pChanged);
 void chunkStoreUnlock(ChunkStore *cs);
 int chunkStoreOwnFileHandles(const ChunkStore *cs);
+#if SQLITE_OS_UNIX
+int sqlite3OsDoltliteUnlockWithGuard(sqlite3_file *pPub, sqlite3_file *pGuard);
+#endif
 
 /* Memory/buffer stores have no peer; lock calls are no-ops (lockDepth 0). */
 #define PROLLY_ASSERT_STORE_GRAPH_LOCKED(cs) do{ \
@@ -460,8 +600,6 @@ int chunkStoreWorkingSetMovedFromBasis(ChunkStore *cs, const char *zBranch);
 int chunkStoreWorkingSetReplacedByBatch(ChunkStore *cs, const char *zBranch,
                                         const ProllyHash *pHash);
 int csCheckWorkingSetReplace(ChunkStore *cs);
-void chunkStoreGetWorkingSetBasis(ChunkStore *cs, const char *zBranch,
-                                  ProllyHash *pHash);
 void chunkStorePeekWorkingSetBasis(ChunkStore *cs, const char *zBranch,
                                    ProllyHash *pHash);
 void chunkStoreNoteSelfPublishedWorkingSet(ChunkStore *cs);
@@ -546,6 +684,8 @@ int chunkStoreBorrow(ChunkStore *cs, const ProllyHash *hash,
 void chunkStoreBorrowRelease(void *pSeg);
 #define CHUNK_READ_BATCH_MAX 256
 #define CHUNK_READ_BATCH_BYTES (64*1024)
+#define CHUNK_READ_BATCH_LARGE_BYTES (256*1024)
+#define CHUNK_READ_BATCH_MAX_GAP (8*1024)
 #define CHUNK_READ_AHEAD_MAX 16
 int chunkStoreReadAhead(ChunkStore *cs, const ProllyHash *aHash, int nHash,
     int (*xCached)(void*, const ProllyHash*),
@@ -579,6 +719,52 @@ int chunkStoreStagingExceedsDrain(ChunkStore *cs);
 int chunkStorePutSparse(ChunkStore *cs, const u8 *pPrefix, int nPrefix,
                         i64 nZeroTail, ProllyHash *pHash);
 
+/* Direct-to-writeBuf batch reservation: callers write payloads directly into
+** the staging buffer, hash them in-place, and commit all slots atomically. */
+typedef struct ChunkWriteBatch ChunkWriteBatch;
+struct ChunkWriteBatch {
+  ChunkStore *pStore;
+  i64 iStartWriteBuf;
+  i64 iBase;
+  u8 *pBase;
+  ChunkMemSeg *pMemSeg;
+  int nSlot;
+  u8 bActive;
+};
+
+typedef struct ChunkWriteSlot ChunkWriteSlot;
+struct ChunkWriteSlot {
+  u8 *pPayload;
+  i64 iSlotOff;
+  int nData;
+};
+
+static SQLITE_INLINE void chunkStoreBorrowRef(void *pSeg){
+  if( pSeg ) ((ChunkMemSeg*)pSeg)->nRef++;
+}
+static SQLITE_INLINE void chunkStoreWriteBatchInit(
+  ChunkStore *cs, ChunkWriteBatch *pBatch
+){
+  memset(pBatch, 0, sizeof(*pBatch));
+  pBatch->pStore = cs;
+}
+static SQLITE_INLINE void chunkStoreAbortReservedBatch(ChunkWriteBatch *pBatch){
+  if( pBatch && pBatch->bActive ){
+    ChunkStore *cs = pBatch->pStore;
+    assert( cs->staging.pWriteBuf==pBatch->pBase
+         && cs->staging.iMemBase==pBatch->iBase );
+    cs->staging.nWriteBuf = pBatch->iStartWriteBuf;
+    pBatch->bActive = 0;
+    pBatch->nSlot = 0;
+  }
+}
+int chunkStoreReserveBatchSlot(ChunkWriteBatch *pBatch, int nData,
+                               ChunkWriteSlot *pSlot);
+int chunkStoreCommitReservedBatch(ChunkWriteBatch *pBatch,
+                                  const ChunkWriteSlot *aSlot,
+                                  const ProllyHash *aHash, int nSlot,
+                                  void **ppBorrowSeg);
+
 int chunkStoreCommit(ChunkStore *cs);
 int chunkStoreCommitWithBusyHandler(ChunkStore *cs, int (*xBusy)(void*),
                                     void *pBusyArg);
@@ -592,6 +778,8 @@ int chunkStoreStoredHitSwept(ChunkStore *cs, int *pSwept);
 
 int chunkStoreCopyIntoEmpty(ChunkStore *pSrc, ChunkStore *pDest);
 int chunkStoreCopyIntoEmptyNoCommit(ChunkStore *pSrc, ChunkStore *pDest);
+int chunkStoreMaterializeChunkIntoDest(ChunkStore *pSrc, ChunkStore *pDest,
+                                       const u8 *pChunk, int nChunk);
 
 void chunkStoreRollback(ChunkStore *cs);
 int chunkStoreEnsureRefsFresh(ChunkStore *cs);
@@ -604,6 +792,7 @@ const char *chunkStoreFilename(ChunkStore *cs);
 
 int chunkStoreRefreshIfChanged(ChunkStore *cs, int *pChanged);
 int chunkStoreRefreshIfChangedOrBusy(ChunkStore *cs, int *pChanged);
+int chunkStoreSnapshotUnchangedFast(ChunkStore *cs);
 
 /* Reload refs for a VC write, bypassing the size/HAS_MOVED heuristic
 ** (WAL reuse can hide a peer commit). Outermost lock only. */
@@ -618,13 +807,42 @@ int chunkStoreAdoptDiskState(ChunkStore *cs);
 int chunkStoreDupFilenameDoubleNul(const char *z, char **pzOut);
 int chunkStoreCanonicalFilename(sqlite3_vfs *pVfs, const char *zFilename,
                                 char **pzOut, int flags);
+int chunkStorePathsAreSameFile(sqlite3_vfs *pLocalVfs, const char *zLocalPath,
+                               sqlite3_vfs *pRemoteVfs, const char *zRemotePath,
+                               int *pbSame);
 int chunkStoreHostFileIsZero(const char *zPath);
 int chunkStoreHostFileIsShort(const char *zPath, i64 nMin);
+int chunkStoreEmptyFileHasSqliteReservedLock(
+  sqlite3_vfs *pVfs, const char *zFilename, int *pRes
+);
 int chunkStorePathIsDirectory(sqlite3_vfs *pVfs, const char *zPath, int *pIsDir);
 int chunkStoreGetLockFile(ChunkStore *cs, sqlite3_file **ppFile);
 
 /* *pRead is true only when all nBuf header bytes were read. */
 int chunkStoreReadFileHeader(sqlite3_vfs *pVfs, const char *zFilename,
                              u8 *aBuf, int nBuf, int *pRead);
+int chunkStoreProbeFile(sqlite3_vfs *pVfs, const char *zFilename, int vfsFlags,
+                        int bKnownExists, u8 *aBuf, int nBuf, int *pRead,
+                        ChunkStoreProbedOpen *pKeep);
+
+/* File-backed segmented write-buffer helpers (chunk_staging.c). */
+int csGrowWriteBufSeg(ChunkStore *cs, i64 nNeeded);
+int csGrowPendingN(ChunkStore *cs, int nAdd);
+int csDrainPendingToWal(ChunkStore *cs);
+void csNoteStoredHit(ChunkStore *cs, const ProllyHash *h);
+void csFileSegReset(ChunkStaging *st, i64 nRetainMax);
+
+static SQLITE_INLINE const u8 *csFileStagingPtr(const ChunkStaging *st, i64 iOff){
+  int lo = 0, hi = st->nMemSeg - 1;
+  if( iOff >= st->iMemBase ) return st->pWriteBuf + (iOff - st->iMemBase);
+  while( lo<=hi ){
+    int mid = lo + (hi - lo)/2;
+    ChunkMemSeg *p = st->aMemSeg[mid];
+    if( iOff < p->iBase ) hi = mid - 1;
+    else if( iOff >= p->iBase + p->n ) lo = mid + 1;
+    else return p->a + (iOff - p->iBase);
+  }
+  return 0;
+}
 
 #endif

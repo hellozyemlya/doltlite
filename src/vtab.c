@@ -13,6 +13,9 @@
 */
 #ifndef SQLITE_OMIT_VIRTUALTABLE
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_register.h"
+#endif
 
 /*
 ** Before a virtual table xCreate() or xConnect() method is invoked, the
@@ -143,6 +146,17 @@ int sqlite3_drop_modules(sqlite3 *db, const char** azNames){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( azNames ){
+    int ii;
+    for(ii=0; azNames[ii]!=0; ii++){
+      if( sqlite3HashFind(&db->aModule, azNames[ii])==0 ){
+        doltliteLazyModuleRegister(db, azNames[ii]);
+      }
+    }
+  }
+  db->mDbFlags |= DBFLAG_DoltliteModulesDropped;
+#endif
   for(pThis=sqliteHashFirst(&db->aModule); pThis; pThis=pNext){
     Module *pMod = (Module*)sqliteHashData(pThis);
     pNext = sqliteHashNext(pThis);
@@ -710,6 +724,11 @@ int sqlite3VtabCallConnect(Parse *pParse, Table *pTab){
   /* Locate the required virtual table module */
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
+#ifdef DOLTLITE_PROLLY
+  if( pMod==0 ){
+    pMod = doltliteLazyModuleRegister(db, zMod);
+  }
+#endif
 
   if( !pMod ){
     const char *zModule = pTab->u.vtab.azArg[0];
@@ -782,6 +801,11 @@ int sqlite3VtabCallCreate(sqlite3 *db, int iDb, const char *zTab, char **pzErr){
   /* Locate the required virtual table module */
   zMod = pTab->u.vtab.azArg[0];
   pMod = (Module*)sqlite3HashFind(&db->aModule, zMod);
+#ifdef DOLTLITE_PROLLY
+  if( pMod==0 ){
+    pMod = doltliteLazyModuleRegister(db, zMod);
+  }
+#endif
 
   /* If the module has been registered and includes a Create method,
   ** invoke it now. If the module has not been registered, return an
@@ -1344,12 +1368,20 @@ int sqlite3VtabEponymousTableInit(Parse *pParse, Module *pMod){
   ** Pick the row-diff module before the cached columns are reused. */
   doltliteDiffShadowPrepare(db, pMod);
   /* The first xConnect caches this eponymous table's columns. A later
-  ** literal ref can name a different snapshot schema. Rebuild only when
-  ** nothing still references the cached table. */
-  if( pMod->pEpoTab && pMod->pEpoTab->nTabRef==1
-   && !(db->pVtabCtx && db->pVtabCtx->pTab==pMod->pEpoTab)
+  ** literal ref can name a different snapshot schema. Detach a stale
+  ** cache entry even when another active Parse/SrcItem still references
+  ** it: drop only the module's reference (leaving TF_Ephemeral clear so
+  ** codegen still emits OP_VOpen for the earlier reference) and let this
+  ** call construct a fresh Table for the new schema. */
+  if( pMod->pEpoTab
+   && !sqlite3VtabConstructing(db, pMod->pEpoTab)
    && doltliteHistoricalModuleStale(db, pMod) ){
-    sqlite3VtabEponymousTableClear(db, pMod);
+    if( pMod->pEpoTab->nTabRef==1 ){
+      sqlite3VtabEponymousTableClear(db, pMod);
+    }else{
+      sqlite3DeleteTable(db, pMod->pEpoTab);
+      pMod->pEpoTab = 0;
+    }
   }
 #endif
   if( pMod->pEpoTab ) return 1;
@@ -1403,7 +1435,12 @@ void sqlite3VtabEponymousTableClear(sqlite3 *db, Module *pMod){
 /* True when pTab is the eponymous table whose xConnect is on the stack.
 ** Swapping its module then would disconnect the constructor in progress. */
 int sqlite3VtabConstructing(sqlite3 *db, Table *pTab){
-  return db && pTab && db->pVtabCtx && db->pVtabCtx->pTab==pTab;
+  VtabCtx *pCtx;
+  if( !db || !pTab ) return 0;
+  for(pCtx=db->pVtabCtx; pCtx; pCtx=pCtx->pPrior){
+    if( pCtx->pTab==pTab ) return 1;
+  }
+  return 0;
 }
 #endif
 

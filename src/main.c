@@ -15,6 +15,9 @@
 ** accessed by users of the library.
 */
 #include "sqliteInt.h"
+#ifdef DOLTLITE_PROLLY
+#include "doltlite_stmt_cache.h"
+#endif
 
 #ifdef SQLITE_ENABLE_FTS3
 # include "fts3.h"
@@ -50,12 +53,6 @@ int sqlite3StmtVtabInit(sqlite3*);
 #ifdef SQLITE_EXTRA_AUTOEXT
 int SQLITE_EXTRA_AUTOEXT(sqlite3*);
 #endif
-#if defined(DOLTLITE_PROLLY) && defined(SQLITE_ENABLE_DBPAGE_VTAB)
-int doltliteDbpageRegister(sqlite3*);
-#endif
-#if defined(DOLTLITE_PROLLY) && DOLTLITE_VEC1
-int sqlite3Vec1Init(sqlite3*);
-#endif
 /*
 ** An array of pointers to extension initializer functions for
 ** built-in extensions.
@@ -70,30 +67,25 @@ static int (*const sqlite3BuiltinExtensions[])(sqlite3*) = {
 #if defined(SQLITE_ENABLE_ICU) || defined(SQLITE_ENABLE_ICU_COLLATIONS)
   sqlite3IcuInit,
 #endif
+#ifndef DOLTLITE_PROLLY
 #ifdef SQLITE_ENABLE_RTREE
   sqlite3RtreeInit,
 #endif
 #ifdef SQLITE_ENABLE_DBPAGE_VTAB
-#ifdef DOLTLITE_PROLLY
-  /* doltlite ships its own sqlite_dbpage; register it here so it wins
-  ** without a process-global auto-extension that outlives sqlite3_close. */
-  doltliteDbpageRegister,
-#else
   sqlite3DbpageRegister,
-#endif
 #endif
 #ifdef SQLITE_ENABLE_DBSTAT_VTAB
   sqlite3DbstatRegister,
 #endif
+#endif
   sqlite3TestExtInit,
+#ifndef DOLTLITE_PROLLY
 #ifdef SQLITE_ENABLE_STMTVTAB
   sqlite3StmtVtabInit,
 #endif
 #ifdef SQLITE_ENABLE_BYTECODE_VTAB
   sqlite3VdbeBytecodeVtabInit,
 #endif
-#if defined(DOLTLITE_PROLLY) && DOLTLITE_VEC1
-  sqlite3Vec1Init,
 #endif
 #ifdef SQLITE_EXTRA_AUTOEXT
   SQLITE_EXTRA_AUTOEXT,
@@ -933,6 +925,11 @@ int sqlite3_db_release_memory(sqlite3 *db){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
   sqlite3BtreeEnterAll(db);
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;
@@ -1170,6 +1167,9 @@ sqlite_int64 sqlite3_last_insert_rowid(sqlite3 *db){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  if( db->nLastRowidSortKey ) doltliteFlushLastRowid(db);
+#endif
   iRet = db->lastRowid;
   sqlite3_mutex_leave(db->mutex);
   return iRet;
@@ -1186,6 +1186,9 @@ void sqlite3_set_last_insert_rowid(sqlite3 *db, sqlite3_int64 iRowid){
   }
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef DOLTLITE_PROLLY
+  db->nLastRowidSortKey = 0;
+#endif
   db->lastRowid = iRowid;
   sqlite3_mutex_leave(db->mutex);
 }
@@ -1343,6 +1346,11 @@ static int sqlite3Close(sqlite3 *db, int forceZombie){
   ** some prepared statements internally.
   */
   sqlite3VtabRollback(db);
+#ifdef DOLTLITE_PROLLY
+  if( db->pStmtCache ){
+    doltliteStmtCacheFlushIdle(db);
+  }
+#endif
 
   /* Legacy behavior (sqlite3_close() behavior) is to return
   ** SQLITE_BUSY if the connection can not be closed immediately.
@@ -1439,6 +1447,11 @@ void sqlite3LeaveMutexAndCloseZombie(sqlite3 *db){
     sqlite3_mutex_leave(db->mutex);
     return;
   }
+#ifdef DOLTLITE_PROLLY
+  if( db->pStmtCache ){
+    doltliteStmtCacheDestroy(db);
+  }
+#endif
 
   /* If we reach this point, it means that the database connection has
   ** closed all sqlite3_stmt and sqlite3_backup objects and has been
@@ -3740,7 +3753,9 @@ static int openDatabase(
     }
 #ifdef DOLTLITE_PROLLY
     if( rc!=SQLITE_IOERR_CHUNK_SOURCE
-     && !(rc==SQLITE_CANTOPEN && db->errCode==SQLITE_CANTOPEN) )
+     && !(rc==SQLITE_CANTOPEN && db->errCode==SQLITE_CANTOPEN)
+     && !(rc==SQLITE_CORRUPT && db->errCode==SQLITE_CORRUPT
+          && db->pErr && sqlite3_value_type(db->pErr)==SQLITE_TEXT) )
 #endif
     sqlite3Error(db, rc);
     goto opendb_out;

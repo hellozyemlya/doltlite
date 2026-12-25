@@ -1,20 +1,10 @@
 #ifdef DOLTLITE_PROLLY
 
 #include "doltlite_merge_int.h"
+#include "doltlite_json.h"
 #include "vdbeInt.h"
 
-typedef struct RecField RecField;
-struct RecField { u64 st; int off; int len; };
-
 static const RecField kNullField = { 0, 0, 0 };
-
-typedef struct MergeDefaultFields MergeDefaultFields;
-struct MergeDefaultFields {
-  u8 *pRec;
-  int nRec;
-  RecField *aFields;
-  int nFields;
-};
 
 typedef struct RowMergeCtx RowMergeCtx;
 struct RowMergeCtx {
@@ -60,7 +50,7 @@ static void mergeDefaultField(
   }
 }
 
-static void mergeDefaultFieldsFree(MergeDefaultFields *p){
+void mergeDefaultFieldsFree(MergeDefaultFields *p){
   sqlite3_free(p->pRec);
   sqlite3_free(p->aFields);
   memset(p, 0, sizeof(*p));
@@ -74,13 +64,13 @@ static int parseRecordFields(const u8 *pRec, int nRec,
   i64 bodyOff;
   RecField *aFields = 0;
 
-  if(!pRec || nRec<1) { *ppFields=0; *pnFields=0; return 0; }
+  if(!pRec || nRec<1) { *ppFields=0; *pnFields=0; return SQLITE_OK; }
   pPos = pRec; pEnd = pRec + nRec;
   hdrBytes = dlReadVarint(pPos, pEnd, &hdrSize);
-  if(hdrBytes<=0){ *ppFields=0; *pnFields=0; return -1; }
+  if(hdrBytes<=0){ *ppFields=0; *pnFields=0; return SQLITE_CORRUPT; }
   pPos += hdrBytes;
   if((u64)hdrBytes > hdrSize || hdrSize > (u64)nRec){
-    *ppFields=0; *pnFields=0; return -1;
+    *ppFields=0; *pnFields=0; return SQLITE_CORRUPT;
   }
   pHdrEnd = pRec + (int)hdrSize;
   bodyOff = (i64)hdrSize;
@@ -91,20 +81,20 @@ static int parseRecordFields(const u8 *pRec, int nRec,
     if(stBytes<=0){
       sqlite3_free(aFields);
       *ppFields=0; *pnFields=0;
-      return -1;
+      return SQLITE_CORRUPT;
     }
     pPos += stBytes;
     sz = dlSerialTypeLen(st);
     if(sz < 0 || bodyOff + (i64)sz > (i64)nRec){
       sqlite3_free(aFields);
       *ppFields=0; *pnFields=0;
-      return -1;
+      return SQLITE_CORRUPT;
     }
 
     if( DOLTLITE_GROW_ARRAY(&aFields, &nAlloc, nFields+1, 16)!=SQLITE_OK ){
       sqlite3_free(aFields);
       *ppFields=0; *pnFields=0;
-      return -1;
+      return SQLITE_NOMEM;
     }
     aFields[nFields].st = st;
     aFields[nFields].off = (int)bodyOff;
@@ -115,7 +105,7 @@ static int parseRecordFields(const u8 *pRec, int nRec,
 
   *ppFields = aFields;
   *pnFields = nFields;
-  return nFields;
+  return SQLITE_OK;
 }
 
 /* sqlite_master fields 1/2 are name and tbl_name. Match the base
@@ -132,8 +122,7 @@ static int catalogRowNamedInList(
 
   if( !azNames || nNames<=0 ) return 0;
   if( !pBase || nBase<=0 ) return 0;
-  /* Field count, or -1; not an SQLITE_ code. */
-  if( parseRecordFields(pBase, nBase, &aBase, &nBaseF) < 0 ) return 0;
+  if( parseRecordFields(pBase, nBase, &aBase, &nBaseF)!=SQLITE_OK ) return 0;
   for(f=1; f<=2 && !matched; f++){
     if( f>=nBaseF ) break;
     for(i=0; i<nNames && !matched; i++){
@@ -233,8 +222,8 @@ static int recordsNumericallyEqual(
   int nFieldA = 0, nFieldB = 0;
   int nField, i;
 
-  if( parseRecordFields(pA, nA, &aA, &nFieldA)<0 ) return 0;
-  if( parseRecordFields(pB, nB, &aB, &nFieldB)<0 ){
+  if( parseRecordFields(pA, nA, &aA, &nFieldA)!=SQLITE_OK ) return 0;
+  if( parseRecordFields(pB, nB, &aB, &nFieldB)!=SQLITE_OK ){
     sqlite3_free(aA);
     return 0;
   }
@@ -264,7 +253,7 @@ static int recordIsNumberOrNull(const u8 *pRec, int nRec){
   RecField *a = 0;
   int nField = 0;
   int i;
-  if( parseRecordFields(pRec, nRec, &a, &nField)<0 ) return 0;
+  if( parseRecordFields(pRec, nRec, &a, &nField)!=SQLITE_OK ) return 0;
   for(i=0; i<nField; i++){
     int st = (int)a[i].st;
     if( st!=0 && st!=7 && !dlSerialIsInt(st) ){
@@ -290,13 +279,15 @@ static int recordsEqualFields(
 ){
   RecField *aA = 0, *aB = 0;
   int nFieldA = 0, nFieldB = 0;
-  int i, j;
+  int i, j, rc;
 
   *pbEqual = 0;
-  if( parseRecordFields(pA, nA, &aA, &nFieldA)<0 ) return SQLITE_CORRUPT;
-  if( parseRecordFields(pB, nB, &aB, &nFieldB)<0 ){
+  rc = parseRecordFields(pA, nA, &aA, &nFieldA);
+  if( rc!=SQLITE_OK ) return rc;
+  rc = parseRecordFields(pB, nB, &aB, &nFieldB);
+  if( rc!=SQLITE_OK ){
     sqlite3_free(aA);
-    return SQLITE_CORRUPT;
+    return rc;
   }
   *pbEqual = 1;
   for(i=0; i<nField; i++){
@@ -324,15 +315,24 @@ static int recordsEqualFields(
 }
 
 typedef struct MergeWinner MergeWinner;
-struct MergeWinner { const u8 *pRec; RecField *pField; };
+struct MergeWinner {
+  const u8 *pRec;
+  RecField *pField;
+  u8 *pOwned;
+  RecField fOwned;
+};
 
-static u8 *buildMergedRecord(MergeWinner *aWinners, int nFields, int *pnOut){
+static int buildMergedRecord(
+  MergeWinner *aWinners, int nFields, u8 **ppOut, int *pnOut
+){
   static const RecField kNullField = { 0, 0, 0 };
   MergeWinner oneNull;
   u64 hdrBody = 0, hdrSize, bodySize = 0, totalSize;
   int nHdrLen, pos, i;
   u8 *result;
 
+  *ppOut = 0;
+  *pnOut = 0;
   /* A header with no serial types is unreadable: column fetch always
   ** parses one type byte and then calls the row corrupt. One explicit
   ** NULL is the empty row. */
@@ -356,12 +356,11 @@ static u8 *buildMergedRecord(MergeWinner *aWinners, int nFields, int *pnOut){
 
   totalSize = hdrSize + bodySize;
   if( totalSize < hdrSize || totalSize > 0x7fffffff ){
-    *pnOut = 0;
-    return 0;
+    return SQLITE_TOOBIG;
   }
 
   result = sqlite3_malloc64(totalSize);
-  if(!result){ *pnOut = 0; return 0; }
+  if( !result ) return SQLITE_NOMEM;
 
   pos = sqlite3PutVarint(result, hdrSize);
   for(i=0; i<nFields; i++){
@@ -376,20 +375,21 @@ static u8 *buildMergedRecord(MergeWinner *aWinners, int nFields, int *pnOut){
     }
   }
 
+  *ppOut = result;
   *pnOut = pos;
 
 #ifndef NDEBUG
   {
     int nfCheck = 0;
     RecField *aCheck = 0;
-    if( parseRecordFields(result, pos, &aCheck, &nfCheck) >= 0 ){
+    if( parseRecordFields(result, pos, &aCheck, &nfCheck)==SQLITE_OK ){
       assert( nfCheck == nFields );
       sqlite3_free(aCheck);
     }
   }
 #endif
 
-  return result;
+  return SQLITE_OK;
 }
 
 static int fieldHasUnknownBase(const MergeRowPolicy *pPolicy, int iField){
@@ -401,7 +401,8 @@ static int fieldHasUnknownBase(const MergeRowPolicy *pPolicy, int iField){
   return 0;
 }
 
-static u8 *tryCellMerge(
+static int tryCellMerge(
+  Table *pTable,
   Table *pGeneratedTable,
   const MergeRowPolicy *pPolicy,
   const MergeDefaultFields *pDef,
@@ -411,31 +412,36 @@ static u8 *tryCellMerge(
   const VbRow *pForced,
   int **paKeptBase,
   int *pnKeptBase,
+  u8 **ppMerged,
   int *pnMerged
 ){
   RecField *aBase=0, *aOurs=0, *aTheirs=0;
+  MergeWinner *winners = 0;
   int nfBase=0, nfOurs=0, nfTheirs=0;
-  int nfMax, i;
-  u8 *result = 0;
+  int nfMax = 0, nWinnersInit = 0, i, rc;
 
-  if(parseRecordFields(pBase, nBase, &aBase, &nfBase)<0) goto fail;
-  if(parseRecordFields(pOurs, nOurs, &aOurs, &nfOurs)<0) goto fail;
-  if(parseRecordFields(pTheirs, nTheirs, &aTheirs, &nfTheirs)<0) goto fail;
+  *ppMerged = 0;
+  *pnMerged = 0;
+  rc = parseRecordFields(pBase, nBase, &aBase, &nfBase);
+  if( rc!=SQLITE_OK ) goto fail;
+  rc = parseRecordFields(pOurs, nOurs, &aOurs, &nfOurs);
+  if( rc!=SQLITE_OK ) goto fail;
+  rc = parseRecordFields(pTheirs, nTheirs, &aTheirs, &nfTheirs);
+  if( rc!=SQLITE_OK ) goto fail;
 
   nfMax = nfBase;
   if(nfOurs > nfMax) nfMax = nfOurs;
   if(nfTheirs > nfMax) nfMax = nfTheirs;
 
   {
-    MergeWinner *winners;
     int nEmit = 0;
 
-    winners = sqlite3_malloc(nfMax * (int)sizeof(*winners));
-    if(!winners) goto fail;
+    winners = sqlite3_malloc((nfMax ? nfMax : 1) * (int)sizeof(*winners));
+    if( !winners ){ rc = SQLITE_NOMEM; goto fail; }
     if( paKeptBase ){
       *pnKeptBase = 0;
       *paKeptBase = sqlite3_malloc((nfMax ? nfMax : 1) * (int)sizeof(int));
-      if( !*paKeptBase ){ sqlite3_free(winners); goto fail; }
+      if( !*paKeptBase ){ rc = SQLITE_NOMEM; goto fail; }
     }
 
     for(i=0; i<nfMax; i++){
@@ -444,6 +450,8 @@ static u8 *tryCellMerge(
       int oursChanged, theirsChanged;
       int j;
       int bDropped = 0;
+      winners[i].pOwned = 0;
+      nWinnersInit = i + 1;
       if( i<nfBase ){ fB = &aBase[i]; }
       else{ mergeDefaultField(pDef, i, &pRecB, &fB); }
       if( i<nfOurs ){ fO = &aOurs[i]; }
@@ -463,7 +471,6 @@ static u8 *tryCellMerge(
            && !fieldNumbersEqual(pRecB, fB, pSurv, fSurv)
            && (fSurv->st!=0 || (fieldEquals(pRecB, fB, pDrop, fDrop)!=0
                && !fieldNumbersEqual(pRecB, fB, pDrop, fDrop))) ){
-            sqlite3_free(winners);
             goto fail;
           }
         }
@@ -506,11 +513,35 @@ static u8 *tryCellMerge(
              || fieldNumbersEqual(pRecO, fO, pRecT, fT) ){
 
         winners[i].pRec = pRecO; winners[i].pField = fO;
-      }else if( paKeptBase && pBase && nBase>0 ){
-        winners[i].pRec = pRecB; winners[i].pField = fB;
-        (*paKeptBase)[(*pnKeptBase)++] = i;
       }else{
-        sqlite3_free(winners); goto fail;
+        int bJsonMerged = 0, nJsonLen = 0;
+        u64 jsonSt = 0;
+        u8 *pJsonOut = 0;
+        if( pTable && !fieldHasUnknownBase(pPolicy, i) ){
+          rc = doltliteMergeJsonCell(pTable, i, pBase && nBase>0,
+              fB->st, pRecB, fB->off, fB->len,
+              fO->st, pRecO, fO->off, fO->len,
+              fT->st, pRecT, fT->off, fT->len,
+              &bJsonMerged, &pJsonOut, &jsonSt, &nJsonLen);
+          if( rc!=SQLITE_OK ) goto fail;
+        }
+        if( bJsonMerged ){
+          if( pJsonOut ){
+            winners[i].pOwned = pJsonOut;
+            winners[i].fOwned.st = jsonSt;
+            winners[i].fOwned.off = 0;
+            winners[i].fOwned.len = nJsonLen;
+            winners[i].pRec = pJsonOut;
+            winners[i].pField = &winners[i].fOwned;
+          }else{
+            winners[i].pRec = pRecO; winners[i].pField = fO;
+          }
+        }else if( paKeptBase && pBase && nBase>0 ){
+          winners[i].pRec = pRecB; winners[i].pField = fB;
+          (*paKeptBase)[(*pnKeptBase)++] = i;
+        }else{
+          goto fail;
+        }
       }
       /* An encoded NULL is stored (serial type 0). Only the synthetic
       ** absent field is left off, so a missing column still takes its
@@ -522,16 +553,20 @@ static u8 *tryCellMerge(
     ** types does not read, and a shorter row would surface a column
     ** default in place of an explicit NULL. */
     if( nEmit==0 && nfMax>0 ) nEmit = nfMax;
-    result = buildMergedRecord(winners, nEmit, pnMerged);
-    sqlite3_free(winners);
+    rc = buildMergedRecord(winners, nEmit, ppMerged, pnMerged);
+    if( rc!=SQLITE_OK ) goto fail;
   }
 
+  for(i=0; i<nWinnersInit; i++) sqlite3_free(winners[i].pOwned);
+  sqlite3_free(winners);
   sqlite3_free(aBase);
   sqlite3_free(aOurs);
   sqlite3_free(aTheirs);
-  return result;
+  return SQLITE_OK;
 
 fail:
+  for(i=0; i<nWinnersInit; i++) sqlite3_free(winners[i].pOwned);
+  sqlite3_free(winners);
   sqlite3_free(aBase);
   sqlite3_free(aOurs);
   sqlite3_free(aTheirs);
@@ -540,8 +575,9 @@ fail:
     *paKeptBase = 0;
     *pnKeptBase = 0;
   }
+  *ppMerged = 0;
   *pnMerged = 0;
-  return 0;
+  return rc;
 }
 
 static int copyConflictRecord(
@@ -554,15 +590,14 @@ static int copyConflictRecord(
   RecField *aFields = 0;
   MergeWinner *aWinners;
   int nFields = 0;
-  int i, j, nKeep = 0;
+  int i, j, nKeep = 0, rc;
 
   if( !pPolicy || pPolicy->nDropFields==0 ){
     *pnOut = nRecord;
     return doltliteDupBytes(pRecord, nRecord, ppOut);
   }
-  if( parseRecordFields(pRecord, nRecord, &aFields, &nFields)<0 ){
-    return SQLITE_CORRUPT;
-  }
+  rc = parseRecordFields(pRecord, nRecord, &aFields, &nFields);
+  if( rc!=SQLITE_OK ) return rc;
   aWinners = sqlite3_malloc((nFields+1)*sizeof(*aWinners));
   if( !aWinners ){
     sqlite3_free(aFields);
@@ -576,10 +611,10 @@ static int copyConflictRecord(
     aWinners[nKeep].pRec = pRecord;
     aWinners[nKeep++].pField = &aFields[i];
   }
-  *ppOut = buildMergedRecord(aWinners, nKeep, pnOut);
+  rc = buildMergedRecord(aWinners, nKeep, ppOut, pnOut);
   sqlite3_free(aWinners);
   sqlite3_free(aFields);
-  return *ppOut ? SQLITE_OK : SQLITE_NOMEM;
+  return rc;
 }
 
 static int mergeIndexRowDelta(
@@ -630,7 +665,7 @@ static int vbSidesDiffer(
   int *pbDiffer
 ){
   RecField *aL = 0, *aR = 0;
-  int nfL = 0, nfR = 0, nf, i;
+  int nfL = 0, nfR = 0, nf, i, rc;
 
   *pbDiffer = 0;
   if( bL!=bR ){
@@ -642,11 +677,12 @@ static int vbSidesDiffer(
     *pbDiffer = nL!=nR || (nL>0 && memcmp(pL, pR, nL)!=0);
     return SQLITE_OK;
   }
-  if( parseRecordFields(pL, nL, &aL, &nfL)<0
-   || parseRecordFields(pR, nR, &aR, &nfR)<0 ){
+  rc = parseRecordFields(pL, nL, &aL, &nfL);
+  if( rc==SQLITE_OK ) rc = parseRecordFields(pR, nR, &aR, &nfR);
+  if( rc!=SQLITE_OK ){
     sqlite3_free(aL);
     sqlite3_free(aR);
-    return SQLITE_CORRUPT;
+    return rc;
   }
   nf = nfL>nfR ? nfL : nfR;
   for(i=0; i<nf && !*pbDiffer; i++){
@@ -686,6 +722,25 @@ static int vbCheckChange(
   return SQLITE_OK;
 }
 
+static int mergeCanonicalInsert(
+  RowMergeCtx *ctx, const ThreeWayChange *p, const u8 *pVal, int nVal
+){
+  if( ctx->pTable && !ctx->isIntKey && pVal && nVal>0 ){
+    u8 *pOwned = 0;
+    int rc = doltliteDupBytes(pVal, nVal, &pOwned);
+    if( rc!=SQLITE_OK ) return rc;
+    rc = doltliteCanonicalRowValue(ctx->pTable, 0, &pOwned, &nVal);
+    if( rc==SQLITE_OK ){
+      rc = prollyMutMapInsert(ctx->pEdits, p->pKey, p->nKey, p->intKey,
+                              nVal>0 ? pOwned : 0, nVal);
+    }
+    sqlite3_free(pOwned);
+    return rc;
+  }
+  return prollyMutMapInsert(ctx->pEdits, p->pKey, p->nKey, p->intKey,
+                            pVal, nVal);
+}
+
 /* Building a virtual merge base: a conflicted cell keeps the base value and
 ** is recorded, as is a conflicted row, which keeps the base row whole. */
 static int vbKeepBase(
@@ -698,10 +753,13 @@ static int vbKeepBase(
    && !vbTableKeyless(ctx->pTable) && !mergeVbRowWhole(pForced) ){
     int *aKept = 0;
     int nKept = 0, nMerged = 0;
-    u8 *pMerged = tryCellMerge(ctx->pGeneratedTable, 0, &ctx->defaults,
+    u8 *pMerged = 0;
+    rc = tryCellMerge(ctx->pTable, ctx->pGeneratedTable, 0, &ctx->defaults,
         p->pBaseVal, p->nBaseVal, p->pOurVal, p->nOurVal,
-        p->pTheirVal, p->nTheirVal, pForced, &aKept, &nKept, &nMerged);
-    if( !pMerged ) return SQLITE_NOMEM;
+        p->pTheirVal, p->nTheirVal, pForced, &aKept, &nKept,
+        &pMerged, &nMerged);
+    if( rc!=SQLITE_OK ) return rc;
+    if( !pMerged ) return SQLITE_CORRUPT;
     rc = mergeFinishRecord(ctx->db, ctx->pTable, ctx->pGeneratedTable,
         &ctx->pGeneratedStmt, ctx->isIntKey, p->intKey, &pMerged, &nMerged);
     if( rc==SQLITE_OK ){
@@ -721,8 +779,7 @@ static int vbKeepBase(
     return rc;
   }
   if( p->pBaseVal ){
-    rc = prollyMutMapInsert(ctx->pEdits, p->pKey, p->nKey, p->intKey,
-                            p->pBaseVal, p->nBaseVal);
+    rc = mergeCanonicalInsert(ctx, p, p->pBaseVal, p->nBaseVal);
     if( rc==SQLITE_OK ){
       rc = mergeIndexRowDelta(ctx, p, bOurs, p->pOurVal, p->nOurVal,
                               1, p->pBaseVal, p->nBaseVal);
@@ -737,6 +794,195 @@ static int vbKeepBase(
     rc = mergeVbCollect(ctx->pVbCollect, ctx->pTable->zName, p, 1, 0, 0);
   }
   return rc;
+}
+
+static int rowMergeRecordConflict(
+  RowMergeCtx *ctx,
+  const ThreeWayChange *pChange,
+  const VbRow *pForced
+){
+  const u8 *pBase = pChange->pBaseVal;
+  const u8 *pOurs = pChange->pOurVal;
+  const u8 *pTheirs = pChange->pTheirVal;
+  int nBase = pChange->nBaseVal;
+  int nOurs = pChange->nOurVal;
+  int nTheirs = pChange->nTheirVal;
+  u8 *pBaseOwned = 0, *pOursOwned = 0, *pTheirsOwned = 0;
+  int rc = SQLITE_OK;
+
+  if( ctx->pVbCollect && ctx->pTable && !ctx->pPolicy ){
+    return vbKeepBase(ctx, pChange, pForced);
+  }
+  if( ctx->pGeneratedTable ){
+    rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+        &ctx->pGeneratedStmt, pChange->intKey, &pBase, &nBase, &pBaseOwned);
+    if( rc==SQLITE_OK ){
+      rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+          &ctx->pGeneratedStmt, pChange->intKey, &pOurs, &nOurs, &pOursOwned);
+    }
+    if( rc==SQLITE_OK ){
+      rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
+          &ctx->pGeneratedStmt, pChange->intKey,
+          &pTheirs, &nTheirs, &pTheirsOwned);
+    }
+    if( rc==SQLITE_OK && pOurs && nOurs>0
+     && (nOurs!=pChange->nOurVal
+      || memcmp(pOurs, pChange->pOurVal, nOurs)!=0) ){
+      rc = prollyMutMapInsert(ctx->pEdits,
+          pChange->pKey, pChange->nKey, pChange->intKey, pOurs, nOurs);
+      if( rc==SQLITE_OK ){
+        rc = mergeIndexRowDelta(ctx, pChange,
+            1, pChange->pOurVal, pChange->nOurVal, 1, pOurs, nOurs);
+      }
+    }
+  }
+  if( rc==SQLITE_OK ){
+    rc = DOLTLITE_GROW_ARRAY(&ctx->aConflicts, &ctx->nConflictsAlloc,
+                              ctx->nConflicts + 1, 16);
+  }
+  if( rc==SQLITE_OK ){
+    DoltliteConflictRow *cr = &ctx->aConflicts[ctx->nConflicts];
+    memset(cr, 0, sizeof(*cr));
+    cr->intKey = pChange->intKey;
+    if( pChange->pKey && pChange->nKey>0 ){
+      rc = doltliteDupBytes(pChange->pKey, pChange->nKey, &cr->pKey);
+      if( rc==SQLITE_OK ) cr->nKey = pChange->nKey;
+    }
+    if( rc==SQLITE_OK && pBase && nBase>0 ){
+      rc = copyConflictRecord(ctx->pPolicy, pBase, nBase,
+          &cr->pBaseVal, &cr->nBaseVal);
+    }
+    if( rc==SQLITE_OK && pOurs && nOurs>0 ){
+      rc = copyConflictRecord(ctx->pPolicy, pOurs, nOurs,
+          &cr->pOurVal, &cr->nOurVal);
+    }
+    if( rc==SQLITE_OK && pTheirs && nTheirs>0 ){
+      rc = copyConflictRecord(ctx->pPolicy, pTheirs, nTheirs,
+          &cr->pTheirVal, &cr->nTheirVal);
+    }
+    if( rc==SQLITE_OK ){
+      ctx->nConflicts++;
+    }else{
+      doltliteConflictRowFree(cr);
+    }
+  }
+  sqlite3_free(pBaseOwned);
+  sqlite3_free(pOursOwned);
+  sqlite3_free(pTheirsOwned);
+  return rc;
+}
+
+static int rowMergeConflictMM(
+  RowMergeCtx *ctx,
+  const ThreeWayChange *pChange,
+  const VbRow *pForced,
+  int *pbResolved
+){
+  u8 *pMerged = 0;
+  int nMerged = 0;
+  int rc;
+
+  *pbResolved = 0;
+  /* Both sides inserted this key. A unique index sorts 1 and 1.0
+  ** together. The integer fits in the key, so its value is empty;
+  ** the real is stored beside the key. The merged tree is ours. */
+  if( !pChange->pBaseVal || pChange->nBaseVal<=0 ){
+    int oursHas = pChange->pOurVal && pChange->nOurVal>0;
+    int theirsHas = pChange->pTheirVal && pChange->nTheirVal>0;
+    const u8 *pNum = 0;
+    int nNum = 0;
+    if( oursHas!=theirsHas ){
+      pNum = oursHas ? pChange->pOurVal : pChange->pTheirVal;
+      nNum = oursHas ? pChange->nOurVal : pChange->nTheirVal;
+    }
+    if( (!oursHas && !theirsHas)
+     || (!ctx->pTable && pNum && recordIsNumberOrNull(pNum, nNum))
+     || (oursHas && theirsHas
+         && recordsNumericallyEqual(&ctx->defaults,
+                                     pChange->pOurVal, pChange->nOurVal,
+                                     pChange->pTheirVal, pChange->nTheirVal)) ){
+      *pbResolved = 1;
+      return SQLITE_OK;
+    }
+  }
+
+  rc = tryCellMerge(ctx->pTable, ctx->pGeneratedTable, ctx->pPolicy, &ctx->defaults,
+      pChange->pBaseVal, pChange->nBaseVal,
+      pChange->pOurVal, pChange->nOurVal,
+      pChange->pTheirVal, pChange->nTheirVal,
+      pForced, 0, 0, &pMerged, &nMerged);
+  if( rc!=SQLITE_OK ) return rc;
+
+  if( pMerged ){
+    rc = mergeFinishRecord(ctx->db, ctx->pTable, ctx->pGeneratedTable,
+         &ctx->pGeneratedStmt, ctx->isIntKey, pChange->intKey,
+         &pMerged, &nMerged);
+    if( rc==SQLITE_OK ){
+      rc = prollyMutMapInsert(ctx->pEdits,
+          pChange->pKey, pChange->nKey, pChange->intKey, pMerged, nMerged);
+    }
+    if( rc==SQLITE_OK ){
+      rc = mergeIndexRowDelta(ctx, pChange,
+          1, pChange->pOurVal, pChange->nOurVal, 1, pMerged, nMerged);
+    }
+    sqlite3_free(pMerged);
+    *pbResolved = 1;
+    return rc;
+  }
+
+  if( catalogRowNamedByDualRename(ctx->pPolicy,
+                                  pChange->pBaseVal, pChange->nBaseVal) ){
+    *pbResolved = 1;
+  }
+  return SQLITE_OK;
+}
+
+static int rowMergeConflictDM(
+  RowMergeCtx *ctx,
+  const ThreeWayChange *pChange,
+  int *pbResolved
+){
+  int rc = SQLITE_OK;
+  *pbResolved = 0;
+
+  if( ctx->pPolicy && ctx->pPolicy->nDeleteCompareFields>0 ){
+    const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal : pChange->pTheirVal;
+    int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
+    int bSharedEqual = 0;
+    rc = recordsEqualFields(&ctx->defaults,
+        pChange->pBaseVal, pChange->nBaseVal, pSurv, nSurv,
+        ctx->pPolicy->aiDeleteCompareFields, ctx->pPolicy->nDeleteCompareFields,
+        ctx->pPolicy->aiDropFields,
+        (pChange->pOurVal!=0)==ctx->pPolicy->bSchemaIsTheirs
+          ? ctx->pPolicy->nDropFields : 0, &bSharedEqual);
+    if( rc!=SQLITE_OK ) return rc;
+    if( bSharedEqual ){
+      if( pChange->pOurVal && !pChange->pTheirVal ){
+        rc = prollyMutMapDelete(ctx->pEdits,
+            pChange->pKey, pChange->nKey, pChange->intKey);
+        if( rc==SQLITE_OK ){
+          rc = mergeIndexRowDelta(ctx, pChange,
+              1, pChange->pOurVal, pChange->nOurVal, 0, 0, 0);
+        }
+      }
+      *pbResolved = 1;
+      return rc;
+    }
+  }
+
+  /* Policy-named catalog row (rename vs drop): rename wins, as Dolt.
+  ** Inferring here would also pick a winner for a dual rename. */
+  if( catalogRowNamedByPolicy(ctx->pPolicy,
+                              pChange->pBaseVal, pChange->nBaseVal) ){
+    const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal : pChange->pTheirVal;
+    int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
+    if( pSurv && nSurv>0 ){
+      *pbResolved = 1;
+      return prollyMutMapInsert(ctx->pEdits,
+          pChange->pKey, pChange->nKey, pChange->intKey, pSurv, nSurv);
+    }
+  }
+  return SQLITE_OK;
 }
 
 static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
@@ -769,8 +1015,7 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
       rc = vbCheckChange(ctx, pChange, pForced, &change, &bConflict);
       if( rc!=SQLITE_OK ) return rc;
       if( bConflict ){
-        pChange = &change;
-        goto record_conflict;
+        return rowMergeRecordConflict(ctx, &change, pForced);
       }
     }
   }
@@ -802,42 +1047,25 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
     case THREE_WAY_LEFT_DELETE:
       break;
 
-    case THREE_WAY_RIGHT_ADD: {
-      const u8 *pTheirs;
-      int nTheirs;
-      u8 *pOwned;
-
-      pTheirs = pChange->pTheirVal;
-      nTheirs = pChange->nTheirVal;
-      rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-          &ctx->pGeneratedStmt, pChange->intKey, &pTheirs, &nTheirs, &pOwned);
-      if( rc!=SQLITE_OK ) return rc;
-      rc = prollyMutMapInsert(ctx->pEdits,
-          pChange->pKey, pChange->nKey, pChange->intKey,
-          pTheirs, nTheirs);
-      if( rc==SQLITE_OK ){
-        rc = mergeIndexRowDelta(ctx, pChange, 0, 0, 0, 1, pTheirs, nTheirs);
-      }
-      sqlite3_free(pOwned);
-      break;
-    }
-
+    case THREE_WAY_RIGHT_ADD:
     case THREE_WAY_RIGHT_MODIFY: {
-      const u8 *pTheirs;
-      int nTheirs;
+      const u8 *pTheirs = pChange->pTheirVal;
+      int nTheirs = pChange->nTheirVal;
+      int hasOld = (pChange->type==THREE_WAY_RIGHT_MODIFY);
       u8 *pOwned;
 
-      pTheirs = pChange->pTheirVal;
-      nTheirs = pChange->nTheirVal;
       rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
           &ctx->pGeneratedStmt, pChange->intKey, &pTheirs, &nTheirs, &pOwned);
       if( rc!=SQLITE_OK ) return rc;
-      rc = prollyMutMapInsert(ctx->pEdits,
-          pChange->pKey, pChange->nKey, pChange->intKey,
-          pTheirs, nTheirs);
+      rc = ctx->pVbCheck
+          ? mergeCanonicalInsert(ctx, pChange, pTheirs, nTheirs)
+          : prollyMutMapInsert(ctx->pEdits,
+                pChange->pKey, pChange->nKey, pChange->intKey,
+                pTheirs, nTheirs);
       if( rc==SQLITE_OK ){
         rc = mergeIndexRowDelta(ctx, pChange,
-            1, pChange->pBaseVal, pChange->nBaseVal, 1, pTheirs, nTheirs);
+            hasOld, hasOld ? pChange->pBaseVal : 0,
+            hasOld ? pChange->nBaseVal : 0, 1, pTheirs, nTheirs);
       }
       sqlite3_free(pOwned);
       break;
@@ -856,185 +1084,19 @@ static int rowMergeChange(void *pCtx, const ThreeWayChange *pChange){
       break;
 
     case THREE_WAY_CONFLICT_MM: {
-
-      u8 *pMerged = 0;
-      int nMerged = 0;
-      const u8 *pOurs = pChange->pOurVal;
-      const u8 *pTheirs = pChange->pTheirVal;
-      int nOurs = pChange->nOurVal;
-      int nTheirs = pChange->nTheirVal;
-
-      /* Both sides inserted this key. A unique index sorts 1 and 1.0
-      ** together. The integer fits in the key, so its value is empty;
-      ** the real is stored beside the key. The merged tree is ours. */
-      if( !pChange->pBaseVal || pChange->nBaseVal<=0 ){
-        int oursHas = pChange->pOurVal && pChange->nOurVal>0;
-        int theirsHas = pChange->pTheirVal && pChange->nTheirVal>0;
-        const u8 *pNum = 0;
-        int nNum = 0;
-        if( oursHas!=theirsHas ){
-          pNum = oursHas ? pChange->pOurVal : pChange->pTheirVal;
-          nNum = oursHas ? pChange->nOurVal : pChange->nTheirVal;
-        }
-        if( (!oursHas && !theirsHas)
-         || (!ctx->pTable && pNum && recordIsNumberOrNull(pNum, nNum))
-         || (oursHas && theirsHas
-             && recordsNumericallyEqual(&ctx->defaults,
-                                         pChange->pOurVal, pChange->nOurVal,
-                                         pChange->pTheirVal,
-                                         pChange->nTheirVal)) ){
-          break;
-        }
+      int bResolved = 0;
+      rc = rowMergeConflictMM(ctx, pChange, pForced, &bResolved);
+      if( rc==SQLITE_OK && !bResolved ){
+        rc = rowMergeRecordConflict(ctx, pChange, pForced);
       }
-
-      pMerged = tryCellMerge(
-          ctx->pGeneratedTable, ctx->pPolicy, &ctx->defaults,
-          pChange->pBaseVal, pChange->nBaseVal,
-          pOurs, nOurs, pTheirs, nTheirs, pForced, 0, 0, &nMerged);
-
-      if( pMerged ){
-        rc = mergeFinishRecord(ctx->db, ctx->pTable, ctx->pGeneratedTable,
-             &ctx->pGeneratedStmt, ctx->isIntKey, pChange->intKey,
-             &pMerged, &nMerged);
-        if( rc!=SQLITE_OK ){
-          sqlite3_free(pMerged);
-          return rc;
-        }
-        rc = prollyMutMapInsert(ctx->pEdits,
-            pChange->pKey, pChange->nKey, pChange->intKey,
-            pMerged, nMerged);
-        if( rc==SQLITE_OK ){
-          rc = mergeIndexRowDelta(ctx, pChange,
-              1, pChange->pOurVal, pChange->nOurVal, 1, pMerged, nMerged);
-        }
-        sqlite3_free(pMerged);
-        break;
-      }
-
-      if( catalogRowNamedByDualRename(ctx->pPolicy,
-                                      pChange->pBaseVal, pChange->nBaseVal) ){
-        break;
-      }
-
+      break;
     }
-    deliberate_fall_through
+
     case THREE_WAY_CONFLICT_DM: {
-
-      if( pChange->type==THREE_WAY_CONFLICT_DM && ctx->pPolicy
-       && ctx->pPolicy->nDeleteCompareFields>0 ){
-        const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal
-                                           : pChange->pTheirVal;
-        int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
-        int bSharedEqual = 0;
-        rc = recordsEqualFields(
-            &ctx->defaults,
-            pChange->pBaseVal, pChange->nBaseVal,
-            pSurv, nSurv, ctx->pPolicy->aiDeleteCompareFields,
-            ctx->pPolicy->nDeleteCompareFields,
-            ctx->pPolicy->aiDropFields,
-            (pChange->pOurVal!=0)==ctx->pPolicy->bSchemaIsTheirs
-              ? ctx->pPolicy->nDropFields : 0, &bSharedEqual);
-        if( rc!=SQLITE_OK ) return rc;
-        if( bSharedEqual ){
-          if( pChange->pOurVal && !pChange->pTheirVal ){
-            rc = prollyMutMapDelete(ctx->pEdits,
-                pChange->pKey, pChange->nKey, pChange->intKey);
-            if( rc==SQLITE_OK ){
-              rc = mergeIndexRowDelta(ctx, pChange,
-                  1, pChange->pOurVal, pChange->nOurVal, 0, 0, 0);
-            }
-          }
-          break;
-        }
-      }
-
-      /* Policy-named catalog row (rename vs drop): rename wins, as Dolt.
-      ** Inferring here would also pick a winner for a dual rename. */
-      if( pChange->type==THREE_WAY_CONFLICT_DM
-       && catalogRowNamedByPolicy(ctx->pPolicy,
-                                  pChange->pBaseVal, pChange->nBaseVal) ){
-        const u8 *pSurv = pChange->pOurVal ? pChange->pOurVal
-                                           : pChange->pTheirVal;
-        int nSurv = pChange->pOurVal ? pChange->nOurVal : pChange->nTheirVal;
-        if( pSurv && nSurv>0 ){
-          rc = prollyMutMapInsert(ctx->pEdits,
-              pChange->pKey, pChange->nKey, pChange->intKey, pSurv, nSurv);
-          break;
-        }
-      }
-
-record_conflict:
-      if( ctx->pVbCollect && ctx->pTable && !ctx->pPolicy ){
-        return vbKeepBase(ctx, pChange, pForced);
-      }
-      {
-        const u8 *pBase = pChange->pBaseVal;
-        const u8 *pOurs = pChange->pOurVal;
-        const u8 *pTheirs = pChange->pTheirVal;
-        int nBase = pChange->nBaseVal;
-        int nOurs = pChange->nOurVal;
-        int nTheirs = pChange->nTheirVal;
-        u8 *pBaseOwned = 0, *pOursOwned = 0, *pTheirsOwned = 0;
-
-        if( ctx->pGeneratedTable ){
-          rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-              &ctx->pGeneratedStmt, pChange->intKey,
-              &pBase, &nBase, &pBaseOwned);
-          if( rc==SQLITE_OK ){
-            rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-                &ctx->pGeneratedStmt, pChange->intKey,
-                &pOurs, &nOurs, &pOursOwned);
-          }
-          if( rc==SQLITE_OK ){
-            rc = mergeGeneratedSideRow(ctx->db, ctx->pGeneratedTable,
-                &ctx->pGeneratedStmt, pChange->intKey,
-                &pTheirs, &nTheirs, &pTheirsOwned);
-          }
-          if( rc==SQLITE_OK && pOurs && nOurs>0
-           && (nOurs!=pChange->nOurVal
-            || memcmp(pOurs, pChange->pOurVal, nOurs)!=0) ){
-            rc = prollyMutMapInsert(ctx->pEdits,
-                pChange->pKey, pChange->nKey, pChange->intKey, pOurs, nOurs);
-            if( rc==SQLITE_OK ){
-              rc = mergeIndexRowDelta(ctx, pChange,
-                  1, pChange->pOurVal, pChange->nOurVal, 1, pOurs, nOurs);
-            }
-          }
-        }
-        if( rc==SQLITE_OK ){
-          rc = DOLTLITE_GROW_ARRAY(&ctx->aConflicts, &ctx->nConflictsAlloc,
-                                    ctx->nConflicts + 1, 16);
-        }
-        if( rc==SQLITE_OK ){
-          DoltliteConflictRow *cr = &ctx->aConflicts[ctx->nConflicts];
-          memset(cr, 0, sizeof(*cr));
-          cr->intKey = pChange->intKey;
-          if( pChange->pKey && pChange->nKey>0 ){
-            rc = doltliteDupBytes(pChange->pKey, pChange->nKey, &cr->pKey);
-            if( rc==SQLITE_OK ) cr->nKey = pChange->nKey;
-          }
-          if( rc==SQLITE_OK && pBase && nBase>0 ){
-            rc = copyConflictRecord(ctx->pPolicy, pBase, nBase,
-                &cr->pBaseVal, &cr->nBaseVal);
-          }
-          if( rc==SQLITE_OK && pOurs && nOurs>0 ){
-            rc = copyConflictRecord(ctx->pPolicy, pOurs, nOurs,
-                &cr->pOurVal, &cr->nOurVal);
-          }
-          if( rc==SQLITE_OK && pTheirs && nTheirs>0 ){
-            rc = copyConflictRecord(ctx->pPolicy, pTheirs, nTheirs,
-                &cr->pTheirVal, &cr->nTheirVal);
-          }
-          if( rc==SQLITE_OK ){
-            ctx->nConflicts++;
-          }else{
-            doltliteConflictRowFree(cr);
-          }
-        }
-        sqlite3_free(pBaseOwned);
-        sqlite3_free(pOursOwned);
-        sqlite3_free(pTheirsOwned);
-        if( rc!=SQLITE_OK ) return rc;
+      int bResolved = 0;
+      rc = rowMergeConflictDM(ctx, pChange, &bResolved);
+      if( rc==SQLITE_OK && !bResolved ){
+        rc = rowMergeRecordConflict(ctx, pChange, pForced);
       }
       break;
     }
@@ -1047,6 +1109,7 @@ static int rowMergeCallback(void *pCtx, const ThreeWayChange *pChange){
   return mergeWithKeyRecords(ctx->db,
       ctx->pTable && !ctx->isIntKey ? ctx->pTable->zName : 0,
       ctx->pPolicy && ctx->pPolicy->nDropFields>0,
+      ctx->pVbCheck!=0,
       pChange, rowMergeChange, pCtx);
 }
 
@@ -1070,8 +1133,8 @@ static int layoutFitsRow(
   RecField *aF = 0, *aAnc = 0;
   int nF = 0, nAncF = 0, p, last = -1, bFits = 0;
 
-  if( parseRecordFields(pRec, nRec, &aF, &nF)<0 ) return 1;
-  if( parseRecordFields(pAnc, nAnc, &aAnc, &nAncF)<0 ){
+  if( parseRecordFields(pRec, nRec, &aF, &nF)!=SQLITE_OK ) return 1;
+  if( parseRecordFields(pAnc, nAnc, &aAnc, &nAncF)!=SQLITE_OK ){
     sqlite3_free(aF);
     return 1;
   }
@@ -1118,6 +1181,34 @@ static int layoutFitsRow(
 ** ancestor schema, so any row this layout cannot explain as a drop and
 ** re-add is ambiguous even if this side rewrote it. Otherwise only a row
 ** still byte-for-byte from the ancestor counts. */
+typedef struct LayoutWalkCtx LayoutWalkCtx;
+struct LayoutWalkCtx {
+  const MergeLayout *pLayout;
+  u8 *aTailOk;
+  int bOtherUnchanged;
+  int bKept;
+  int bNameSeen;
+  int bSlotSeen;
+  int bUnfit;
+};
+
+static int keptAncestorRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  LayoutWalkCtx *p = (LayoutWalkCtx*)pCtx;
+  (void)pAncInfo; (void)pSideInfo;
+  if( (p->bOtherUnchanged || (nSideVal==nAncVal
+                              && memcmp(pSideVal, pAncVal, nAncVal)==0))
+   && !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
+                      p->pLayout, p->aTailOk) ){
+    p->bKept = 1;
+    return SQLITE_DONE;
+  }
+  return SQLITE_OK;
+}
+
 static int mergeSideKeptAncestorRow(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -1128,48 +1219,58 @@ static int mergeSideKeptAncestorRow(
   int bOtherUnchanged,
   int *pbKept
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  ProllyCursor ancCur, sideCur;
-  u8 *aTailOk = 0;
-  int res = 0;
+  LayoutWalkCtx ctx;
   int rc;
 
   *pbKept = 0;
-  if( !cs || !pCache || prollyHashIsEmpty(pAncRoot) ) return SQLITE_OK;
-  if( prollyHashIsEmpty(pSideRoot) ) return SQLITE_OK;
-  aTailOk = sqlite3_malloc64((u64)pLayout->nCol + 1);
-  if( !aTailOk ) return SQLITE_NOMEM;
-  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
-  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
-  rc = prollyCursorFirst(&ancCur, &res);
-  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
-    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
-    if( ancFlags & PROLLY_NODE_INTKEY ){
-      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-    }else{
-      prollyCursorKey(&ancCur, &pKey, &nKey);
-      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-    }
-    if( rc!=SQLITE_OK ) break;
-    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-      if( (bOtherUnchanged || (nSideVal==nAncVal
-                              && memcmp(pSideVal, pAncVal, nAncVal)==0))
-       && !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
-                          pLayout, aTailOk) ){
-        *pbKept = 1;
-        break;
+  if( prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot) ){
+    return SQLITE_OK;
+  }
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pLayout = pLayout;
+  ctx.bOtherUnchanged = bOtherUnchanged;
+  ctx.aTailOk = sqlite3_malloc64((u64)pLayout->nCol + 1);
+  if( !ctx.aTailOk ) return SQLITE_NOMEM;
+  rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                           MERGE_WALK_RAW, keptAncestorRowCb, &ctx);
+  sqlite3_free(ctx.aTailOk);
+  *pbKept = ctx.bKept;
+  return rc;
+}
+
+static int movedReuseRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  LayoutWalkCtx *p = (LayoutWalkCtx*)pCtx;
+  const MergeLayout *pL = p->pLayout;
+  (void)pAncInfo; (void)pSideInfo;
+  if( p->bOtherUnchanged
+   || (nSideVal==nAncVal && memcmp(pSideVal, pAncVal, nAncVal)==0) ){
+    RecField *aF = 0, *aA = 0;
+    int nF = 0, nA = 0, bByName = 1, bBySlot = 1, i;
+    if( parseRecordFields(pSideVal, nSideVal, &aF, &nF)==SQLITE_OK
+     && parseRecordFields(pAncVal, nAncVal, &aA, &nA)==SQLITE_OK ){
+      for(i=0; i<pL->nCol && i<pL->nAnc; i++){
+        const MergeLayoutCol *pC = &pL->aCol[i];
+        if( pC->iSrcSlot<0 || pC->iSrcSlot==i ) continue;
+        bByName = bByName && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
+            pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[pC->iSrcSlot]);
+        bBySlot = bBySlot && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
+            pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[i]);
+      }
+      if( bByName && !bBySlot ) p->bNameSeen = 1;
+      if( bBySlot && !bByName ) p->bSlotSeen = 1;
+      if( !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
+                         pL, p->aTailOk) ){
+        p->bUnfit = 1;
       }
     }
-    rc = prollyCursorNext(&ancCur);
+    sqlite3_free(aF);
+    sqlite3_free(aA);
   }
-  prollyCursorClose(&ancCur);
-  prollyCursorClose(&sideCur);
-  sqlite3_free(aTailOk);
-  return rc;
+  return p->bSlotSeen ? SQLITE_DONE : SQLITE_OK;
 }
 
 /* Columns that kept their name but changed slot read two ways: by name (a
@@ -1188,71 +1289,28 @@ static int mergeMovedColumnsReuseSlots(
   int bOtherUnchanged,
   int *pbReuses
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
-  ProllyCursor ancCur, sideCur;
-  u8 *aTailOk = 0;
-  int nMoved = 0, bNameSeen = 0, bSlotSeen = 0, bUnfit = 0;
-  int p, res = 0, rc;
+  LayoutWalkCtx ctx;
+  int nMoved = 0, p, rc;
 
   for(p=0; p<pL->nCol && p<pL->nAnc; p++){
     if( pL->aCol[p].iSrcSlot>=0 && pL->aCol[p].iSrcSlot!=p ) nMoved++;
   }
   if( nMoved==0 ) return -1;
   *pbReuses = 0;
-  if( !cs || !pCache || prollyHashIsEmpty(pAncRoot)
-   || prollyHashIsEmpty(pSideRoot) ){
+  if( prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot) ){
     return SQLITE_OK;
   }
-  aTailOk = sqlite3_malloc64((u64)pL->nCol + 1);
-  if( !aTailOk ) return SQLITE_NOMEM;
-  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
-  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
-  rc = prollyCursorFirst(&ancCur, &res);
-  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) && !bSlotSeen ){
-    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
-    if( ancFlags & PROLLY_NODE_INTKEY ){
-      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-    }else{
-      prollyCursorKey(&ancCur, &pKey, &nKey);
-      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-    }
-    if( rc!=SQLITE_OK ) break;
-    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-      prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-      if( bOtherUnchanged
-       || (nSideVal==nAncVal && memcmp(pSideVal, pAncVal, nAncVal)==0) ){
-        RecField *aF = 0, *aA = 0;
-        int nF = 0, nA = 0, bByName = 1, bBySlot = 1;
-        if( parseRecordFields(pSideVal, nSideVal, &aF, &nF)>=0
-         && parseRecordFields(pAncVal, nAncVal, &aA, &nA)>=0 ){
-          for(p=0; p<pL->nCol && p<pL->nAnc; p++){
-            const MergeLayoutCol *pC = &pL->aCol[p];
-            if( pC->iSrcSlot<0 || pC->iSrcSlot==p ) continue;
-            bByName = bByName && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
-                pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[pC->iSrcSlot]);
-            bBySlot = bBySlot && layoutCellsMatch(pSideVal, nSideVal, aF, nF,
-                pC->iField, pAncVal, nAncVal, aA, nA, pL->aAncField[p]);
-          }
-          if( bByName && !bBySlot ) bNameSeen = 1;
-          if( bBySlot && !bByName ) bSlotSeen = 1;
-          if( !layoutFitsRow(pSideVal, nSideVal, pAncVal, nAncVal,
-                             pL, aTailOk) ){
-            bUnfit = 1;
-          }
-        }
-        sqlite3_free(aF);
-        sqlite3_free(aA);
-      }
-    }
-    rc = prollyCursorNext(&ancCur);
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pLayout = pL;
+  ctx.bOtherUnchanged = bOtherUnchanged;
+  ctx.aTailOk = sqlite3_malloc64((u64)pL->nCol + 1);
+  if( !ctx.aTailOk ) return SQLITE_NOMEM;
+  rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                           MERGE_WALK_RAW, movedReuseRowCb, &ctx);
+  sqlite3_free(ctx.aTailOk);
+  if( rc==SQLITE_OK ){
+    *pbReuses = ctx.bSlotSeen || (ctx.bUnfit && !ctx.bNameSeen);
   }
-  prollyCursorClose(&ancCur);
-  prollyCursorClose(&sideCur);
-  sqlite3_free(aTailOk);
-  if( rc==SQLITE_OK ) *pbReuses = bSlotSeen || (bUnfit && !bNameSeen);
   return rc;
 }
 
@@ -1392,6 +1450,43 @@ static int assignColumnsByCells(
   return 1;
 }
 
+typedef struct DroppedNameWalkCtx DroppedNameWalkCtx;
+struct DroppedNameWalkCtx {
+  const DoltliteColInfo *pAncCi;
+  const DoltliteColInfo *pSideCi;
+  int *aAssign;
+  int sawName;
+  int sawAssign;
+};
+
+static int droppedNameRowCb(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+){
+  DroppedNameWalkCtx *p = (DroppedNameWalkCtx*)pCtx;
+  if( rowFitsColumnNames(p->pSideCi, p->pAncCi, pSideVal, nSideVal, pSideInfo,
+                         pAncVal, nAncVal, pAncInfo) ){
+    p->sawName = 1;
+  }else if( !p->sawAssign ){
+    p->sawAssign = assignColumnsByCells(
+        p->pSideCi, p->pAncCi, pSideVal, nSideVal, pSideInfo,
+        pAncVal, nAncVal, pAncInfo, p->aAssign);
+  }else{
+    int *aTmp = sqlite3_malloc(p->pSideCi->nCol * (int)sizeof(int));
+    int i, same = 1;
+    if( !aTmp ) return SQLITE_NOMEM;
+    if( assignColumnsByCells(p->pSideCi, p->pAncCi, pSideVal, nSideVal, pSideInfo,
+                             pAncVal, nAncVal, pAncInfo, aTmp) ){
+      for(i=0; i<p->pSideCi->nCol; i++) if( aTmp[i]!=p->aAssign[i] ) same = 0;
+      if( !same ) p->sawAssign = 0;
+    }
+    sqlite3_free(aTmp);
+    if( !p->sawAssign ) return SQLITE_DONE;
+  }
+  return SQLITE_OK;
+}
+
 int mergeRenameHoldingDroppedName(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -1405,20 +1500,15 @@ int mergeRenameHoldingDroppedName(
   int nSide,
   char **pzReused
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
-  ProllyCache *pCache = doltliteGetCache(db);
   DoltliteColInfo ancCi, sideCi;
-  ProllyCursor ancCur, sideCur;
-  DoltliteRecordInfo ancInfo, sideInfo;
+  DroppedNameWalkCtx ctx;
   int *aAssign = 0;
-  int sawName = 0, sawAssign = 0;
-  int ancInit = 0, sideInit = 0;
-  int i, res = 0, rc = SQLITE_OK;
+  int i, rc = SQLITE_OK;
 
   if( pzReused ) *pzReused = 0;
   memset(&ancCi, 0, sizeof(ancCi));
   memset(&sideCi, 0, sizeof(sideCi));
-  if( !cs || !pCache || !zAncSql || !zSideSql || !zTable ) return SQLITE_OK;
+  if( !zAncSql || !zSideSql || !zTable ) return SQLITE_OK;
   if( prollyHashIsEmpty(pAncRoot) || prollyHashIsEmpty(pSideRoot) ){
     return SQLITE_OK;
   }
@@ -1438,53 +1528,13 @@ int mergeRenameHoldingDroppedName(
   if( i!=1 ) goto done;
   aAssign = sqlite3_malloc(sideCi.nCol * (int)sizeof(int));
   if( !aAssign ){ rc = SQLITE_NOMEM; goto done; }
-  doltliteRecordInfoInit(&ancInfo);
-  doltliteRecordInfoInit(&sideInfo);
-  prollyCursorInit(&ancCur, cs, pCache, pAncRoot, ancFlags);
-  prollyCursorInit(&sideCur, cs, pCache, pSideRoot, sideFlags);
-  ancInit = 1;
-  sideInit = 1;
-  rc = prollyCursorFirst(&ancCur, &res);
-  while( rc==SQLITE_OK && !res && prollyCursorIsValid(&ancCur) ){
-    const u8 *pAncVal = 0, *pSideVal = 0, *pKey = 0;
-    int nAncVal = 0, nSideVal = 0, nKey = 0, sideRes = 0;
-    prollyCursorValue(&ancCur, &pAncVal, &nAncVal);
-    if( (ancFlags & PROLLY_NODE_INTKEY)!=0 ){
-      rc = prollyCursorSeekInt(&sideCur, prollyCursorIntKey(&ancCur), &sideRes);
-    }else{
-      prollyCursorKey(&ancCur, &pKey, &nKey);
-      rc = prollyCursorSeekBlob(&sideCur, pKey, nKey, &sideRes);
-    }
-    if( rc!=SQLITE_OK ) break;
-    if( sideRes==0 && prollyCursorIsValid(&sideCur) ){
-      prollyCursorValue(&sideCur, &pSideVal, &nSideVal);
-      doltliteParseRecord(pAncVal, nAncVal, &ancInfo);
-      doltliteParseRecord(pSideVal, nSideVal, &sideInfo);
-      if( rowFitsColumnNames(&sideCi, &ancCi, pSideVal, nSideVal, &sideInfo,
-                             pAncVal, nAncVal, &ancInfo) ){
-        sawName = 1;
-      }else if( !sawAssign ){
-        sawAssign = assignColumnsByCells(
-            &sideCi, &ancCi, pSideVal, nSideVal, &sideInfo,
-            pAncVal, nAncVal, &ancInfo, aAssign);
-      }else{
-        int *aTmp = sqlite3_malloc(sideCi.nCol * (int)sizeof(int));
-        int same = 1;
-        if( !aTmp ){ rc = SQLITE_NOMEM; break; }
-        if( assignColumnsByCells(&sideCi, &ancCi, pSideVal, nSideVal, &sideInfo,
-                                 pAncVal, nAncVal, &ancInfo, aTmp) ){
-          for(i=0; i<sideCi.nCol; i++) if( aTmp[i]!=aAssign[i] ) same = 0;
-          if( !same ) sawAssign = 0;
-        }
-        sqlite3_free(aTmp);
-        if( !sawAssign ) break;
-      }
-    }
-    rc = prollyCursorNext(&ancCur);
-  }
-  doltliteRecordInfoClear(&ancInfo);
-  doltliteRecordInfoClear(&sideInfo);
-  if( rc==SQLITE_OK && !sawName && sawAssign && pzReused ){
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.pAncCi = &ancCi;
+  ctx.pSideCi = &sideCi;
+  ctx.aAssign = aAssign;
+  rc = mergeWalkSharedRows(db, pAncRoot, pSideRoot, ancFlags, sideFlags,
+                           MERGE_WALK_PARSE_LENIENT, droppedNameRowCb, &ctx);
+  if( rc==SQLITE_OK && !ctx.sawName && ctx.sawAssign && pzReused ){
     const char *zReuse = 0;
     for(i=0; i<sideCi.nCol; i++){
       int k = colInfoIndex(&ancCi, sideCi.azName[i]);
@@ -1497,8 +1547,6 @@ int mergeRenameHoldingDroppedName(
     }
   }
 done:
-  if( ancInit ) prollyCursorClose(&ancCur);
-  if( sideInit ) prollyCursorClose(&sideCur);
   sqlite3_free(aAssign);
   doltliteFreeColInfo(&ancCi);
   doltliteFreeColInfo(&sideCi);
@@ -1515,6 +1563,8 @@ int mergeRowEditsColumn(
   u8 otherFlags,
   int iAncField,
   int iOtherField,
+  const MergeDefaultFields *pAncDef,
+  const MergeDefaultFields *pOtherDef,
   int bNonNullOnly,
   int *pbEdited
 ){
@@ -1537,24 +1587,32 @@ int mergeRowEditsColumn(
   while( (rc = prollyDiffIterStep(&iter, &pChange))==SQLITE_ROW ){
     RecField *aOld = 0;
     RecField *aNew = 0;
-    static const RecField kNullField = { 0, 0, 0 };
     int nOld = 0, nNew = 0;
+    const u8 *pOldRec = pChange->pOldVal;
+    const u8 *pNewRec = pChange->pNewVal;
+    RecField *fOld, *fNew;
     if( pChange->type!=PROLLY_DIFF_MODIFY ) continue;
-    if( pChange->nOldVal>0
-     && parseRecordFields(pChange->pOldVal, pChange->nOldVal, &aOld, &nOld)<0 ){
-      continue;
+    if( pChange->nOldVal>0 ){
+      rc = parseRecordFields(pChange->pOldVal, pChange->nOldVal, &aOld, &nOld);
+      if( rc==SQLITE_NOMEM ) break;
+      if( rc!=SQLITE_OK ) continue;
     }
-    if( pChange->nNewVal>0
-     && parseRecordFields(pChange->pNewVal, pChange->nNewVal, &aNew, &nNew)<0 ){
-      sqlite3_free(aOld);
-      continue;
+    if( pChange->nNewVal>0 ){
+      rc = parseRecordFields(pChange->pNewVal, pChange->nNewVal, &aNew, &nNew);
+      if( rc!=SQLITE_OK ){
+        sqlite3_free(aOld);
+        if( rc==SQLITE_NOMEM ) break;
+        continue;
+      }
     }
-    if( !bNonNullOnly || (iOtherField<nNew && aNew[iOtherField].st!=0) ){
-      const RecField *fOld = iAncField<nOld ? &aOld[iAncField] : &kNullField;
-      const RecField *fNew = iOtherField<nNew ? &aNew[iOtherField] : &kNullField;
+    if( iAncField<nOld ){ fOld = &aOld[iAncField]; }
+    else{ mergeDefaultField(pAncDef, iAncField, &pOldRec, &fOld); }
+    if( iOtherField<nNew ){ fNew = &aNew[iOtherField]; }
+    else{ mergeDefaultField(pOtherDef, iOtherField, &pNewRec, &fNew); }
+    if( !bNonNullOnly || fNew->st!=0 ){
       /* A DROP COLUMN rewrite re-encodes the untouched cells it keeps. */
-      if( fieldEquals(pChange->pOldVal, fOld, pChange->pNewVal, fNew)!=0
-       && !fieldNumbersEqual(pChange->pOldVal, fOld, pChange->pNewVal, fNew) ){
+      if( fieldEquals(pOldRec, fOld, pNewRec, fNew)!=0
+       && !fieldNumbersEqual(pOldRec, fOld, pNewRec, fNew) ){
         *pbEdited = 1;
       }
     }
@@ -1566,6 +1624,26 @@ int mergeRowEditsColumn(
   return rc==SQLITE_ROW || rc==SQLITE_DONE ? SQLITE_OK : rc;
 }
 
+static int mergeDefaultFieldsParse(MergeDefaultFields *pOut){
+  int rc = SQLITE_OK;
+  if( pOut->pRec ){
+    rc = parseRecordFields(pOut->pRec, pOut->nRec,
+                           &pOut->aFields, &pOut->nFields);
+    if( rc!=SQLITE_OK ) mergeDefaultFieldsFree(pOut);
+  }
+  return rc;
+}
+
+int mergeDefaultFieldsInitFromColInfo(
+  const DoltliteColInfo *ci,
+  MergeDefaultFields *pOut
+){
+  int rc;
+  memset(pOut, 0, sizeof(*pOut));
+  rc = mergeDefaultRecordInitFromColInfo(ci, &pOut->pRec, &pOut->nRec);
+  return rc==SQLITE_OK ? mergeDefaultFieldsParse(pOut) : rc;
+}
+
 static int mergeDefaultFieldsInit(
   sqlite3 *db,
   Table *pTab,
@@ -1574,13 +1652,7 @@ static int mergeDefaultFieldsInit(
   int rc;
   memset(pOut, 0, sizeof(*pOut));
   rc = mergeDefaultRecordInit(db, pTab, &pOut->pRec, &pOut->nRec);
-  if( rc==SQLITE_OK && pOut->pRec
-   && parseRecordFields(pOut->pRec, pOut->nRec,
-                        &pOut->aFields, &pOut->nFields)<0 ){
-    mergeDefaultFieldsFree(pOut);
-    return SQLITE_NOMEM;
-  }
-  return rc;
+  return rc==SQLITE_OK ? mergeDefaultFieldsParse(pOut) : rc;
 }
 
 static void freeRowMergeCtx(RowMergeCtx *ctx){
@@ -1636,7 +1708,9 @@ int mergeTableRows(
   ctx.db = db;
   ctx.pTable = pTab;
   if( pTab ){
-    rc = mergeVbBind(db, pTab->zName, pPolicy!=0,
+    rc = mergeVbBind(db, pTab->zName,
+                     !pPolicy || (pPolicy->bPreservesBaseFields
+                                  && pPolicy->nDropFields==0),
                      &ctx.pVbCheck, &ctx.pVbCollect);
     if( rc!=SQLITE_OK ) return rc;
   }

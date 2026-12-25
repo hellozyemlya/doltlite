@@ -14,6 +14,10 @@
 #define PROLLY_NODE_SUBTREE_COUNTS 0x04
 /* In-memory only: a cached prefix omitted field 0. Not written to the node. */
 #define PROLLY_NODE_PREFIX_ELIDE  0x80
+/* In-memory only metadata flags stored in ProllyNode.auxFlags (not persisted). */
+#define PROLLY_NODE_AUX_FIRST_BYTE   0x01
+#define PROLLY_NODE_AUX_ZERO_VALUES  0x02
+#define PROLLY_NODE_AUX_NONZERO_VALS 0x04
 
 #define PROLLY_NODE_MAX_ITEMS 4096
 #define PROLLY_NODE_VALUE_PREFIX 128
@@ -37,26 +41,36 @@ static inline int prollyKeyCmp(const u8 *pA, int nA, const u8 *pB, int nB){
 }
 
 typedef struct ProllyNode ProllyNode;
-/* Offsets are little-endian; accessors decode them. aSubtreeCount is set
-** only with PROLLY_NODE_SUBTREE_COUNTS. */
+/* Serialized offsets are little-endian and may be unaligned. */
 struct ProllyNode {
   const u8 *pData;
   int nData;
   int nDataPhys;
   int nValuePrefix;       /* Logical offsets survive; omitted bytes need a reload. */
   u8 level;
-  u16 nItems;
   u8 flags;
-  const u32 *aKeyOff;
-  const u32 *aValOff;
+  u16 nItems;
+  u16 fixedKeyLen;        /* >0 when all keys have equal length <= 0xffff */
+  u16 commonPrefixLen;    /* LCP length of first and last keys (<= minKeyLen) */
+  u16 minKeyLen;          /* Shortest key length in node (clamped to 0xffff) */
+  u8 firstKeyByte;        /* Cached pKeyData[0] when AUX_FIRST_BYTE set */
+  u8 auxFlags;            /* In-memory metadata flags (PROLLY_NODE_AUX_*) */
+  const u8 *pKeyOff;
+  const u8 *pValOff;
   const u8 *pKeyData;
   const u8 *pValData;
-  const u8 *pSubtreeCounts;
+  const u8 *pSubtreeCounts; /* Set with PROLLY_NODE_SUBTREE_COUNTS. */
 };
+
+static SQLITE_INLINE u32 prollyNodeOffset(const u8 *pOff, int i){
+  return PROLLY_GET_U32(pOff + i*4);
+}
 
 int prollyNodeParse(ProllyNode *pNode, const u8 *pData, int nData);
 int prollyNodeParseSparse(ProllyNode *pNode, const u8 *pData, int nData,
                           int nDataPhys);
+int prollyNodeParseBorrowed(ProllyNode *pNode, const u8 *pData, int nData);
+void prollyNodeInitFromTrusted(ProllyNode *pNode, const u8 *pData, int nData);
 
 void prollyNodeKey(const ProllyNode *pNode, int i, const u8 **ppKey, int *pnKey);
 
@@ -78,8 +92,8 @@ static SQLITE_INLINE void prollyNodeValueSpanInline(
   u32 off1;
   int nValPhys;
   assert( i >= 0 && i < (int)pNode->nItems );
-  off0 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i]);
-  off1 = PROLLY_GET_U32((const u8*)&pNode->aValOff[i+1]);
+  off0 = prollyNodeOffset(pNode->pValOff, i);
+  off1 = prollyNodeOffset(pNode->pValOff, i+1);
   *pnVal = (int)(off1 - off0);
   if( pNode->nValuePrefix ){
     *ppVal = pNode->pValData + i*prollyNodePrefixStride(pNode);
@@ -115,6 +129,21 @@ int prollyNodeSearchBlob(const ProllyNode *pNode,
 int prollyNodeSearchInt(const ProllyNode *pNode, i64 intKey, int *pRes,
                         ProllyStats *pStats);
 
+int prollyNodeFindRunEnd(const ProllyNode *pNode, int iStart,
+                         const u8 *pKey, int nKey, int *pExact);
+
+int prollyNodeSpliceLeaf(
+  const ProllyNode *pLeaf, u8 flags, int idx, int isIns,
+  const u8 *pKey, int nKey, const u8 *pVal, int nVal,
+  u8 **ppData, int *pnData
+);
+
+int prollyNodeSpliceLeafReplace(
+  const ProllyNode *pLeaf, u8 flags, int idx,
+  const u8 *pVal, int nVal,
+  u8 **ppData, int *pnData, u64 *pDirty
+);
+
 void prollyEncodeIntKey(i64 v, u8 buf[8]);
 
 i64 prollyDecodeIntKey(const u8 *p);
@@ -144,6 +173,10 @@ int prollyNodeBuilderAdd(ProllyNodeBuilder *b,
                          const u8 *pKey, int nKey,
                          const u8 *pVal, int nVal);
 
+int prollyNodeBuilderAddRun(ProllyNodeBuilder *b,
+                            const ProllyNode *pSrc,
+                            int iStart, int iEnd);
+
 int prollyNodeBuilderAddWithCount(ProllyNodeBuilder *b,
                                   const u8 *pKey, int nKey,
                                   const u8 *pVal, int nVal,
@@ -158,6 +191,8 @@ int prollyNodeBuilderFinish(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut);
 
 int prollyNodeBuilderFinishSparse(ProllyNodeBuilder *b, u8 **ppOut, int *pnOut,
                                   i64 *pnZeroTail);
+int prollyNodeBuilderSize(const ProllyNodeBuilder *b, int *pnPhys, int *pnTotal);
+void prollyNodeBuilderFinishInto(const ProllyNodeBuilder *b, u8 *pBuf);
 
 void prollyNodeBuilderReset(ProllyNodeBuilder *b);
 

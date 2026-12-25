@@ -8,23 +8,15 @@
 #include "chunk_store.h"
 
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
 #include <string.h>
 
 #define CA_IDX_COMMIT_EQ 0x01
 
-typedef struct CommitAncestorsVtab CommitAncestorsVtab;
-struct CommitAncestorsVtab {
-  sqlite3_vtab base;
-  sqlite3 *db;
-};
-
 typedef struct CommitAncestorsCursor CommitAncestorsCursor;
 struct CommitAncestorsCursor {
   sqlite3_vtab_cursor base;
-  ProllyHash *aQueue;
-  int qHead, qTail, qAlloc;
-  ProllyHashSet visited;
-  int visitedInit;
+  DoltliteCommitQueue queue;
   char zCurHex[PROLLY_HASH_SIZE*2+1];
   DoltliteCommit curCommit;
   int curParents;
@@ -34,45 +26,19 @@ struct CommitAncestorsCursor {
 };
 
 
-static const char *commitAncestorsSchema =
+static const DoltliteSimpleVtabSpec commitAncestorsSpec = {
   "CREATE TABLE x("
   "  commit_hash TEXT,"
   "  parent_hash TEXT,"
   "  parent_index INTEGER"
-  ")";
-
-static int caConnect(
-  sqlite3 *db, void *pAux,
-  int argc, const char *const*argv,
-  sqlite3_vtab **ppVtab, char **pzErr
-){
-  CommitAncestorsVtab *pVtab;
-  int rc;
-  (void)pAux; (void)argc; (void)argv; (void)pzErr;
-
-  rc = doltliteVtabConnectSimple(db, commitAncestorsSchema,
-                                 sizeof(*pVtab), ppVtab);
-  if( rc!=SQLITE_OK ) return rc;
-  pVtab = (CommitAncestorsVtab*)*ppVtab;
-  pVtab->db = db;
-  return SQLITE_OK;
-}
-
-static int caOpen(sqlite3_vtab *pVtab, sqlite3_vtab_cursor **ppCursor){
-  (void)pVtab;
-  return doltliteVtabOpenCursor(ppCursor, sizeof(CommitAncestorsCursor));
-}
+  ")",
+  sizeof(CommitAncestorsCursor)
+};
 
 static void caCursorReset(CommitAncestorsCursor *pCur){
   doltliteCommitClear(&pCur->curCommit);
   memset(&pCur->curCommit, 0, sizeof(pCur->curCommit));
-  sqlite3_free(pCur->aQueue);
-  pCur->aQueue = 0;
-  pCur->qHead = pCur->qTail = pCur->qAlloc = 0;
-  if( pCur->visitedInit ){
-    prollyHashSetFree(&pCur->visited);
-    pCur->visitedInit = 0;
-  }
+  doltliteCommitQueueClear(&pCur->queue);
   pCur->hasRow = 0;
   pCur->curParents = 0;
   pCur->curParentIdx = 0;
@@ -86,10 +52,10 @@ static int caClose(sqlite3_vtab_cursor *pCursor){
   return SQLITE_OK;
 }
 
-static int caEnqueue(CommitAncestorsCursor *pCur, const ProllyHash *p);
-
 static int caLoadNextCommit(CommitAncestorsCursor *pCur, sqlite3 *db){
-  int i, rc;
+  ProllyHash cur;
+  int hasHash = 0;
+  int rc;
 
   doltliteCommitClear(&pCur->curCommit);
   memset(&pCur->curCommit, 0, sizeof(pCur->curCommit));
@@ -97,61 +63,40 @@ static int caLoadNextCommit(CommitAncestorsCursor *pCur, sqlite3 *db){
   pCur->curParents = 0;
   pCur->curParentIdx = 0;
 
-  while( pCur->qHead < pCur->qTail ){
-    ProllyHash cur = pCur->aQueue[pCur->qHead++];
+  rc = doltliteCommitQueueNext(&pCur->queue, &cur, &hasHash);
+  if( rc!=SQLITE_OK || !hasHash ) return rc;
 
-    if( prollyHashSetContains(&pCur->visited, &cur) ) continue;
-    rc = prollyHashSetAdd(&pCur->visited, &cur);
-    if( rc!=SQLITE_OK ) return rc;
-
-    rc = doltliteLoadCommit(db, &cur, &pCur->curCommit);
-    if( rc!=SQLITE_OK ){
-      if( pCur->singleCommit ){
-        rc = doltliteVtabMapChunkSourceError(pCur->base.pVtab, db, rc, SQLITE_OK);
-        doltliteCommitClear(&pCur->curCommit);
-        memset(&pCur->curCommit, 0, sizeof(pCur->curCommit));
-        return rc;
-      }
+  rc = doltliteLoadCommit(db, &cur, &pCur->curCommit);
+  if( rc!=SQLITE_OK ){
+    if( pCur->singleCommit && rc==SQLITE_NOTFOUND ){
+      rc = doltliteVtabMapChunkSourceError(pCur->base.pVtab, db, rc, SQLITE_OK);
+      doltliteCommitClear(&pCur->curCommit);
+      memset(&pCur->curCommit, 0, sizeof(pCur->curCommit));
       return rc;
     }
+    return rc;
+  }
 
-    doltliteHashToHex(&cur, pCur->zCurHex);
-    pCur->hasRow = 1;
-    pCur->curParents = doltliteCommitParentCount(&pCur->curCommit);
-    if( pCur->curParents == 0 ) pCur->curParents = 1;
-    pCur->curParentIdx = 0;
+  doltliteHashToHex(&cur, pCur->zCurHex);
+  pCur->hasRow = 1;
+  pCur->curParents = doltliteCommitParentCount(&pCur->curCommit);
+  if( pCur->curParents == 0 ) pCur->curParents = 1;
+  pCur->curParentIdx = 0;
 
-    if( !pCur->singleCommit ){
-      for(i = 0; i < doltliteCommitParentCount(&pCur->curCommit); i++){
-        const ProllyHash *pParent;
-        pParent = doltliteCommitParentHash(&pCur->curCommit, i);
-        if( pParent ){
-          rc = caEnqueue(pCur, pParent);
-          if( rc!=SQLITE_OK ) return rc;
-        }
-      }
-    }
-    return SQLITE_OK;
+  if( !pCur->singleCommit ){
+    rc = doltliteCommitQueueEnqueueParents(&pCur->queue, &pCur->curCommit);
+    if( rc!=SQLITE_OK ) return rc;
   }
   return SQLITE_OK;
 }
 
 static int caNext(sqlite3_vtab_cursor *pCursor){
   CommitAncestorsCursor *pCur = (CommitAncestorsCursor*)pCursor;
-  CommitAncestorsVtab *pVtab = (CommitAncestorsVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   pCur->curParentIdx++;
   if( pCur->curParentIdx >= pCur->curParents ){
     return caLoadNextCommit(pCur, pVtab->db);
   }
-  return SQLITE_OK;
-}
-
-static int caEnqueue(CommitAncestorsCursor *pCur, const ProllyHash *p){
-  int rc;
-  if( prollyHashIsEmpty(p) ) return SQLITE_OK;
-  rc = DOLTLITE_GROW_ARRAY(&pCur->aQueue, &pCur->qAlloc, pCur->qTail+1, 16);
-  if( rc!=SQLITE_OK ) return rc;
-  pCur->aQueue[pCur->qTail++] = *p;
   return SQLITE_OK;
 }
 
@@ -161,7 +106,7 @@ static int caFilter(
   int argc, sqlite3_value **argv
 ){
   CommitAncestorsCursor *pCur = (CommitAncestorsCursor*)pCursor;
-  CommitAncestorsVtab *pVtab = (CommitAncestorsVtab*)pCursor->pVtab;
+  DoltliteSimpleVtab *pVtab = (DoltliteSimpleVtab*)pCursor->pVtab;
   ChunkStore *cs;
   ProllyHash head;
   int rc;
@@ -169,6 +114,7 @@ static int caFilter(
   (void)idxStr;
 
   caCursorReset(pCur);
+  memset(&head, 0, sizeof(head));
 
   if( idxNum & CA_IDX_COMMIT_EQ ){
     const char *z;
@@ -176,6 +122,7 @@ static int caFilter(
     rc = doltliteValueText(argv[0], &z);
     if( rc!=SQLITE_OK ) return rc;
     if( !z || doltliteValueHasNul(argv[0])
+        || strlen(z)!=PROLLY_HASH_SIZE*2
         || doltliteHexToHash(z, &head)!=SQLITE_OK
         || prollyHashIsEmpty(&head) ){
       return SQLITE_OK;
@@ -186,22 +133,18 @@ static int caFilter(
   cs = doltliteGetChunkStore(pVtab->db);
   if( !cs ) return SQLITE_OK;
 
-  rc = prollyHashSetInit(&pCur->visited, 64);
-  if( rc!=SQLITE_OK ) return rc;
-  pCur->visitedInit = 1;
-
   if( !pCur->singleCommit ){
     doltliteGetSessionHead(pVtab->db, &head);
   }
 
-  rc = caEnqueue(pCur, &head);
+  rc = doltliteCommitQueueInit(&pCur->queue, &head);
   if( rc!=SQLITE_OK ) return rc;
 
   if( !pCur->singleCommit ){
     int nBr; const BranchRef *aBr;
     refsTableGetBranches(&cs->refs, &nBr, &aBr);
     for( i = 0; i < nBr; i++ ){
-      rc = caEnqueue(pCur, &aBr[i].commitHash);
+      rc = doltliteCommitQueueEnqueue(&pCur->queue, &aBr[i].commitHash);
       if( rc!=SQLITE_OK ) return rc;
     }
   }
@@ -209,12 +152,12 @@ static int caFilter(
     int nTg; const TagRef *aTg;
     refsTableGetTags(&cs->refs, &nTg, &aTg);
     for( i = 0; i < nTg; i++ ){
-      rc = caEnqueue(pCur, &aTg[i].commitHash);
+      rc = doltliteCommitQueueEnqueue(&pCur->queue, &aTg[i].commitHash);
       if( rc!=SQLITE_OK ) return rc;
     }
   }
 
-  if( pCur->qTail == 0 ) return SQLITE_OK;
+  if( pCur->queue.qTail == 0 ) return SQLITE_OK;
   return caLoadNextCommit(pCur, pVtab->db);
 }
 
@@ -274,45 +217,24 @@ static int caRowid(sqlite3_vtab_cursor *pCursor, sqlite3_int64 *pRowid){
 }
 
 static int caBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
-  int i;
-  int iCommitEq = -1;
   (void)pVtab;
-
-  for(i=0; i<pInfo->nConstraint; i++){
-    const struct sqlite3_index_constraint *pC = &pInfo->aConstraint[i];
-    if( !pC->usable ) continue;
-    if( pC->iColumn==0 && pC->op==SQLITE_INDEX_CONSTRAINT_EQ
-     && doltliteVtabConstraintIsBinary(pInfo, i) ){
-      iCommitEq = i;
-      break;
-    }
-  }
-
-  if( iCommitEq>=0 ){
-    pInfo->aConstraintUsage[iCommitEq].argvIndex = 1;
-    pInfo->aConstraintUsage[iCommitEq].omit = 0;
-    pInfo->idxNum = CA_IDX_COMMIT_EQ;
-    pInfo->estimatedCost = 10.0;
-    pInfo->estimatedRows = 2;
-  }else{
-    pInfo->idxNum = 0;
-    pInfo->estimatedCost = 1000.0;
-    pInfo->estimatedRows = 100;
-  }
-  return SQLITE_OK;
+  pInfo->estimatedCost = 1000.0;
+  pInfo->estimatedRows = 100;
+  return doltliteBestIndexEq(pInfo, 0);
 }
 
 static sqlite3_module commitAncestorsModule = {
   0, 0,
-  caConnect, caBestIndex, doltliteVtabDisconnect, 0,
-  caOpen, caClose, caFilter, caNext,
+  doltliteVtabConnectSpec, caBestIndex, doltliteVtabDisconnect, 0,
+  doltliteVtabOpenSpec, caClose, caFilter, caNext,
   caEof, caColumn, caRowid,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
 int doltliteCommitAncestorsRegister(sqlite3 *db){
   return doltliteCreateShieldedModule(db, "dolt_commit_ancestors",
-                                &commitAncestorsModule, 0);
+                                      &commitAncestorsModule,
+                                      (void*)&commitAncestorsSpec);
 }
 
 #endif

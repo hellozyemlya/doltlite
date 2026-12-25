@@ -16,11 +16,31 @@ struct BranchMutationCtx {
 };
 
 int branchNameEmpty(const char *zName);
+int doltliteBranchRefIsDirty(sqlite3 *db, ChunkStore *cs, const BranchRef *br,
+                             int *pDirty);
 int doltliteRefreshBranchScopedTables(sqlite3 *db);
 int mutateBranchRef(sqlite3 *db, ChunkStore *cs, void *pArg);
 
-extern sqlite3_module doltliteBranchesModule;
-extern sqlite3_module doltliteRemoteBranchesModule;
+int doltliteRunRefPrecheck(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int *pbHookApproved,
+  int *pbPrecheckFailed,
+  DoltliteRefsMutation xValidate,
+  void *pArg,
+  int *pDryRun
+);
+int doltliteVcSealRefMutationTxn(
+  sqlite3_context *ctx,
+  int hadExplicitTxn,
+  int bHookApproved
+);
+
+int doltliteRestoreSessionFields(
+  sqlite3 *db,
+  const DoltliteTxnState *p,
+  int bSetWsBasis
+);
 
 void doltCheckoutFunc(sqlite3_context*, int, sqlite3_value**);
 void doltConnectBranchFunc(sqlite3_context*, int, sqlite3_value**);

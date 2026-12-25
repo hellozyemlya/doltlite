@@ -11,6 +11,11 @@
 #include "doltlite_commit.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_register.h"
+#include "doltlite_cmd.h"
+#include "doltlite_merge_api.h"
+#include "doltlite_add_int.h"
+#include "doltlite_test_hooks.h"
 #include <stddef.h>
 #include "doltlite_ignore.h"
 #include "doltlite_constraint_violations.h"
@@ -211,39 +216,12 @@ static int commitStageAnalyzedStats(
 
 /* Rebuild the staged catalog for dolt_commit -a: overlay working-tree
 ** changes for tables that already exist in HEAD. */
-static int amNameListed(const char **az, int n, const char *zName){
-  int i;
-  for(i=0; zName && i<n; i++){
-    if( az[i] && strcmp(az[i], zName)==0 ) return 1;
-  }
-  return 0;
-}
-
-static int amSchemaHasVtabName(
-  const SchemaEntry *aSchema,
-  int nSchema,
-  const char *zName
-){
-  int i;
-  for(i=0; zName && i<nSchema; i++){
-    if( doltliteSchemaEntryIsVtab(&aSchema[i])
-     && sqlite3_stricmp(aSchema[i].zName, zName)==0 ){
-      return 1;
-    }
-  }
-  return 0;
-}
-
 static int amIsShadowOfTrackedVtab(
   sqlite3 *db,
-  const SchemaEntry *aWorkSchema,
-  int nWorkSchema,
-  const SchemaEntry *aOldSchema,
-  int nOldSchema,
-  const SchemaEntry *aHeadSchema,
-  int nHeadSchema,
-  const AddNameIndex *pHeadIdx,
-  const AddNameIndex *pStagedIdx,
+  const SchemaEntry *aWorkSchema, int nWorkSchema,
+  const SchemaEntry *aOldSchema, int nOldSchema,
+  const SchemaEntry *aHeadSchema, int nHeadSchema,
+  const AddNameIndex *pHeadIdx, const AddNameIndex *pStagedIdx,
   const char *zShadow
 ){
   int i;
@@ -251,8 +229,8 @@ static int amIsShadowOfTrackedVtab(
     const char *zVtab;
     if( !doltliteVtabShadowNameMatch(db, &aWorkSchema[i], zShadow) ) continue;
     zVtab = aWorkSchema[i].zName;
-    if( amSchemaHasVtabName(aOldSchema, nOldSchema, zVtab)
-     || amSchemaHasVtabName(aHeadSchema, nHeadSchema, zVtab)
+    if( doltliteFindVtabSchemaByName(aOldSchema, nOldSchema, zVtab)
+     || doltliteFindVtabSchemaByName(aHeadSchema, nHeadSchema, zVtab)
      || addNameIndexFind(pHeadIdx, zVtab)
      || addNameIndexFind(pStagedIdx, zVtab) ){
       return 1;
@@ -261,50 +239,29 @@ static int amIsShadowOfTrackedVtab(
   return 0;
 }
 
-static int doltliteCommitStageModifiedOnly(
+typedef struct CommitStageModCtx CommitStageModCtx;
+struct CommitStageModCtx {
+  struct TableEntry *aWorking, *aHead, *aStaged;
+  int nWorking, nHead, nStaged;
+  SchemaEntry *aWorkSchema, *aOldSchema, *aHeadSchema;
+  int nWorkSchema, nOldSchema, nHeadSchema;
+  AddNameIndex workingIdx, headIdx, stagedIdx;
+  u8 *aRemoveStaged;
+  const char **azTouched;
+  int nTouched, nFromWorking;
+  int bSchemas;
+};
+
+static int amLoadCatalogsAndSchemas(
   sqlite3 *db,
   sqlite3_context *context,
-  int amend,
+  ChunkStore *cs,
   const DoltliteBranchCommitState *pBranch,
-  ProllyHash *pStagedOut
+  CommitStageModCtx *s
 ){
-  ChunkStore *cs = doltliteGetChunkStore(db);
   ProllyHash workingHash, headCatHash, stagedHash;
-  struct TableEntry *aWorking = 0, *aHead = 0, *aStaged = 0;
-  int nWorking = 0, nHead = 0, nStaged = 0;
-  int nStagedAlloc = 0;
-  int j, k;
+  int nStagedAlloc;
   int rc;
-  AddNameIndex workingIdx;
-  AddNameIndex headIdx;
-  AddNameIndex stagedIdx;
-  u8 *aRemoveStaged = 0;
-  const char **azTouched = 0;
-  int nTouched = 0;
-  int nFromWorking = 0;
-  Pgno stagedOffset = 0;
-  SchemaEntry *aWorkSchema = 0, *aOldSchema = 0, *aHeadSchema = 0;
-  int nWorkSchema = 0, nOldSchema = 0, nHeadSchema = 0;
-  int bSchemas = 0;
-
-  memset(&workingIdx, 0, sizeof(workingIdx));
-  memset(&headIdx, 0, sizeof(headIdx));
-  memset(&stagedIdx, 0, sizeof(stagedIdx));
-
-  #define FREE_ADD_MODIFIED_CATALOGS() do { \
-    sqlite3_free((void*)azTouched); \
-    sqlite3_free(aRemoveStaged); \
-    freeSchemaEntries(aWorkSchema, nWorkSchema); \
-    freeSchemaEntries(aOldSchema, nOldSchema); \
-    freeSchemaEntries(aHeadSchema, nHeadSchema); \
-    addNameIndexFree(&workingIdx); \
-    addNameIndexFree(&headIdx); \
-    addNameIndexFree(&stagedIdx); \
-    doltliteFreeCatalog(aWorking, nWorking); \
-    doltliteFreeCatalog(aHead, nHead); \
-    doltliteFreeCatalog(aStaged, nStaged); \
-  } while(0)
-
 
   if( pBranch ){
     workingHash = pBranch->working;
@@ -318,431 +275,330 @@ static int doltliteCommitStageModifiedOnly(
         "failed to flush", rc);
     return rc;
   }
-  rc = doltliteLoadCatalog(db, &workingHash, &aWorking, &nWorking, 0);
+  rc = doltliteLoadCatalog(db, &workingHash, &s->aWorking, &s->nWorking, 0);
   if( rc!=SQLITE_OK ){
     doltliteVcResultErrorCode(context, db, "failed to load working catalog", rc);
-    FREE_ADD_MODIFIED_CATALOGS();
     return rc;
   }
   if( pBranch ){
     headCatHash = pBranch->headCatalog;
-    rc = SQLITE_OK;
   }else{
     rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-  }
-  if( rc!=SQLITE_OK ){
-    /* The staged load below overwrites rc. Losing this error makes -a
-    ** stage nothing, and --amend then reports success. */
-    sqlite3_result_error_code(context, rc);
-    FREE_ADD_MODIFIED_CATALOGS();
-    return rc;
+    if( rc!=SQLITE_OK ){
+      /* The staged load below overwrites rc. Losing this error makes -a
+      ** stage nothing, and --amend then reports success. */
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
   }
   if( !prollyHashIsEmpty(&headCatHash) ){
-    rc = doltliteLoadCatalog(db, &headCatHash, &aHead, &nHead, 0);
+    rc = doltliteLoadCatalog(db, &headCatHash, &s->aHead, &s->nHead, 0);
     if( rc!=SQLITE_OK ){
       doltliteVcResultErrorCode(context, db, "failed to load HEAD catalog", rc);
-      FREE_ADD_MODIFIED_CATALOGS();
       return rc;
     }
   }
 
-  if( pBranch ) stagedHash = pBranch->staged;
-  else doltliteGetSessionStaged(db, &stagedHash);
-  if( !prollyHashIsEmpty(&stagedHash) ){
-    rc = doltliteLoadCatalog(db, &stagedHash, &aStaged, &nStaged, 0);
-  }else if( !prollyHashIsEmpty(&headCatHash) ){
-    rc = doltliteLoadCatalog(db, &headCatHash, &aStaged, &nStaged, 0);
+  if( pBranch ){
+    stagedHash = prollyHashIsEmpty(&pBranch->staged)
+               ? headCatHash : pBranch->staged;
+  }else{
+    rc = doltliteLoadEffectiveStagedHash(db, &stagedHash);
+  }
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&stagedHash) ){
+    rc = doltliteLoadCatalog(db, &stagedHash, &s->aStaged, &s->nStaged, 0);
   }
   if( rc!=SQLITE_OK ){
     doltliteVcResultErrorCode(context, db, "failed to load staged catalog", rc);
-    FREE_ADD_MODIFIED_CATALOGS();
     return rc;
   }
 
-  rc = doltliteDisjoinCatalogEntries(db, aWorking, nWorking,
-                                     aStaged, nStaged, &stagedOffset);
+  rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingHash,
+                             &s->aWorkSchema, &s->nWorkSchema);
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&stagedHash) ){
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &stagedHash,
+                               &s->aOldSchema, &s->nOldSchema);
+  }
+  if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash)
+   && prollyHashCompare(&headCatHash, &stagedHash)!=0 ){
+    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
+                               &s->aHeadSchema, &s->nHeadSchema);
+  }
+  if( rc!=SQLITE_OK ){
+    doltliteVcResultErrorCode(context, db, "failed to load schema for staging", rc);
+    return rc;
+  }
+
+  rc = doltliteDisjoinCatalogWithSchema(db, s->aWorking, s->nWorking,
+                                        s->aStaged, s->nStaged,
+                                        s->aOldSchema, s->nOldSchema);
   if( rc!=SQLITE_OK ){
     sqlite3_result_error_code(context, rc);
-    FREE_ADD_MODIFIED_CATALOGS();
     return rc;
   }
 
-  {
-    const ProllyHash *pOldSrcHash =
-        !prollyHashIsEmpty(&stagedHash) ? &stagedHash : &headCatHash;
-    int i2;
-    rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &workingHash,
-                               &aWorkSchema, &nWorkSchema);
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(pOldSrcHash) ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), pOldSrcHash,
-                                 &aOldSchema, &nOldSchema);
-    }
-    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash)
-     && prollyHashCompare(&headCatHash, pOldSrcHash)!=0 ){
-      rc = loadSchemaFromCatalog(db, cs, doltliteGetCache(db), &headCatHash,
-                                 &aHeadSchema, &nHeadSchema);
-    }
-    if( rc!=SQLITE_OK ){
-      doltliteVcResultErrorCode(context, db, "failed to load schema for staging", rc);
-      FREE_ADD_MODIFIED_CATALOGS();
-      return rc;
-    }
-    for(i2=0; i2<nOldSchema; i2++){
-      if( aOldSchema[i2].iRootpage>1 ){
-        aOldSchema[i2].iRootpage += stagedOffset;
-      }
-    }
+  nStagedAlloc = s->nStaged;
+  rc = DOLTLITE_GROW_ARRAY(&s->aStaged, &nStagedAlloc,
+                           s->nStaged + s->nWorking + 1, 8);
+  if( rc==SQLITE_OK ){
+    s->aRemoveStaged = sqlite3_malloc(nStagedAlloc);
+    if( !s->aRemoveStaged ) rc = SQLITE_NOMEM;
   }
+  if( rc==SQLITE_OK ){
+    memset(s->aRemoveStaged, 0, nStagedAlloc);
+    rc = addNameIndexInit(&s->workingIdx, s->aWorking, s->nWorking);
+  }
+  if( rc==SQLITE_OK ) rc = addNameIndexInit(&s->headIdx, s->aHead, s->nHead);
+  if( rc==SQLITE_OK ) rc = addNameIndexInit(&s->stagedIdx, s->aStaged, s->nStaged);
+  if( rc==SQLITE_OK ){
+    /* Master rows that follow WORKING: tables overlaid from working and
+    ** staged deletions. Rename-kept and staged-only keep prior rows. */
+    s->azTouched = sqlite3_malloc(
+        (s->nWorking + s->nHead + s->nStaged
+         + s->nWorkSchema + s->nOldSchema + s->nHeadSchema + 1)
+        * (int)sizeof(char*));
+    if( !s->azTouched ) rc = SQLITE_NOMEM;
+  }
+  if( rc!=SQLITE_OK ) sqlite3_result_error_nomem(context);
+  return rc;
+}
 
-  nStagedAlloc = nStaged + nWorking + 1;
-  if( nStagedAlloc>0 ){
-    struct TableEntry *aNewStaged = sqlite3_realloc(
-        aStaged, nStagedAlloc*(int)sizeof(struct TableEntry));
-    if( !aNewStaged ){
-      sqlite3_result_error_nomem(context);
-      FREE_ADD_MODIFIED_CATALOGS();
-      return SQLITE_NOMEM;
-    }
-    aStaged = aNewStaged;
-  }
-  aRemoveStaged = sqlite3_malloc(nStagedAlloc>0 ? nStagedAlloc : 1);
-  if( !aRemoveStaged ){
-    sqlite3_result_error_nomem(context);
-    FREE_ADD_MODIFIED_CATALOGS();
-    return SQLITE_NOMEM;
-  }
-  memset(aRemoveStaged, 0, nStagedAlloc>0 ? nStagedAlloc : 1);
+static int amOverlayAndMarkRemovals(
+  sqlite3 *db,
+  sqlite3_context *context,
+  CommitStageModCtx *s
+){
+  int j, k, rc;
 
-  rc = addNameIndexInit(&workingIdx, aWorking, nWorking);
-  if( rc==SQLITE_OK ) rc = addNameIndexInit(&headIdx, aHead, nHead);
-  if( rc==SQLITE_OK ) rc = addNameIndexInit(&stagedIdx, aStaged, nStaged);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_nomem(context);
-    FREE_ADD_MODIFIED_CATALOGS();
-    return rc;
-  }
-
-  /* Master rows that follow WORKING: tables overlaid from working and
-  ** staged deletions. Rename-kept and staged-only keep prior rows. */
-  azTouched = sqlite3_malloc(
-      (nWorking + nHead + nStaged + nWorkSchema + nOldSchema + nHeadSchema + 1)
-      * (int)sizeof(char*));
-  if( !azTouched ){
-    sqlite3_result_error_nomem(context);
-    FREE_ADD_MODIFIED_CATALOGS();
-    return SQLITE_NOMEM;
-  }
-
-  for(j=0; j<nWorking; j++){
-    const char *zName = aWorking[j].zName;
-    int updated = 0;
-    char *zDup;
+  for(j=0; j<s->nWorking; j++){
+    const char *zName = s->aWorking[j].zName;
     struct TableEntry *pStaged;
-    if( aWorking[j].iTable==1 ) continue;
+    if( s->aWorking[j].iTable==1 ) continue;
     /* As in Dolt, -a covers every tracked table: one in HEAD, one already
     ** staged as new, or any working shadow table of a tracked virtual table
     ** (including module swaps or expanded shadow sets). */
-    if( !addNameIndexFind(&headIdx, zName)
-     && !addNameIndexFind(&stagedIdx, zName)
-     && !amSchemaHasVtabName(aOldSchema, nOldSchema, zName)
-     && !amSchemaHasVtabName(aHeadSchema, nHeadSchema, zName)
-     && !amIsShadowOfTrackedVtab(db, aWorkSchema, nWorkSchema,
-                                 aOldSchema, nOldSchema,
-                                 aHeadSchema, nHeadSchema,
-                                 &headIdx, &stagedIdx, zName) ){
+    if( !addNameIndexFind(&s->headIdx, zName)
+     && !addNameIndexFind(&s->stagedIdx, zName)
+     && !doltliteFindVtabSchemaByName(s->aOldSchema, s->nOldSchema, zName)
+     && !doltliteFindVtabSchemaByName(s->aHeadSchema, s->nHeadSchema, zName)
+     && !amIsShadowOfTrackedVtab(db, s->aWorkSchema, s->nWorkSchema,
+                                 s->aOldSchema, s->nOldSchema,
+                                 s->aHeadSchema, s->nHeadSchema,
+                                 &s->headIdx, &s->stagedIdx, zName) ){
       continue;
     }
-
-    azTouched[nTouched++] = zName;
-    pStaged = addNameIndexFind(&stagedIdx, zName);
+    s->azTouched[s->nTouched++] = zName;
+    pStaged = addNameIndexFind(&s->stagedIdx, zName);
     if( pStaged ){
-        k = (int)(pStaged - aStaged);
-        zDup = zName ? sqlite3_mprintf("%s", zName) : 0;
-        if( zName && !zDup ){
-          sqlite3_result_error_nomem(context);
-          FREE_ADD_MODIFIED_CATALOGS();
-          return SQLITE_NOMEM;
-        }
-        sqlite3_free(aStaged[k].zName);
-        aStaged[k] = aWorking[j];
-        aStaged[k].zName = zDup;
-        updated = 1;
+      rc = doltliteCatalogReplaceEntry(pStaged, &s->aWorking[j]);
+    }else{
+      s->aStaged[s->nStaged].zName = 0;
+      rc = doltliteCatalogReplaceEntry(&s->aStaged[s->nStaged], &s->aWorking[j]);
+      if( rc==SQLITE_OK ) s->nStaged++;
     }
-    if( !updated ){
-      zDup = zName ? sqlite3_mprintf("%s", zName) : 0;
-      if( zName && !zDup ){
-        sqlite3_result_error_nomem(context);
-        FREE_ADD_MODIFIED_CATALOGS();
-        return SQLITE_NOMEM;
-      }
-      aStaged[nStaged] = aWorking[j];
-      aStaged[nStaged].zName = zDup;
-      nStaged++;
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_nomem(context);
+      return rc;
     }
   }
+  s->nFromWorking = s->nTouched;
 
-  nFromWorking = nTouched;
-
-  for(k=0; k<nHead; k++){
-    const char *zName = aHead[k].zName;
+  for(k=0; k<s->nHead; k++){
+    const char *zName = s->aHead[k].zName;
     struct TableEntry *pStaged;
     struct TableEntry *pMate = 0;
-    if( addNameIndexFind(&workingIdx, zName) ) continue;
+    if( addNameIndexFind(&s->workingIdx, zName) ) continue;
     /* A HEAD table missing from working is a deletion unless it is the old
     ** name of a working-tree rename. -a must not stage that half (bare DROP
     ** would drop the table's history). */
-    rc = doltliteCatalogRenameMate(db, aHead, nHead, aHead, nHead,
-                                   aWorking, nWorking,
-                                   &aHead[k], 1, &pMate);
+    rc = doltliteCatalogRenameMate(db, s->aHead, s->nHead, s->aHead, s->nHead,
+                                   s->aWorking, s->nWorking,
+                                   &s->aHead[k], 1, &pMate);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
-      FREE_ADD_MODIFIED_CATALOGS();
       return rc;
     }
     if( pMate ) continue;
-    azTouched[nTouched++] = zName;
-    pStaged = addNameIndexFind(&stagedIdx, zName);
+    s->azTouched[s->nTouched++] = zName;
+    pStaged = addNameIndexFind(&s->stagedIdx, zName);
     if( pStaged ){
-      int j2 = (int)(pStaged - aStaged);
-      if( j2>=0 && j2<nStaged ) aRemoveStaged[j2] = 1;
+      int j2 = (int)(pStaged - s->aStaged);
+      if( j2>=0 && j2<s->nStaged ) s->aRemoveStaged[j2] = 1;
     }
   }
-  bSchemas = doltliteSchemaHasViewOrTrigger(aOldSchema, nOldSchema)
-          || doltliteSchemaHasViewOrTrigger(aHeadSchema, nHeadSchema);
+  s->bSchemas = doltliteSchemaHasViewOrTrigger(s->aOldSchema, s->nOldSchema)
+             || doltliteSchemaHasViewOrTrigger(s->aHeadSchema, s->nHeadSchema);
   /* Also remove staged-only entries that were superseded in WORKING by a
   ** vtab kind change, a vtab module/shadow-set change, or a view when
   ** dolt_schemas is tracked. */
-  for(k=0; k<nStaged; k++){
-    const char *zName = aStaged[k].zName;
+  for(k=0; k<s->nStaged; k++){
+    const char *zName = s->aStaged[k].zName;
     int i2;
-    if( aRemoveStaged[k] || aStaged[k].iTable<=1 || !zName ) continue;
-    if( addNameIndexFind(&workingIdx, zName) ) continue;
-    for(i2=0; i2<nWorkSchema; i2++){
-      int isVtab = doltliteSchemaEntryIsVtab(&aWorkSchema[i2]);
-      int isView = bSchemas && aWorkSchema[i2].zType
-                && strcmp(aWorkSchema[i2].zType, "view")==0;
-      if( (isVtab || isView) && aWorkSchema[i2].zName
-       && sqlite3_stricmp(aWorkSchema[i2].zName, zName)==0 ){
-        SchemaEntry *pOldRow = findSchemaEntry(aOldSchema, nOldSchema, zName);
-        aRemoveStaged[k] = 1;
+    if( s->aRemoveStaged[k] || s->aStaged[k].iTable<=1 || !zName ) continue;
+    if( addNameIndexFind(&s->workingIdx, zName) ) continue;
+    for(i2=0; i2<s->nWorkSchema; i2++){
+      int isVtab = doltliteSchemaEntryIsVtab(&s->aWorkSchema[i2]);
+      int isView = s->bSchemas && s->aWorkSchema[i2].zType
+                && strcmp(s->aWorkSchema[i2].zType, "view")==0;
+      if( (isVtab || isView) && s->aWorkSchema[i2].zName
+       && sqlite3_stricmp(s->aWorkSchema[i2].zName, zName)==0 ){
+        SchemaEntry *pOldRow = findSchemaEntry(s->aOldSchema, s->nOldSchema, zName);
+        s->aRemoveStaged[k] = 1;
         if( pOldRow && pOldRow->zName ){
-          azTouched[nTouched++] = pOldRow->zName;
-          if( isVtab && strcmp(pOldRow->zName, aWorkSchema[i2].zName)!=0 ){
-            azTouched[nTouched++] = aWorkSchema[i2].zName;
+          s->azTouched[s->nTouched++] = pOldRow->zName;
+          if( isVtab && strcmp(pOldRow->zName, s->aWorkSchema[i2].zName)!=0 ){
+            s->azTouched[s->nTouched++] = s->aWorkSchema[i2].zName;
           }
         }else{
-          azTouched[nTouched++] = aWorkSchema[i2].zName;
+          s->azTouched[s->nTouched++] = s->aWorkSchema[i2].zName;
         }
         break;
       }
     }
-    if( aRemoveStaged[k] ) continue;
-    for(i2=0; i2<nOldSchema; i2++){
-      if( doltliteVtabShadowNameMatch(db, &aOldSchema[i2], zName)
-       && findSchemaEntry(aWorkSchema, nWorkSchema, aOldSchema[i2].zName) ){
-        SchemaEntry *pOldRow = findSchemaEntry(aOldSchema, nOldSchema, zName);
-        aRemoveStaged[k] = 1;
+    if( s->aRemoveStaged[k] ) continue;
+    for(i2=0; i2<s->nOldSchema; i2++){
+      if( doltliteVtabShadowNameMatch(db, &s->aOldSchema[i2], zName)
+       && findSchemaEntry(s->aWorkSchema, s->nWorkSchema, s->aOldSchema[i2].zName) ){
+        SchemaEntry *pOldRow = findSchemaEntry(s->aOldSchema, s->nOldSchema, zName);
+        s->aRemoveStaged[k] = 1;
         if( pOldRow && pOldRow->zName ){
-          azTouched[nTouched++] = pOldRow->zName;
+          s->azTouched[s->nTouched++] = pOldRow->zName;
         }
         break;
       }
     }
   }
-  for(k=0; k<nStaged; ){
-    if( aRemoveStaged[k] ){
-      sqlite3_free(aStaged[k].zName);
-      if( k+1<nStaged ){
-        memmove(&aStaged[k], &aStaged[k+1],
-                (nStaged-k-1)*(int)sizeof(struct TableEntry));
-        memmove(&aRemoveStaged[k], &aRemoveStaged[k+1],
-                (nStaged-k-1)*(int)sizeof(u8));
-      }
-      nStaged--;
-      continue;
+  for(k=s->nStaged-1; k>=0; k--){
+    if( s->aRemoveStaged[k] ){
+      doltliteCatalogRemoveAt(s->aStaged, &s->nStaged, k);
     }
-    k++;
   }
+  return SQLITE_OK;
+}
+
+static int amRefreshIndexesAndVtabs(
+  sqlite3 *db,
+  sqlite3_context *context,
+  CommitStageModCtx *s
+){
+  int i2, k2, rc;
 
   /* Index entries are unnamed, so by-name overlays never refresh them.
   ** Rebuild: working-sourced tables take working indexes, staged-only keep
-  ** theirs, deleted tables drop them. Parents resolve through each catalog's
-  ** own schema rows. */
-  {
-    int i2, k2, nAppend = 0;
+  ** theirs, deleted tables drop them. */
+  for(i2=0; i2<s->nTouched; i2++){
+    addRemoveIndexEntriesOfTable(s->aStaged, &s->nStaged,
+                                 s->aOldSchema, s->nOldSchema,
+                                 s->azTouched[i2]);
+  }
+  for(i2=0; i2<s->nFromWorking; i2++){
+    if( !doltliteFindTableByNameNoCase(s->aStaged, s->nStaged,
+                                       s->azTouched[i2]) ){
+      continue;
+    }
+    rc = addAppendIndexEntriesOfTable(context, &s->aStaged, &s->nStaged,
+                                      s->aWorking, s->nWorking,
+                                      s->aWorkSchema, s->nWorkSchema,
+                                      s->azTouched[i2]);
+    if( rc!=SQLITE_OK ) return rc;
+  }
 
-    for(k2=0; k2<nStaged; ){
-      const char *zParent = 0;
-      if( aStaged[k2].iTable<=1 || aStaged[k2].zName ){ k2++; continue; }
-      for(i2=0; i2<nOldSchema; i2++){
-        if( aOldSchema[i2].zType
-         && strcmp(aOldSchema[i2].zType, "index")==0
-         && aOldSchema[i2].iRootpage==aStaged[k2].iTable ){
-          zParent = aOldSchema[i2].zTblName;
-          break;
-        }
-      }
-      if( zParent
-       && amTableStagedByName(aStaged, nStaged, zParent)
-       && !amNameListed(azTouched, nFromWorking, zParent) ){
-        /* Staged-sourced index: table was staged explicitly (or a rename
-        ** kept out of -a). Keep its previous number so it pairs as stored. */
-        k2++;
-        continue;
-      }
-      sqlite3_free(aStaged[k2].zName);
-      if( k2+1<nStaged ){
-        memmove(&aStaged[k2], &aStaged[k2+1],
-                (nStaged-k2-1)*(int)sizeof(struct TableEntry));
-      }
-      nStaged--;
-    }
-
-    for(i2=0; i2<nWorkSchema; i2++){
-      if( aWorkSchema[i2].zType
-       && strcmp(aWorkSchema[i2].zType, "index")==0
-       && aWorkSchema[i2].iRootpage>1
-       && aWorkSchema[i2].zTblName
-       && amNameListed(azTouched, nFromWorking, aWorkSchema[i2].zTblName)
-       && amTableStagedByName(aStaged, nStaged, aWorkSchema[i2].zTblName) ){
-        nAppend++;
-      }
-    }
-    if( nAppend>0 && nStaged+nAppend>nStagedAlloc ){
-      struct TableEntry *aGrown = sqlite3_realloc(
-          aStaged, (nStaged+nAppend)*(int)sizeof(struct TableEntry));
-      if( !aGrown ){
-        sqlite3_result_error_nomem(context);
-        FREE_ADD_MODIFIED_CATALOGS();
-        return SQLITE_NOMEM;
-      }
-      aStaged = aGrown;
-      nStagedAlloc = nStaged + nAppend;
-    }
-    for(i2=0; i2<nWorkSchema; i2++){
-      if( !aWorkSchema[i2].zType
-       || strcmp(aWorkSchema[i2].zType, "index")!=0
-       || aWorkSchema[i2].iRootpage<=1
-       || !aWorkSchema[i2].zTblName
-       || !amNameListed(azTouched, nFromWorking, aWorkSchema[i2].zTblName)
-       || !amTableStagedByName(aStaged, nStaged, aWorkSchema[i2].zTblName) ){
-        continue;
-      }
-      for(j=0; j<nWorking; j++){
-        if( aWorking[j].iTable==aWorkSchema[i2].iRootpage
-         && aWorking[j].zName==0 ){
-          aStaged[nStaged] = aWorking[j];
-          aStaged[nStaged].zName = 0;
-          nStaged++;
+  for(i2=0; i2<s->nOldSchema+s->nHeadSchema; i2++){
+    const SchemaEntry *pRow = i2<s->nOldSchema
+        ? &s->aOldSchema[i2] : &s->aHeadSchema[i2-s->nOldSchema];
+    int inWorking = 0;
+    int shadowKept = 0;
+    if( !doltliteSchemaEntryIsVtab(pRow) ) continue;
+    inWorking = doltliteFindVtabSchemaByName(s->aWorkSchema, s->nWorkSchema,
+                                             pRow->zName)!=0;
+    if( !inWorking ){
+      for(k2=0; k2<s->nStaged; k2++){
+        if( s->aStaged[k2].iTable>1 && s->aStaged[k2].zName
+         && doltliteVtabShadowNameMatch(db, pRow, s->aStaged[k2].zName) ){
+          shadowKept = 1;
           break;
         }
       }
     }
-
-    {
-      for(i2=0; i2<nOldSchema+nHeadSchema; i2++){
-        const SchemaEntry *pRow = i2<nOldSchema
-            ? &aOldSchema[i2] : &aHeadSchema[i2-nOldSchema];
-        int inWorking = 0;
-        int shadowKept = 0;
-        if( !doltliteSchemaEntryIsVtab(pRow) ) continue;
-        for(k2=0; k2<nWorkSchema; k2++){
-          if( doltliteSchemaEntryIsVtab(&aWorkSchema[k2])
-           && sqlite3_stricmp(aWorkSchema[k2].zName, pRow->zName)==0 ){
-            inWorking = 1;
-            break;
-          }
-        }
-        if( !inWorking ){
-          for(k2=0; k2<nStaged; k2++){
-            if( aStaged[k2].iTable>1 && aStaged[k2].zName
-             && doltliteVtabShadowNameMatch(db, pRow, aStaged[k2].zName) ){
-              shadowKept = 1;
-              break;
-            }
-          }
-        }
-        if( inWorking || !shadowKept ){
-          azTouched[nTouched++] = pRow->zName;
-        }
-      }
+    if( inWorking || !shadowKept ){
+      s->azTouched[s->nTouched++] = pRow->zName;
     }
+  }
+  return SQLITE_OK;
+}
+
+static int doltliteCommitStageModifiedOnly(
+  sqlite3 *db,
+  sqlite3_context *context,
+  int amend,
+  const DoltliteBranchCommitState *pBranch,
+  ProllyHash *pStagedOut
+){
+  ChunkStore *cs = doltliteGetChunkStore(db);
+  CommitStageModCtx s;
+  char *zErr = 0;
+  int rc;
+
+  memset(&s, 0, sizeof(s));
+  rc = amLoadCatalogsAndSchemas(db, context, cs, pBranch, &s);
+  if( rc!=SQLITE_OK ) goto done;
+  rc = amOverlayAndMarkRemovals(db, context, &s);
+  if( rc!=SQLITE_OK ) goto done;
+  rc = amRefreshIndexesAndVtabs(db, context, &s);
+  if( rc!=SQLITE_OK ) goto done;
+
+  if( s.nStaged==0 ){
+    /* --amend of the initial commit still rewrites that commit when -a
+    ** finds no tracked table. */
+    if( amend ){
+      rc = SQLITE_OK;
+    }else{
+      doltliteKeepJoinedTxnOnError(db);
+      sqlite3_result_error(context,
+        "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
+      rc = SQLITE_ERROR;
+    }
+    goto done;
   }
 
   /* Settle numbering, then compose the staged master: touched tables from
   ** working, everything else keeps prior rows. Wholesale working-master
   ** adoption dropped rename-kept tables from the commit. */
-  doltliteAlignStagedEntriesToWorking(aWorking, nWorking, aStaged, nStaged);
-  doltliteRenumberStaleStagedEntries(aStaged, nStaged, aWorking, nWorking);
-  {
-    struct TableEntry *pWorkingMaster =
-        doltliteFindTableByNumber(aWorking, nWorking, 1);
-    struct TableEntry *pStagedMaster =
-        doltliteFindTableByNumber(aStaged, nStaged, 1);
-    if( pWorkingMaster && pStagedMaster ){
-      ProllyHash composedRoot;
-      char *zErr = 0;
-      rc = doltliteBuildNamedStageMasterRoot(db,
-              &pWorkingMaster->root, pWorkingMaster->flags,
-              &pStagedMaster->root, pStagedMaster->flags,
-              azTouched, nTouched,
-              aStaged, nStaged, bSchemas,
-              &composedRoot, &zErr);
-      if( rc!=SQLITE_OK ){
-        if( zErr ){
-          sqlite3_result_error(context, zErr, -1);
-          sqlite3_free(zErr);
-        }else{
-          sqlite3_result_error_code(context, rc);
-        }
-        FREE_ADD_MODIFIED_CATALOGS();
-        return rc;
-      }
+  rc = doltliteComposeAndInstallMaster(db, s.aWorking, s.nWorking,
+                                       &s.aStaged, &s.nStaged,
+                                       s.azTouched, s.nTouched,
+                                       s.bSchemas, 1, 0, &zErr);
+  if( rc!=SQLITE_OK ){
+    if( zErr ){
+      sqlite3_result_error(context, zErr, -1);
       sqlite3_free(zErr);
-      pStagedMaster->root = composedRoot;
-      pStagedMaster->schemaHash = pWorkingMaster->schemaHash;
-      pStagedMaster->flags = pWorkingMaster->flags;
+    }else{
+      sqlite3_result_error_code(context, rc);
     }
+    goto done;
   }
+  sqlite3_free(zErr);
 
-  if( nStaged==0 ){
-    /* --amend of the initial commit still rewrites that commit when -a
-    ** finds no tracked table. */
-    if( amend ){
-      FREE_ADD_MODIFIED_CATALOGS();
-      return SQLITE_OK;
-    }
-    sqlite3_result_error(context,
-      "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
-    FREE_ADD_MODIFIED_CATALOGS();
-    return SQLITE_ERROR;
-  }
-
-  {
-    u8 *buf = 0;
-    int nBuf = 0;
-    ProllyHash newStagedHash;
-    rc = pBranch
-        ? doltliteSerializeCatalogEntriesFromCatalog(db, aStaged, nStaged,
-            &pBranch->working, &buf, &nBuf)
-        : doltliteSerializeCatalogEntries(db, aStaged, nStaged, &buf, &nBuf);
-    if( rc==SQLITE_OK ){
-      rc = chunkStorePut(cs, buf, nBuf, &newStagedHash);
-    }
-    sqlite3_free(buf);
-    if( rc==SQLITE_OK ){
-      if( pStagedOut ) *pStagedOut = newStagedHash;
-      else rc = doltliteSetSessionStaged(db, &newStagedHash);
-    }
-  }
-
-  FREE_ADD_MODIFIED_CATALOGS();
-  #undef FREE_ADD_MODIFIED_CATALOGS
+  rc = doltliteWriteCatalogEntries(db, cs, s.aStaged, s.nStaged,
+                                   pBranch ? &pBranch->working : 0,
+                                   pStagedOut);
   if( rc!=SQLITE_OK ){
     sqlite3_result_error_code(context, rc);
-    return rc;
   }
-  return SQLITE_OK;
+
+done:
+  sqlite3_free((void*)s.azTouched);
+  sqlite3_free(s.aRemoveStaged);
+  freeSchemaEntries(s.aWorkSchema, s.nWorkSchema);
+  freeSchemaEntries(s.aOldSchema, s.nOldSchema);
+  freeSchemaEntries(s.aHeadSchema, s.nHeadSchema);
+  addNameIndexFree(&s.workingIdx);
+  addNameIndexFree(&s.headIdx);
+  addNameIndexFree(&s.stagedIdx);
+  doltliteFreeCatalog(s.aWorking, s.nWorking);
+  doltliteFreeCatalog(s.aHead, s.nHead);
+  doltliteFreeCatalog(s.aStaged, s.nStaged);
+  return rc;
 }
 
 /* Resolve parent, author, and message (--amend/--author) and store the
@@ -773,16 +629,13 @@ static int doltliteCommitCreateObject(
 
   if( opts->amend ){
     DoltliteCommit headCommit;
-    ProllyHash headHash;
     memset(&headCommit, 0, sizeof(headCommit));
-    if( pBranch ) headHash = pBranch->head;
-    else doltliteGetSessionHead(db, &headHash);
-    if( prollyHashIsEmpty(&headHash) ){
+    if( prollyHashIsEmpty(&parentHash) ){
       sqlite3_result_error(context,
         "cannot --amend: branch has no commits", -1);
       return SQLITE_ERROR;
     }
-    rc = doltliteLoadCommit(db, &headHash, &headCommit);
+    rc = doltliteLoadCommit(db, &parentHash, &headCommit);
     if( rc!=SQLITE_OK ){
       doltliteVcResultErrorCode(context, db,
         "cannot --amend: failed to load HEAD commit", rc);
@@ -920,25 +773,6 @@ static int doltliteCommitNextForeignKeyParent(
   return SQLITE_DONE;
 }
 
-static int doltliteCommitSqlIsVirtualTable(const char *zSql){
-  static const int aWant[3] = { TK_CREATE, TK_VIRTUAL, TK_TABLE };
-  const char *z = zSql;
-  int i;
-  if( !z ) return 0;
-  for(i=0; i<3; i++){
-    int type = 0;
-    int n;
-    do{
-      if( !*z ) return 0;
-      n = sqlite3GetToken((const u8*)z, &type);
-      if( n<=0 || type==TK_ILLEGAL ) return 0;
-      z += n;
-    }while( type==TK_SPACE || type==TK_COMMENT );
-    if( type!=aWant[i] ) return 0;
-  }
-  return 1;
-}
-
 static int doltliteCommitFindMissingForeignKeyParent(
   sqlite3 *db,
   const ProllyHash *pCatalogHash,
@@ -956,7 +790,7 @@ static int doltliteCommitFindMissingForeignKeyParent(
     int rc;
     if( !aSchema[i].zType || sqlite3_stricmp(aSchema[i].zType, "table")!=0
      || !aSchema[i].zSql || !aSchema[i].zName
-     || doltliteCommitSqlIsVirtualTable(aSchema[i].zSql) ){
+     || doltliteSchemaSqlIsVirtualTable(aSchema[i].zSql) ){
       continue;
     }
     z = aSchema[i].zSql;
@@ -1095,6 +929,121 @@ static int doltliteCommitNamedRef(sqlite3 *db, ChunkStore *cs, void *pArg){
   return rc;
 }
 
+static int commitCheckEntryPreconditions(
+  sqlite3_context *context,
+  sqlite3 *db,
+  ChunkStore *cs
+){
+  if( db->nVdbeWrite>0 ){
+    sqlite3_result_error(context,
+        "cannot commit while a write statement is active", -1);
+    return SQLITE_ERROR;
+  }
+  if( doltliteCmdRejectDetached(context) ) return SQLITE_ERROR;
+  if( doltliteCmdRejectReadOnly(context) ) return SQLITE_ERROR;
+  if( !cs ){
+    sqlite3_result_error(context, doltliteVcUnavailableMessage(db), -1);
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+static int commitValidateDateAndMessage(
+  sqlite3_context *context,
+  DoltliteCommitOptions *opts
+){
+  if( opts->zDate
+   && doltliteParseCommitDate(opts->zDate, &opts->explicitTimestamp)!=SQLITE_OK ){
+    char *zErr = sqlite3_mprintf(
+        "could not parse --date `%s` (expected YYYY-MM-DD or "
+        "YYYY-MM-DDTHH:MM:SS[Z|±HH:MM])", opts->zDate);
+    sqlite3_result_error(context, zErr ? zErr : "bad --date", -1);
+    sqlite3_free(zErr);
+    return SQLITE_ERROR;
+  }
+  if( (!opts->zMessage || opts->zMessage[0]==0) && !opts->amend ){
+    sqlite3_result_error(context,
+      "dolt_commit requires a message: SELECT dolt_commit('-m', 'msg')", -1);
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+static int commitComposeBranchCatalog(
+  sqlite3_context *context,
+  DoltliteCommitOptions *opts,
+  DoltliteBranchCommitState *st,
+  ProllyHash *pCatalog
+){
+  sqlite3 *db = sqlite3_context_db_handle(context);
+  int rc = SQLITE_OK;
+  *pCatalog = st->staged;
+  if( opts->addAll ){
+    rc = doltliteComposeStageAll(db, context, &st->working, &st->headCatalog,
+        &st->staged, st->onRebasePlan, pCatalog);
+  }else if( opts->addModifiedOnly ){
+    rc = doltliteCommitStageModifiedOnly(db, context, opts->amend, st, pCatalog);
+  }
+  if( rc==SQLITE_OK && prollyHashIsEmpty(pCatalog) ) *pCatalog = st->headCatalog;
+  return rc;
+}
+
+static int commitBuildBranchCommit(
+  sqlite3_context *context,
+  DoltliteCommitOptions *opts,
+  DoltliteBranchCommitState *st,
+  const char *zEmptyBranchName,
+  int bCheckSessionConflicts,
+  int bAllowRebaseEdit,
+  ProllyHash *pCommitOut,
+  int *pbSkipped
+){
+  sqlite3 *db = sqlite3_context_db_handle(context);
+  ProllyHash catalog;
+  int rc;
+
+  *pbSkipped = 0;
+  if( !prollyHashIsEmpty(&st->conflicts)
+   || (bCheckSessionConflicts && doltliteSessionHasUnresolvedConflicts(db)) ){
+    sqlite3_result_error(context, "cannot commit: unresolved merge conflicts", -1);
+    return SQLITE_ERROR;
+  }
+  if( !opts->force && !prollyHashIsEmpty(&st->violations) ){
+    sqlite3_result_error(context,
+        "cannot commit: unresolved constraint violations", -1);
+    return SQLITE_ERROR;
+  }
+  if( opts->amend && (st->merging || (st->rebaseFlags
+   && (!bAllowRebaseEdit || (st->rebaseFlags & WS_REBASE_FLAG_EDIT)==0))) ){
+    sqlite3_result_error(context, "cannot amend during a merge or rebase", -1);
+    return SQLITE_ERROR;
+  }
+  rc = commitComposeBranchCatalog(context, opts, st, &catalog);
+  if( rc!=SQLITE_OK ) return rc;
+  if( !st->merging && (!opts->amend || opts->skipEmpty)
+   && prollyHashCompare(&catalog, &st->headCatalog)==0 ){
+    if( opts->skipEmpty ){
+      *pbSkipped = 1;
+      return SQLITE_OK;
+    }
+    if( !opts->allowEmpty ){
+      if( zEmptyBranchName ){
+        char *zErr = sqlite3_mprintf("nothing to commit on %s", zEmptyBranchName);
+        sqlite3_result_error(context, zErr ? zErr : "nothing to commit", -1);
+        sqlite3_free(zErr);
+      }else{
+        sqlite3_result_error(context, "nothing to commit, working tree clean", -1);
+      }
+      return SQLITE_ERROR;
+    }
+  }
+  if( !opts->force
+   && doltliteCommitValidateForeignKeyParents(db, context, &catalog)!=SQLITE_OK ){
+    return SQLITE_ERROR;
+  }
+  return doltliteCommitCreateObject(db, context, opts, &catalog, pCommitOut, st);
+}
+
 static void doltliteCommitNamedBranch(
   sqlite3_context *context,
   DoltliteCommitOptions *opts
@@ -1102,9 +1051,10 @@ static void doltliteCommitNamedBranch(
   sqlite3 *db = sqlite3_context_db_handle(context);
   DoltliteNamedCommit m;
   DoltliteBranchExpectation expected;
-  ProllyHash catalog;
   Btree *pAttached = 0;
+  int i;
   char hex[PROLLY_HASH_SIZE*2+1];
+  int bSkipped = 0;
   int rc;
   memset(&m, 0, sizeof(m));
   m.zBranch = opts->zBranch;
@@ -1124,13 +1074,16 @@ static void doltliteCommitNamedBranch(
     sqlite3_result_error(context, "dolt_commit requires a message", -1);
     return;
   }
-  /* The target attached here and the transaction's only dirty branch: its
-  ** writes are what this commits. */
-  if( doltliteStoreDirtyBranches(db, &pAttached)!=1 || pAttached==0
-   || pAttached==db->aDb[0].pBt
-   || strcmp(doltliteBtreeBranchName(pAttached), m.zBranch)!=0 ){
-    pAttached = 0;
-  }else if( !doltliteInAtomicCommand(db) ){
+  for(i=2; i<db->nDb; i++){
+    Btree *q = db->aDb[i].pBt;
+    if( doltliteBtreeSameStore(db->aDb[0].pBt, q)
+     && doltliteBtreeTxnWrote(q)
+     && strcmp(doltliteBtreeBranchName(q), m.zBranch)==0 ){
+      pAttached = q;
+      break;
+    }
+  }
+  if( pAttached && !doltliteInAtomicCommand(db) ){
     rc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
     if( rc!=SQLITE_OK ){
       sqlite3_result_error_code(context, rc);
@@ -1156,46 +1109,8 @@ static void doltliteCommitNamedBranch(
     sqlite3_result_error_code(context, rc);
     return;
   }
-  if( !prollyHashIsEmpty(&m.state.conflicts)
-   || doltliteSessionHasUnresolvedConflicts(db) ){
-    sqlite3_result_error(context, "cannot commit: unresolved merge conflicts", -1);
-    return;
-  }
-  if( !opts->force && !prollyHashIsEmpty(&m.state.violations) ){
-    sqlite3_result_error(context, "cannot commit: unresolved constraint violations", -1);
-    return;
-  }
-  if( opts->amend && (m.state.merging || (m.state.rebaseFlags
-   && (m.state.rebaseFlags & WS_REBASE_FLAG_EDIT)==0)) ){
-    sqlite3_result_error(context, "cannot amend during a merge or rebase", -1);
-    return;
-  }
-  catalog = m.state.staged;
-  if( opts->addAll ){
-    rc = doltliteComposeStageAll(db, context, &m.state.working,
-        &m.state.headCatalog, &m.state.staged, m.state.onRebasePlan, &catalog);
-  }else if( opts->addModifiedOnly ){
-    rc = doltliteCommitStageModifiedOnly(db, context, opts->amend,
-        &m.state, &catalog);
-  }
-  if( rc!=SQLITE_OK ) return;
-  if( prollyHashIsEmpty(&catalog) ) catalog = m.state.headCatalog;
-  if( !m.state.merging && (!opts->amend || opts->skipEmpty)
-   && prollyHashCompare(&catalog, &m.state.headCatalog)==0 ){
-    if( opts->skipEmpty ){
-      sqlite3_result_int(context, 0);
-      return;
-    }
-    if( !opts->allowEmpty ){
-      sqlite3_result_error(context, "nothing to commit, working tree clean", -1);
-      return;
-    }
-  }
-  if( !opts->force
-   && doltliteCommitValidateForeignKeyParents(db, context, &catalog)!=SQLITE_OK ){
-    return;
-  }
-  rc = doltliteCommitCreateObject(db, context, opts, &catalog, &m.commit, &m.state);
+  rc = commitBuildBranchCommit(context, opts, &m.state, 0, 1, 1,
+                               &m.commit, &bSkipped);
   if( rc!=SQLITE_OK ) return;
   if( !db->autoCommit || db->pSavepoint ){
     rc = doltlitePrepareJoinedCommit(db);
@@ -1204,6 +1119,10 @@ static void doltliteCommitNamedBranch(
       sqlite3_result_error_code(context, rc);
       return;
     }
+  }
+  if( bSkipped ){
+    sqlite3_result_int(context, 0);
+    return;
   }
   expected.zBranch = m.zBranch;
   expected.pTip = &m.state.head;
@@ -1220,8 +1139,243 @@ static void doltliteCommitNamedBranch(
   sqlite3_result_text(context, hex, -1, SQLITE_TRANSIENT);
 }
 
-static int commitAllSessionEmpty(sqlite3_context*, DoltliteCommitOptions*,
-                                 int*);
+static int commitValidatePreconditions(
+  sqlite3_context *context,
+  sqlite3 *db,
+  ChunkStore *cs,
+  DoltliteCommitOptions *opts
+){
+  int hasSchemaConflicts = 0;
+  ProllyHash cfHash;
+  int rc;
+
+  if( opts->zAuthor
+   && doltliteCommitValidateAuthor(context, opts->zAuthor)!=SQLITE_OK ){
+    return SQLITE_ERROR;
+  }
+  if( cs->refs.nBranches>0
+   && chunkStoreFindBranch(cs, doltliteGetSessionBranch(db), 0)==SQLITE_NOTFOUND ){
+    doltliteCmdResultWriteTxnError(context, db, SQLITE_BUSY);
+    return SQLITE_BUSY;
+  }
+  if( opts->amend ){
+    u8 isMerging = 0;
+    u8 isRebasing = 0;
+    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
+    if( isMerging ){
+      sqlite3_result_error(context,
+        "you are in the middle of a merge -- cannot amend", -1);
+      return SQLITE_ERROR;
+    }
+    doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
+    if( isRebasing
+     && (doltliteGetSessionRebaseFlags(db) & WS_REBASE_FLAG_EDIT)==0 ){
+      sqlite3_result_error(context,
+        "you are in the middle of a rebase -- cannot amend", -1);
+      return SQLITE_ERROR;
+    }
+    if( doltliteSessionHasPendingReplayCommit(db) ){
+      sqlite3_result_error(context,
+        "you are in the middle of a cherry-pick -- cannot amend", -1);
+      return SQLITE_ERROR;
+    }
+  }
+  if( !opts->force && doltliteSessionHasConstraintViolations(db) ){
+    sqlite3_result_error(context,
+      "cannot commit: unresolved entries in dolt_constraint_violations. "
+      "Resolve them (DELETE from the per-table vtable) then retry, or "
+      "pass --force to commit anyway.", -1);
+    return SQLITE_ERROR;
+  }
+  if( commitValidateDateAndMessage(context, opts)!=SQLITE_OK ){
+    return SQLITE_ERROR;
+  }
+  rc = doltliteSessionHasSchemaConflicts(db, &hasSchemaConflicts);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  if( hasSchemaConflicts ){
+    sqlite3_result_error(context,
+      "cannot commit: unresolved schema conflicts. Abort the merge, align "
+      "the schemas on one side, then rerun the merge.", -1);
+    return SQLITE_ERROR;
+  }
+  rc = doltliteGetSessionConflictsCatalog(db, &cfHash);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  if( !prollyHashIsEmpty(&cfHash) ){
+    sqlite3_result_error(context,
+      "cannot commit: unresolved merge conflicts. Use dolt_conflicts_resolve() first.", -1);
+    return SQLITE_ERROR;
+  }
+  return SQLITE_OK;
+}
+
+/* Final merge commits refresh derived sqlite_stat rows. */
+static int commitRefreshMergeStats(
+  sqlite3 *db,
+  sqlite3_context *context
+){
+  u8 isMergingCommit = 0;
+  sqlite3_stmt *pProbe = 0;
+  int hasStat1 = 0;
+  ProllyHash refreshedCat;
+
+  doltliteGetSessionMergeState(db, &isMergingCommit, 0, 0);
+  if( !isMergingCommit ) return SQLITE_OK;
+  if( sqlite3_prepare_v2(db,
+      "SELECT 1 FROM main.sqlite_master "
+      "WHERE type='table' AND name='sqlite_stat1' LIMIT 1",
+      -1, &pProbe, 0)==SQLITE_OK ){
+    if( sqlite3_step(pProbe)==SQLITE_ROW ) hasStat1 = 1;
+    sqlite3_finalize(pProbe);
+  }
+  if( !hasStat1 ) return SQLITE_OK;
+  (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
+  if( doltliteFlushCatalogToHash(db, &refreshedCat)==SQLITE_OK ){
+    int rc = commitStageAnalyzedStats(db, context, &refreshedCat);
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static int commitResolveStagedCatalog(
+  sqlite3 *db,
+  sqlite3_context *context,
+  const DoltliteCommitOptions *pOpts,
+  ProllyHash *pCatalogHash
+){
+  int rc;
+  u8 isMerging = 0;
+
+  doltliteGetSessionStaged(db, pCatalogHash);
+  if( prollyHashIsEmpty(pCatalogHash) ){
+    if( pOpts->skipEmpty ){
+      sqlite3_result_int(context, 0);
+      return SQLITE_DONE;
+    }
+    /* Nothing staged: --amend reuses HEAD's tree, as --allow-empty does. */
+    if( (pOpts->allowEmpty || pOpts->amend)
+     && doltliteGetHeadCatalogHash(db, pCatalogHash)==SQLITE_OK ){
+      /* catalogHash populated from HEAD */
+    }else{
+      doltliteKeepJoinedTxnOnError(db);
+      sqlite3_result_error(context,
+        "nothing to commit (use dolt_add first, or dolt_commit('-A', '-m', 'msg'))", -1);
+      return SQLITE_ERROR;
+    }
+  }
+
+  doltliteGetSessionMergeState(db, &isMerging, 0, 0);
+  if( !isMerging && (!pOpts->amend || pOpts->skipEmpty)
+   && !doltliteSessionHasPendingReplayCommit(db) ){
+    ProllyHash headCatHash;
+    int bSame = 0;
+    rc = doltliteGetHeadCatalogHash(db, &headCatHash);
+    if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash) ){
+      bSame = prollyHashCompare(pCatalogHash, &headCatHash)==0;
+    }else if( rc==SQLITE_OK ){
+      rc = commitCatalogIsPristine(db, pCatalogHash, &bSame);
+    }
+    if( rc!=SQLITE_OK ){
+      sqlite3_result_error_code(context, rc);
+      return rc;
+    }
+    if( bSame && !pOpts->allowEmpty ){
+      if( pOpts->skipEmpty ){
+        sqlite3_result_int(context, 0);
+      }else{
+        doltliteKeepJoinedTxnOnError(db);
+        sqlite3_result_error(context,
+          "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
+      }
+      return SQLITE_DONE;
+    }
+  }
+  return SQLITE_OK;
+}
+
+static int commitRegisterAndAdvanceBranch(
+  sqlite3 *db,
+  sqlite3_context *context,
+  int pinnedRead,
+  const ProllyHash *pPinnedHead,
+  const ProllyHash *pCatalogHash,
+  const ProllyHash *pCommitHash
+){
+  DoltliteTxnState mutationState;
+  ProllyHash sessionHeadBeforeLock;
+  ProllyHash workingCatHash;
+  ProllyHash mergeCommit;
+  u8 wasMerging = 0;
+  int rc;
+
+  memset(&mutationState, 0, sizeof(mutationState));
+
+  rc = doltliteForEachUserTableInCatalog(db, "dolt_workspace_",
+      doltliteWorkspaceTableModule(), pCatalogHash);
+  if( rc==SQLITE_OK ){
+    rc = doltliteForEachUserTableInCatalog(db, "dolt_blame_",
+        doltliteBlameTableModule(), pCatalogHash);
+  }
+  if( rc==SQLITE_OK ){
+    rc = doltliteForEachUserTableInCatalog(db, "dolt_constraint_violations_",
+        doltliteConstraintViolationTableModule(), pCatalogHash);
+  }
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+
+  if( pinnedRead ){
+    sessionHeadBeforeLock = *pPinnedHead;
+  }else{
+    doltliteGetSessionHead(db, &sessionHeadBeforeLock);
+  }
+  rc = doltliteSaveTxnState(db, &mutationState);
+  if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+
+  doltliteGetSessionMergeState(db, &wasMerging, &mergeCommit, 0);
+  if( wasMerging || !prollyHashIsEmpty(&mergeCommit) ){
+    rc = doltliteClearSessionMergeState(db);
+  }
+  if( rc==SQLITE_OK ) rc = doltliteSetSessionPendingReplayCommit(db, 0);
+  /* --force is the only way to reach here with CVs present. Leave them on
+  ** the working set so they follow the branch, matching Dolt. */
+  if( rc==SQLITE_OK ){
+    rc = doltliteFlushCatalogToHash(db, &workingCatHash);
+    /* Test hook: stop after the catalog hash exists and before it is stored,
+    ** so a peer insert can land in that gap. */
+    if( rc==SQLITE_OK ) doltliteTestPause("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE");
+    if( rc==SQLITE_OK ){
+      rc = doltliteCompareAndAdvanceBranchCurrentCatalog(
+          db, &sessionHeadBeforeLock, pCommitHash, pCatalogHash,
+          &workingCatHash);
+    }
+  }
+  if( rc!=SQLITE_OK ){
+    int origRc = rc;
+    rc = doltliteRestoreTxnStateOnFailure(db, &mutationState, rc);
+    if( origRc==SQLITE_BUSY && rc==SQLITE_BUSY ){
+      sqlite3_result_error(context,
+          "cannot commit: database is busy or branch HEAD changed. "
+          "Please retry your transaction.", -1);
+    }
+    sqlite3_result_error_code(context, rc);
+    return rc;
+  }
+  doltliteTxnStateClear(&mutationState);
+  return SQLITE_OK;
+}
 
 static void doltliteCommitFuncImpl(
   sqlite3_context *context,
@@ -1233,9 +1387,6 @@ static void doltliteCommitFuncImpl(
   sqlite3 *db = sqlite3_context_db_handle(context);
   ChunkStore *cs = doltliteGetChunkStore(db);
   DoltliteCommitOptions opts;
-  DoltliteTxnState mutationState;
-  const char *zMessage, *zDate;
-  int addAll, addModifiedOnly, amend, allowEmpty, skipEmpty, force;
   ProllyHash commitHash;
   ProllyHash catalogHash;
   ProllyHash sessionHeadBeforeLock;
@@ -1247,19 +1398,7 @@ static void doltliteCommitFuncImpl(
   int rc;
   int parseRc;
 
-  memset(&mutationState, 0, sizeof(mutationState));
-
-  if( db->nVdbeWrite>0 ){
-    sqlite3_result_error(context,
-        "cannot commit while a write statement is active", -1);
-    return;
-  }
-  if( doltliteCmdRejectDetached(context) ) return;
-  if( doltliteCmdRejectReadOnly(context) ) return;
-  if( !cs ){
-    sqlite3_result_error(context, doltliteVcUnavailableMessage(db), -1);
-    return;
-  }
+  if( commitCheckEntryPreconditions(context, db, cs)!=SQLITE_OK ) return;
 
   parseRc = doltliteCommitParseOptions(context, argc, argv, &opts);
   if( parseRc==SQLITE_OK && opts.zBranch
@@ -1282,19 +1421,6 @@ static void doltliteCommitFuncImpl(
     doltliteInvalidateSessionWorkingState(db);
   }
 
-  /* A commit made here would end the transaction and publish the rows it
-  ** wrote on a branch it has since left. With nothing to commit the
-  ** statement fails below instead, and those rows stay as written. */
-  if( parseRc==SQLITE_OK && doltliteTxnCheckoutLeftOtherDirty(db) ){
-    int bEmpty = 0;
-    if( commitAllSessionEmpty(context, &opts, &bEmpty)!=SQLITE_OK ) return;
-    if( !bEmpty ){
-      sqlite3_result_error(context,
-          "Cannot commit changes on more than one branch / database", -1);
-      return;
-    }
-  }
-
   /* Seal top-level SAVEPOINT before option validation: Dolt keeps that
   ** SQL txn durable even when dolt_commit later errors. */
   if( sealTopLevel ){
@@ -1309,106 +1435,9 @@ static void doltliteCommitFuncImpl(
   }
 
   if( parseRc!=SQLITE_OK ) return;
-  if( opts.zAuthor
-   && doltliteCommitValidateAuthor(context, opts.zAuthor)!=SQLITE_OK ){
-    return;
-  }
-  zMessage = opts.zMessage;
-  zDate = opts.zDate;
-  addAll = opts.addAll;
-  addModifiedOnly = opts.addModifiedOnly;
-  amend = opts.amend;
-  allowEmpty = opts.allowEmpty;
-  skipEmpty = opts.skipEmpty;
-  force = opts.force;
+  if( commitValidatePreconditions(context, db, cs, &opts)!=SQLITE_OK ) return;
 
-  if( cs->refs.nBranches>0
-   && chunkStoreFindBranch(cs, doltliteGetSessionBranch(db), 0)==SQLITE_NOTFOUND ){
-    doltliteCmdResultWriteTxnError(context, db, SQLITE_BUSY);
-    return;
-  }
-
-  if( amend ){
-    u8 isMerging = 0;
-    u8 isRebasing = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( isMerging ){
-      sqlite3_result_error(context,
-        "you are in the middle of a merge -- cannot amend", -1);
-      return;
-    }
-    doltliteGetSessionRebaseState(db, &isRebasing, 0, 0, 0, 0);
-    if( isRebasing
-     && (doltliteGetSessionRebaseFlags(db) & WS_REBASE_FLAG_EDIT)==0 ){
-      sqlite3_result_error(context,
-        "you are in the middle of a rebase -- cannot amend", -1);
-      return;
-    }
-    if( doltliteSessionHasPendingReplayCommit(db) ){
-      sqlite3_result_error(context,
-        "you are in the middle of a cherry-pick -- cannot amend", -1);
-      return;
-    }
-  }
-
-  if( !force && doltliteSessionHasConstraintViolations(db) ){
-    sqlite3_result_error(context,
-      "cannot commit: unresolved entries in dolt_constraint_violations. "
-      "Resolve them (DELETE from the per-table vtable) then retry, or "
-      "pass --force to commit anyway.",
-      -1);
-    return;
-  }
-
-  if( zDate ){
-    if( doltliteParseCommitDate(zDate, &opts.explicitTimestamp)!=SQLITE_OK ){
-      char *zErr = sqlite3_mprintf(
-          "could not parse --date `%s` (expected YYYY-MM-DD or "
-          "YYYY-MM-DDTHH:MM:SS[Z|±HH:MM])", zDate);
-      sqlite3_result_error(context, zErr ? zErr : "bad --date", -1);
-      sqlite3_free(zErr);
-      return;
-    }
-  }
-
-  if( (!zMessage || zMessage[0]==0) && !amend ){
-    sqlite3_result_error(context,
-      "dolt_commit requires a message: SELECT dolt_commit('-m', 'msg')", -1);
-    return;
-  }
-
-  {
-    int hasSchemaConflicts = 0;
-    rc = doltliteSessionHasSchemaConflicts(db, &hasSchemaConflicts);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      return;
-    }
-    if( hasSchemaConflicts ){
-      sqlite3_result_error(context,
-        "cannot commit: unresolved schema conflicts. Abort the merge, align "
-        "the schemas on one side, then rerun the merge.", -1);
-      return;
-    }
-  }
-
-  {
-    ProllyHash cfHash;
-    rc = doltliteGetSessionConflictsCatalog(db, &cfHash);
-    if( rc!=SQLITE_OK ){
-      sqlite3_result_error_code(context, rc);
-      return;
-    }
-    if( !prollyHashIsEmpty(&cfHash) ){
-      sqlite3_result_error(context,
-        "cannot commit: unresolved merge conflicts. Use dolt_conflicts_resolve() first.", -1);
-      return;
-    }
-  }
-
-  if( !sealTopLevel
-   && (!db->autoCommit
-       || db->pSavepoint) ){
+  if( !sealTopLevel && (!db->autoCommit || db->pSavepoint) ){
     /* Plain BEGIN and nested SAVEPOINT stay rollbackable until validation. */
     rc = doltlitePrepareJoinedCommit(db);
     if( rc==SQLITE_DONE ) rc = sqlite3_exec(db, "COMMIT", 0, 0, 0);
@@ -1419,193 +1448,38 @@ static void doltliteCommitFuncImpl(
     }
   }
 
-  if( addAll || addModifiedOnly ){
+  if( opts.addAll || opts.addModifiedOnly ){
     doltliteGetSessionStaged(db, pSavedStaged);
     *pDidStage = 1;
   }
 
-  if( addAll ){
+  if( opts.addAll ){
     rc = doltliteAddStageAll(db, context, 0);
     if( rc!=SQLITE_OK ) return;
-  }else if( addModifiedOnly ){
-    rc = doltliteCommitStageModifiedOnly(db, context, amend, 0, 0);
+  }else if( opts.addModifiedOnly ){
+    rc = doltliteCommitStageModifiedOnly(db, context, opts.amend, 0, 0);
     if( rc!=SQLITE_OK ) return;
   }
 
-  /* Final merge commits refresh derived sqlite_stat rows. */
-  {
-    u8 isMergingCommit = 0;
-    doltliteGetSessionMergeState(db, &isMergingCommit, 0, 0);
-    if( isMergingCommit ){
-      sqlite3_stmt *pProbe = 0;
-      int hasStat1 = 0;
-      if( sqlite3_prepare_v2(db,
-          "SELECT 1 FROM main.sqlite_master "
-          "WHERE type='table' AND name='sqlite_stat1' LIMIT 1",
-          -1, &pProbe, 0)==SQLITE_OK ){
-        if( sqlite3_step(pProbe)==SQLITE_ROW ) hasStat1 = 1;
-        sqlite3_finalize(pProbe);
-      }
-      if( hasStat1 ){
-        ProllyHash refreshedCat;
-        (void)sqlite3_exec(db, "ANALYZE main", 0, 0, 0);
-        if( doltliteFlushCatalogToHash(db, &refreshedCat)==SQLITE_OK ){
-          rc = commitStageAnalyzedStats(db, context, &refreshedCat);
-          if( rc!=SQLITE_OK ){
-            sqlite3_result_error_code(context, rc);
-            return;
-          }
-        }
-      }
-    }
+  if( commitRefreshMergeStats(db, context)!=SQLITE_OK ) return;
+  if( commitResolveStagedCatalog(db, context, &opts, &catalogHash)!=SQLITE_OK ){
+    return;
   }
 
-  doltliteGetSessionStaged(db, &catalogHash);
-  if( prollyHashIsEmpty(&catalogHash) ){
-    if( skipEmpty ){
-      sqlite3_result_int(context, 0);
-      return;
-    }
-    /* Nothing staged: --amend reuses HEAD's tree, as --allow-empty does. */
-    if( allowEmpty || amend ){
-      ProllyHash headCatHash;
-      rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-      if( rc==SQLITE_OK ){
-        memcpy(&catalogHash, &headCatHash, sizeof(ProllyHash));
-      }else{
-        sqlite3_result_error(context,
-          "nothing to commit (use dolt_add first, or dolt_commit('-A', '-m', 'msg'))", -1);
-        return;
-      }
-    }else{
-      sqlite3_result_error(context,
-        "nothing to commit (use dolt_add first, or dolt_commit('-A', '-m', 'msg'))", -1);
-      return;
-    }
-  }
-
-  {
-    u8 isMerging = 0;
-    doltliteGetSessionMergeState(db, &isMerging, 0, 0);
-    if( !isMerging && (!amend || skipEmpty)
-     && !doltliteSessionHasPendingReplayCommit(db) ){
-      ProllyHash headCatHash;
-      int bSame = 0;
-      rc = doltliteGetHeadCatalogHash(db, &headCatHash);
-      if( rc==SQLITE_OK && !prollyHashIsEmpty(&headCatHash) ){
-        bSame = prollyHashCompare(&catalogHash, &headCatHash)==0;
-      }else if( rc==SQLITE_OK ){
-        rc = commitCatalogIsPristine(db, &catalogHash, &bSame);
-        if( rc!=SQLITE_OK ){
-          sqlite3_result_error_code(context, rc);
-          return;
-        }
-      }
-      if( rc!=SQLITE_OK ){
-        sqlite3_result_error_code(context, rc);
-        return;
-      }
-      if( bSame ){
-        if( allowEmpty ){
-
-        }else if( skipEmpty ){
-          sqlite3_result_int(context, 0);
-          return;
-        }else{
-          sqlite3_result_error(context,
-            "nothing to commit, working tree clean (use dolt_add to stage changes)", -1);
-          return;
-        }
-      }
-    }
-  }
-
-  if( !force ){
-    rc = doltliteCommitValidateForeignKeyParents(db, context, &catalogHash);
-    if( rc!=SQLITE_OK ) return;
+  if( !opts.force
+   && doltliteCommitValidateForeignKeyParents(db, context, &catalogHash)!=SQLITE_OK ){
+    return;
   }
 
   rc = doltliteCommitCreateObject(db, context, &opts, &catalogHash, &commitHash, 0);
   if( rc!=SQLITE_OK ) return;
 
-  rc = doltliteForEachUserTableInCatalog(db, "dolt_workspace_",
-      doltliteWorkspaceTableModule(), &catalogHash);
-  if( rc==SQLITE_OK ){
-    rc = doltliteForEachUserTableInCatalog(db, "dolt_blame_",
-        doltliteBlameTableModule(), &catalogHash);
-  }
-  if( rc==SQLITE_OK ){
-    rc = doltliteForEachUserTableInCatalog(db, "dolt_constraint_violations_",
-        doltliteConstraintViolationTableModule(), &catalogHash);
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context, rc);
-    return;
-  }
-
-  if( !pinnedRead ) doltliteGetSessionHead(db, &sessionHeadBeforeLock);
-  rc = doltliteSaveTxnState(db, &mutationState);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context, rc);
-    return;
-  }
-
-  {
-    u8 wasMerging = 0;
-    ProllyHash mergeCommit;
-    doltliteGetSessionMergeState(db, &wasMerging, &mergeCommit, 0);
-    if( wasMerging || !prollyHashIsEmpty(&mergeCommit) ){
-      rc = doltliteClearSessionMergeState(db);
-      if( rc!=SQLITE_OK ){
-        sqlite3_result_error_code(context,
-            doltliteRestoreTxnStateOnFailure(db, &mutationState, rc));
-        return;
-      }
-    }
-  }
-  rc = doltliteSetSessionPendingReplayCommit(db, 0);
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context,
-        doltliteRestoreTxnStateOnFailure(db, &mutationState, rc));
-    return;
-  }
-
-  /* --force is the only way to reach here with CVs present. Leave them on
-  ** the working set so they follow the branch, matching Dolt. */
-
-  {
-    ProllyHash workingCatHash;
-    rc = doltliteFlushCatalogToHash(db, &workingCatHash);
-    /* Test hook: stop after the catalog hash exists and before it is stored,
-    ** so a peer insert can land in that gap. */
-    if( rc==SQLITE_OK ) doltliteTestPause("DOLTLITE_PAUSE_BEFORE_BRANCH_ADVANCE");
-    if( rc==SQLITE_OK ){
-      rc = doltliteCompareAndAdvanceBranchCurrentCatalog(
-          db, &sessionHeadBeforeLock, &commitHash, &catalogHash,
-          &workingCatHash);
-    }
-  }
-  if( rc==SQLITE_BUSY ){
-    rc = doltliteRestoreTxnStateOnFailure(db, &mutationState, rc);
-    if( rc==SQLITE_BUSY ){
-      sqlite3_result_error(context,
-          "cannot commit: database is busy or branch HEAD changed. "
-          "Please retry your transaction.", -1);
-    }
-    sqlite3_result_error_code(context, rc);
-    return;
-  }
-  if( rc!=SQLITE_OK ){
-    sqlite3_result_error_code(context,
-        doltliteRestoreTxnStateOnFailure(db, &mutationState, rc));
-    return;
-  }
-  doltliteTxnStateClear(&mutationState);
+  rc = commitRegisterAndAdvanceBranch(
+      db, context, pinnedRead, &sessionHeadBeforeLock, &catalogHash, &commitHash);
+  if( rc!=SQLITE_OK ) return;
 
   doltliteHashToHex(&commitHash, hexBuf);
-
   doltliteHistoricalModulesReset(db);
-
   sqlite3_result_text(context, hexBuf, -1, SQLITE_TRANSIENT);
 }
 
@@ -1675,28 +1549,6 @@ static int commitAllCompare(const void *a, const void *b){
                 ((const CommitAllBranch*)b)->zBranch);
 }
 
-static int commitAllComposeCatalog(
-  sqlite3_context *context,
-  DoltliteCommitOptions *opts,
-  DoltliteBranchCommitState *st,
-  ProllyHash *pCatalog
-){
-  sqlite3 *db = sqlite3_context_db_handle(context);
-  int rc = SQLITE_OK;
-  *pCatalog = st->staged;
-  if( opts->addAll ){
-    rc = doltliteComposeStageAll(db, context, &st->working, &st->headCatalog,
-        &st->staged, st->onRebasePlan, pCatalog);
-  }else if( opts->addModifiedOnly ){
-    rc = doltliteCommitStageModifiedOnly(db, context, opts->amend, st, pCatalog);
-  }
-  if( rc==SQLITE_OK && prollyHashIsEmpty(pCatalog) ) *pCatalog = st->headCatalog;
-  return rc;
-}
-
-/* dolt_commit seals the transaction before it finds nothing to commit;
-** dolt_commit_all must refuse an empty session branch with the
-** transaction still open. */
 static int commitAllSessionEmpty(
   sqlite3_context *context,
   DoltliteCommitOptions *opts,
@@ -1717,7 +1569,7 @@ static int commitAllSessionEmpty(
                                      &st.working);
   }
   if( rc==SQLITE_OK && prollyHashCompare(&head, &st.head)!=0 ) return SQLITE_OK;
-  if( rc==SQLITE_OK ) rc = commitAllComposeCatalog(context, opts, &st, &catalog);
+  if( rc==SQLITE_OK ) rc = commitComposeBranchCatalog(context, opts, &st, &catalog);
   if( rc!=SQLITE_OK ){
     sqlite3_result_error_code(context, rc);
     return rc;
@@ -1736,7 +1588,8 @@ static int commitAllPrepareBranch(
 ){
   sqlite3 *db = sqlite3_context_db_handle(context);
   DoltliteBranchCommitState *st = &b->state;
-  ProllyHash head, staged, working, catalog;
+  ProllyHash head, staged, working;
+  int bSkipped = 0;
   int rc;
   rc = doltliteReadBranchCommitState(db, b->zBranch, st);
   if( rc==SQLITE_OK ) rc = doltliteBtreeBranchSnapshot(b->pBt, &head, &staged, &working);
@@ -1752,37 +1605,9 @@ static int commitAllPrepareBranch(
   }
   st->working = working;
   st->staged = staged;
-  if( !prollyHashIsEmpty(&st->conflicts) ){
-    sqlite3_result_error(context, "cannot commit: unresolved merge conflicts", -1);
-    return SQLITE_ERROR;
-  }
-  if( !opts->force && !prollyHashIsEmpty(&st->violations) ){
-    sqlite3_result_error(context,
-        "cannot commit: unresolved constraint violations", -1);
-    return SQLITE_ERROR;
-  }
-  if( opts->amend && (st->merging || st->rebaseFlags) ){
-    sqlite3_result_error(context, "cannot amend during a merge or rebase", -1);
-    return SQLITE_ERROR;
-  }
-  rc = commitAllComposeCatalog(context, opts, st, &catalog);
-  if( rc!=SQLITE_OK ) return rc;
-  if( !st->merging && (!opts->amend || opts->skipEmpty)
-   && prollyHashCompare(&catalog, &st->headCatalog)==0 ){
-    if( opts->skipEmpty ) return SQLITE_OK;
-    if( !opts->allowEmpty ){
-      char *zErr = sqlite3_mprintf("nothing to commit on %s", b->zBranch);
-      sqlite3_result_error(context, zErr ? zErr : "nothing to commit", -1);
-      sqlite3_free(zErr);
-      return SQLITE_ERROR;
-    }
-  }
-  if( !opts->force
-   && doltliteCommitValidateForeignKeyParents(db, context, &catalog)!=SQLITE_OK ){
-    return SQLITE_ERROR;
-  }
-  rc = doltliteCommitCreateObject(db, context, opts, &catalog, &b->commit, st);
-  if( rc==SQLITE_OK ) b->bCommitted = 1;
+  rc = commitBuildBranchCommit(context, opts, st, b->zBranch, 0, 0,
+                               &b->commit, &bSkipped);
+  if( rc==SQLITE_OK && !bSkipped ) b->bCommitted = 1;
   return rc;
 }
 
@@ -1819,17 +1644,7 @@ static void doltliteCommitAllFunc(
   int i, rc;
 
   memset(&all, 0, sizeof(all));
-  if( db->nVdbeWrite>0 ){
-    sqlite3_result_error(context,
-        "cannot commit while a write statement is active", -1);
-    return;
-  }
-  if( doltliteCmdRejectDetached(context) ) return;
-  if( doltliteCmdRejectReadOnly(context) ) return;
-  if( !cs ){
-    sqlite3_result_error(context, doltliteVcUnavailableMessage(db), -1);
-    return;
-  }
+  if( commitCheckEntryPreconditions(context, db, cs)!=SQLITE_OK ) return;
   if( doltliteCommitParseOptions(context, argc, argv, &opts)!=SQLITE_OK ) return;
   if( opts.zBranch ){
     sqlite3_result_error(context,
@@ -1840,20 +1655,7 @@ static void doltliteCommitAllFunc(
    && doltliteCommitValidateAuthor(context, opts.zAuthor)!=SQLITE_OK ){
     return;
   }
-  if( opts.zDate
-   && doltliteParseCommitDate(opts.zDate, &opts.explicitTimestamp)!=SQLITE_OK ){
-    char *zErr = sqlite3_mprintf(
-        "could not parse --date `%s` (expected YYYY-MM-DD or "
-        "YYYY-MM-DDTHH:MM:SS[Z|±HH:MM])", opts.zDate);
-    sqlite3_result_error(context, zErr ? zErr : "bad --date", -1);
-    sqlite3_free(zErr);
-    return;
-  }
-  if( (!opts.zMessage || opts.zMessage[0]==0) && !opts.amend ){
-    sqlite3_result_error(context,
-      "dolt_commit requires a message: SELECT dolt_commit('-m', 'msg')", -1);
-    return;
-  }
+  if( commitValidateDateAndMessage(context, &opts)!=SQLITE_OK ) return;
 
   all.a = sqlite3_malloc64(sizeof(CommitAllBranch)*(sqlite3_uint64)db->nDb);
   if( !all.a ){
@@ -1980,14 +1782,12 @@ commit_all_done:
   sqlite3_free(all.a);
 }
 
-int doltliteCommitCmdRegister(sqlite3 *db){
-  int rc = doltliteCreateCommandFunc(db, "dolt_commit", -1,
+void doltliteCommitCmdRegisterBuiltins(void){
+  static FuncDef aDef[2];
+  doltliteRegisterBuiltinCommandFunc(&aDef[0], "dolt_commit", -1,
                                      doltliteCommitFunc);
-  if( rc==SQLITE_OK ){
-    rc = doltliteCreateCommandFunc(db, "dolt_commit_all", -1,
-                                   doltliteCommitAllFunc);
-  }
-  return rc;
+  doltliteRegisterBuiltinCommandFunc(&aDef[1], "dolt_commit_all", -1,
+                                     doltliteCommitAllFunc);
 }
 
 #endif

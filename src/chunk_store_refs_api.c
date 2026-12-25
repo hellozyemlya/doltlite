@@ -49,7 +49,6 @@ int chunkStoreFindBranch(ChunkStore *cs, const char *zName, ProllyHash *pCommit)
 ** sealed tail root carries this handle's live refs hash. */
 int csDiskStateMatchesMemory(ChunkStore *cs){
   int bMoved = 0;
-  int hashState;
   i64 contentEnd;
   i64 physSize = 0;
   u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
@@ -68,15 +67,7 @@ int csDiskStateMatchesMemory(ChunkStore *cs){
                     contentEnd - (i64)sizeof(aRoot))!=SQLITE_OK ){
     return 0;
   }
-  hashState = csManifestHashState(aRoot+1,
-                                  contentEnd - (i64)sizeof(aRoot));
-  if( hashState==CS_MANIFEST_HASH_BAD ){
-    hashState = csManifestHashStateOffsetless(aRoot+1);
-  }
-  return aRoot[0]==CS_WAL_TAG_ROOT
-      && hashState==CS_MANIFEST_HASH_OK
-      && csValidateWalRootManifest(
-           cs, aRoot+1, contentEnd-(i64)sizeof(aRoot))==SQLITE_OK
+  return csWalRootRecordValid(cs, aRoot, contentEnd - (i64)sizeof(aRoot), 1, 1)
       && memcmp(aRoot + 1 + CS_MANIFEST_REFS_HASH_OFF,
                 cs->refs.refsHash.data, PROLLY_HASH_SIZE)==0;
 }
@@ -86,48 +77,14 @@ int csDiskStateMatchesMemory(ChunkStore *cs){
 static int csSkipZeroTail(ChunkStore *cs, i64 *pSize){
   i64 iPos = cs->file.iFileSize;
   i64 iEnd = *pSize;
-  int sectorSize = csClampedSectorSize(cs->file.pFile);
-  int bSkipped = 0;
-  u8 a[1 + CHUNK_MANIFEST_SIZE];
+  u8 bLast = 0;
   if( cs->wal.iWalOffset<=0 || iPos<=0 || iPos>=iEnd ) return SQLITE_OK;
-  if( sqlite3OsRead(cs->file.pFile, a, 1, iEnd-1)!=SQLITE_OK ) return SQLITE_IOERR;
-  if( a[0] ) return SQLITE_OK;
-  while( iPos<iEnd ){
-    int n = (int)MIN(iEnd - iPos, (i64)sizeof(a));
-    i64 iNext;
-    int rc = sqlite3OsRead(cs->file.pFile, a, n, iPos);
-    if( rc==SQLITE_IOERR_SHORT_READ ) break;
-    if( rc!=SQLITE_OK ) return rc;
-    if( a[0]==CS_WAL_TAG_CHUNK && n>=CS_WAL_CHUNK_HDR_SIZE ){
-      iNext = iPos + CS_WAL_CHUNK_HDR_SIZE
-            + (i64)CS_READ_U32(a + CS_WAL_CHUNK_LEN_OFF);
-    }else if( a[0]==CS_WAL_TAG_ROOT && n==(int)sizeof(a) ){
-      int hashState = csManifestHashState(a + 1, iPos);
-      if( hashState==CS_MANIFEST_HASH_BAD ){
-        hashState = csManifestHashStateOffsetless(a + 1);
-      }
-      if( CS_READ_U32(a + 1)!=CHUNK_STORE_MAGIC
-       || hashState!=CS_MANIFEST_HASH_OK
-       || csValidateWalRootManifest(cs, a + 1, iPos)!=SQLITE_OK ){
-        break;
-      }
-      iNext = iPos + (i64)sizeof(a);
-      *pSize = iNext;
-      if( CS_READ_I64(a + 1 + CS_MANIFEST_NEXT_OFF_OFF)>iNext ){
-        iNext = CS_READ_I64(a + 1 + CS_MANIFEST_NEXT_OFF_OFF);
-      }
-      bSkipped = 0;
-    }else if( a[0]==0 && sectorSize>1 && !bSkipped
-           && (iPos % sectorSize)!=0 ){
-      iNext = iPos + (sectorSize - (iPos % sectorSize));
-      bSkipped = 1;
-    }else{
-      break;
-    }
-    if( iNext<=iPos ) break;
-    iPos = iNext;
+  if( sqlite3OsRead(cs->file.pFile, &bLast, 1, iEnd-1)!=SQLITE_OK ){
+    return SQLITE_IOERR;
   }
-  return SQLITE_OK;
+  if( bLast ) return SQLITE_OK;
+  return csWalkWalTail(cs, iPos, iEnd, csClampedSectorSize(cs->file.pFile),
+                       1, 0, 0, pSize);
 }
 
 /* Fresh refs hash from the sealed tail. committedRefsHash is a proxy
@@ -137,7 +94,6 @@ int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut){
   u8 aRoot[1 + CHUNK_MANIFEST_SIZE];
   int bMoved = 0;
   int rcMoved;
-  int hashState;
 
   if( cs->bPublishDeferred ){
     *pOut = cs->deferredRefsHash;
@@ -161,14 +117,7 @@ int csReadDiskRefsHash(ChunkStore *cs, ProllyHash *pOut){
     return 0;
   }
   /* Unsealed tail is unpublished; caller falls back to in-memory. */
-  if( aRoot[0]!=CS_WAL_TAG_ROOT ) return 0;
-  hashState = csManifestHashState(aRoot+1, physSize-(i64)sizeof(aRoot));
-  if( hashState==CS_MANIFEST_HASH_BAD ){
-    hashState = csManifestHashStateOffsetless(aRoot+1);
-  }
-  if( hashState!=CS_MANIFEST_HASH_OK
-   || csValidateWalRootManifest(
-        cs, aRoot+1, physSize-(i64)sizeof(aRoot))!=SQLITE_OK ){
+  if( !csWalRootRecordValid(cs, aRoot, physSize-(i64)sizeof(aRoot), 1, 1) ){
     return 0;
   }
   memcpy(pOut->data, aRoot + 1 + CS_MANIFEST_REFS_HASH_OFF, PROLLY_HASH_SIZE);
@@ -183,13 +132,7 @@ static int csReadDeferredBranch(
   int *pFound
 ){
   ChunkStore view;
-  u8 *data = 0;
-  int nData = 0;
-  int rc = chunkStoreGet(cs, &cs->deferredRefsHash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  memset(&view, 0, sizeof(view));
-  rc = csDeserializeRefsIntoTemp(&view, data, nData);
-  sqlite3_free(data);
+  int rc = csLoadRefsViewByHash(cs, &cs->deferredRefsHash, &view);
   if( rc==SQLITE_OK ){
     if( pTip && chunkStoreFindBranch(&view, zName, pTip)==SQLITE_OK ){
       *pFound = 1;
@@ -241,16 +184,10 @@ int chunkStoreMaskDeferredWorkingSets(
   int *pnMasked
 ){
   ChunkStore view;
-  u8 *data = 0;
-  int nData = 0;
   int i, rc;
   *pnMasked = 0;
   if( n<=0 || prollyHashIsEmpty(&cs->refs.committedRefsHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, &cs->refs.committedRefsHash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  memset(&view, 0, sizeof(view));
-  rc = csDeserializeRefsIntoTemp(&view, data, nData);
-  sqlite3_free(data);
+  rc = csLoadRefsViewByHash(cs, &cs->refs.committedRefsHash, &view);
   for(i=0; rc==SQLITE_OK && i<n; i++){
     ProllyHash committed;
     int j = findBranchIdx(cs, a[i].zBranch);
@@ -271,9 +208,7 @@ int chunkStoreMaskDeferredWorkingSets(
 ** already hold: publishing the refs does not land it again. */
 int chunkStoreWorkingSetsToLand(ChunkStore *cs, u8 **paLands){
   ChunkStore view;
-  u8 *data = 0;
   u8 *a;
-  int nData = 0;
   int i, rc;
   *paLands = 0;
   if( cs->refs.nBranches<=0 ) return SQLITE_OK;
@@ -282,11 +217,7 @@ int chunkStoreWorkingSetsToLand(ChunkStore *cs, u8 **paLands){
   memset(a, 1, cs->refs.nBranches);
   *paLands = a;
   if( prollyHashIsEmpty(&cs->refs.committedRefsHash) ) return SQLITE_OK;
-  rc = chunkStoreGet(cs, &cs->refs.committedRefsHash, &data, &nData);
-  if( rc!=SQLITE_OK ) return SQLITE_OK;
-  memset(&view, 0, sizeof(view));
-  rc = csDeserializeRefsIntoTemp(&view, data, nData);
-  sqlite3_free(data);
+  rc = csLoadRefsViewByHash(cs, &cs->refs.committedRefsHash, &view);
   for(i=0; rc==SQLITE_OK && i<cs->refs.nBranches; i++){
     const BranchRef *p = &cs->refs.aBranches[i];
     int j = i;
@@ -334,72 +265,62 @@ void chunkStoreFreeWorkingSetMask(CsWorkingSetMask *a, int n){
   sqlite3_free(a);
 }
 
-/* Read zName's disk tip without touching this handle. Skip the throwaway
-** open when the tail root already matches. Caller holds the store lock. */
-int chunkStoreReadDiskBranchTip(ChunkStore *cs, const char *zName,
-                                ProllyHash *pTip, int *pFound){
-  ChunkStore tmp;
-  int rc;
-
-  *pFound = 0;
-  if( cs->bPublishDeferred ){
-    return csReadDeferredBranch(cs, zName, pTip, 0, pFound);
-  }
-  if( cs->isMemory || cs->isBuffer || !cs->file.zFilename ){
-    if( chunkStoreFindBranch(cs, zName, pTip)==SQLITE_OK ) *pFound = 1;
-    return SQLITE_OK;
-  }
-
-  if( csDiskStateMatchesMemory(cs) ){
-    if( chunkStoreFindBranch(cs, zName, pTip)==SQLITE_OK ) *pFound = 1;
-    return SQLITE_OK;
-  }
-
-  rc = csOpenWithOptions(&tmp, cs->file.pVfs, cs->file.zFilename,
-                         SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
-                         cs->noReadLock);
-  if( rc!=SQLITE_OK ) return rc;
-  if( chunkStoreFindBranch(&tmp, zName, pTip)==SQLITE_OK ) *pFound = 1;
-  chunkStoreClose(&tmp);
-  return SQLITE_OK;
-}
-
-static int csOpenDiskBranchWorkingSet(ChunkStore *cs, const char *zName,
-                                      ProllyHash *pWorkingSet, int *pFound){
+static int csOpenDiskBranchField(
+  ChunkStore *cs,
+  const char *zName,
+  int bWorkingSet,
+  ProllyHash *pOut,
+  int *pFound
+){
   ChunkStore tmp;
   int rc = csOpenWithOptions(&tmp, cs->file.pVfs, cs->file.zFilename,
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB,
                              cs->noReadLock);
   if( rc!=SQLITE_OK ) return rc;
-  if( chunkStoreGetBranchWorkingSet(&tmp, zName, pWorkingSet)==SQLITE_OK ){
+  if( (bWorkingSet ? chunkStoreGetBranchWorkingSet(&tmp, zName, pOut)
+                   : chunkStoreFindBranch(&tmp, zName, pOut))==SQLITE_OK ){
     *pFound = 1;
   }
   chunkStoreClose(&tmp);
   return SQLITE_OK;
 }
 
+static int csReadDiskBranchField(
+  ChunkStore *cs,
+  const char *zName,
+  int bWorkingSet,
+  ProllyHash *pOut,
+  int *pFound
+){
+  *pFound = 0;
+  if( bWorkingSet ) memset(pOut, 0, sizeof(*pOut));
+  if( cs->bPublishDeferred ){
+    return csReadDeferredBranch(cs, zName, bWorkingSet ? 0 : pOut,
+                                bWorkingSet ? pOut : 0, pFound);
+  }
+  if( cs->isMemory || cs->isBuffer || !cs->file.zFilename
+   || csDiskStateMatchesMemory(cs) ){
+    if( (bWorkingSet ? chunkStoreGetBranchWorkingSet(cs, zName, pOut)
+                     : chunkStoreFindBranch(cs, zName, pOut))==SQLITE_OK ){
+      *pFound = 1;
+    }
+    return SQLITE_OK;
+  }
+  return csOpenDiskBranchField(cs, zName, bWorkingSet, pOut, pFound);
+}
+
+/* Read zName's disk tip without touching this handle. Skip the throwaway
+** open when the tail root already matches. Caller holds the store lock. */
+int chunkStoreReadDiskBranchTip(ChunkStore *cs, const char *zName,
+                                ProllyHash *pTip, int *pFound){
+  return csReadDiskBranchField(cs, zName, 0, pTip, pFound);
+}
+
 /* Same short-circuit as the tip read. An insert does not move the branch
 ** tip, so the tip check cannot see it. */
 int chunkStoreReadDiskBranchWorkingSet(ChunkStore *cs, const char *zName,
                                        ProllyHash *pWorkingSet, int *pFound){
-  *pFound = 0;
-  memset(pWorkingSet, 0, sizeof(*pWorkingSet));
-  if( cs->bPublishDeferred ){
-    return csReadDeferredBranch(cs, zName, 0, pWorkingSet, pFound);
-  }
-  if( cs->isMemory || cs->isBuffer || !cs->file.zFilename ){
-    if( chunkStoreGetBranchWorkingSet(cs, zName, pWorkingSet)==SQLITE_OK ){
-      *pFound = 1;
-    }
-    return SQLITE_OK;
-  }
-  if( csDiskStateMatchesMemory(cs) ){
-    if( chunkStoreGetBranchWorkingSet(cs, zName, pWorkingSet)==SQLITE_OK ){
-      *pFound = 1;
-    }
-    return SQLITE_OK;
-  }
-  return csOpenDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
+  return csReadDiskBranchField(cs, zName, 1, pWorkingSet, pFound);
 }
 
 int chunkStoreHasPeers(ChunkStore *cs){
@@ -411,9 +332,10 @@ static const char *csWsBranch(const CsWsBranch *p){
 }
 
 static int csSetWsBranch(CsWsBranch *p, const char *zBranch){
-  size_t n = strlen(zBranch);
+  size_t n;
   char *zLong = 0;
   if( !p->bOom && strcmp(csWsBranch(p), zBranch)==0 ) return 1;
+  n = strlen(zBranch);
   if( n>=sizeof(p->a) ){
     zLong = sqlite3_mprintf("%s", zBranch);
   }
@@ -499,6 +421,22 @@ void chunkStoreClearWorkingSetReplacing(ChunkStore *cs){
 
 void chunkStoreNoteSelfPublishedWorkingSet(ChunkStore *cs){
   CsWsSession *w;
+  if( !cs->wsMain.pNext && cs->refs.nBranches==1 ){
+    const char *zSelf;
+    w = &cs->wsMain;
+    if( !w->bWsSelfWritten ) return;
+    zSelf = csWsBranch(&w->wsSelfBranch);
+    if( prollyHashCompare(&cs->refs.aBranches[0].workingSetHash,
+                          &w->wsSelfWritten)==0
+     && strcmp(cs->refs.aBranches[0].zName, zSelf)==0 ){
+      if( !w->bWsSelfPublished || w->wsSelfPublishedBranch.bOom
+       || strcmp(csWsBranch(&w->wsSelfPublishedBranch), zSelf)!=0 ){
+        w->bWsSelfPublished = csSetWsBranch(&w->wsSelfPublishedBranch, zSelf);
+      }
+      memcpy(&w->wsSelfPublished, &w->wsSelfWritten, sizeof(ProllyHash));
+    }
+    return;
+  }
   for(w=&cs->wsMain; w; w=w->pNext){
     int i;
     if( !w->bWsSelfWritten ) continue;
@@ -558,8 +496,6 @@ int chunkStoreReadPublishedBranchWorkingSet(
 ){
   ChunkStore view;
   ProllyHash refsHash;
-  u8 *data = 0;
-  int nData = 0;
   int bHas = 0;
   int rc;
 
@@ -569,7 +505,7 @@ int chunkStoreReadPublishedBranchWorkingSet(
     return chunkStoreReadDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
   }
   if( !csReadDiskRefsHash(cs, &refsHash) ){
-    return csOpenDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
+    return csOpenDiskBranchField(cs, zName, 1, pWorkingSet, pFound);
   }
   /* A peer's refs blob enters this handle's index when the handle reloads,
   ** which a lock taken under a pinned snapshot or inside another hold does
@@ -577,13 +513,9 @@ int chunkStoreReadPublishedBranchWorkingSet(
   rc = chunkStoreHas(cs, &refsHash, &bHas);
   if( rc!=SQLITE_OK ) return rc;
   if( !bHas ){
-    return csOpenDiskBranchWorkingSet(cs, zName, pWorkingSet, pFound);
+    return csOpenDiskBranchField(cs, zName, 1, pWorkingSet, pFound);
   }
-  rc = chunkStoreGet(cs, &refsHash, &data, &nData);
-  if( rc!=SQLITE_OK ) return rc;
-  memset(&view, 0, sizeof(view));
-  rc = csDeserializeRefsIntoTemp(&view, data, nData);
-  sqlite3_free(data);
+  rc = csLoadRefsViewByHash(cs, &refsHash, &view);
   if( rc==SQLITE_OK
    && chunkStoreGetBranchWorkingSet(&view, zName, pWorkingSet)==SQLITE_OK ){
     *pFound = 1;
@@ -658,10 +590,38 @@ void chunkStoreSetWorkingSetBasis(
 }
 
 int chunkStoreSetBranchWorkingSet(ChunkStore *cs, const char *zBranch, const ProllyHash *pHash){
-  CsWsSession *pActive = csWsFor(cs, zBranch);
+  CsWsSession *pActive;
   CsWsSession *w;
-  int i = findBranchIdx(cs, zBranch);
+  int i;
   int bChanged;
+  if( !cs->wsMain.pNext && (!cs->pWs || cs->pWs==&cs->wsMain)
+   && cs->refs.nBranches==1 ){
+    BranchRef *pBr = &cs->refs.aBranches[0];
+    w = &cs->wsMain;
+    if( !zBranch || strcmp(pBr->zName, zBranch)!=0 ) return SQLITE_NOTFOUND;
+    bChanged = prollyHashCompare(&pBr->workingSetHash, pHash)!=0;
+    if( w->bWsBasis && strcmp(csWsBranch(&w->wsBasisBranch), zBranch)==0 ){
+      if( bChanged && !w->bWsReplacing ){
+        w->bWsReplacing = 1;
+        w->wsReplaced = pBr->workingSetHash;
+        w->wsReplacedBasis = w->wsBasis;
+      }
+      memcpy(&pBr->workingSetHash, pHash, sizeof(ProllyHash));
+      memcpy(&w->wsBasis, pHash, sizeof(ProllyHash));
+    }else{
+      memcpy(&pBr->workingSetHash, pHash, sizeof(ProllyHash));
+      if( !w->bWsBasis ) csSetWsBasis(w, zBranch, pHash);
+    }
+    if( !bChanged ) return SQLITE_OK;
+    if( !w->bWsSelfWritten || w->wsSelfBranch.bOom
+     || strcmp(csWsBranch(&w->wsSelfBranch), zBranch)!=0 ){
+      w->bWsSelfWritten = csSetWsBranch(&w->wsSelfBranch, zBranch);
+    }
+    memcpy(&w->wsSelfWritten, pHash, sizeof(ProllyHash));
+    return SQLITE_OK;
+  }
+  pActive = csWsFor(cs, zBranch);
+  i = findBranchIdx(cs, zBranch);
   if( i<0 ) return SQLITE_NOTFOUND;
   bChanged = prollyHashCompare(&cs->refs.aBranches[i].workingSetHash, pHash)!=0;
   for(w=&cs->wsMain; bChanged && w; w=w->pNext){
@@ -716,11 +676,6 @@ void chunkStoreReadoptWorkingSetBasis(ChunkStore *cs){
     memcpy(&w->wsBasis, &cs->refs.aBranches[i].workingSetHash,
            sizeof(ProllyHash));
   }
-}
-
-void chunkStoreGetWorkingSetBasis(ChunkStore *cs, const char *zBranch,
-                                  ProllyHash *pHash){
-  chunkStorePeekWorkingSetBasis(cs, zBranch, pHash);
 }
 
 void chunkStorePeekWorkingSetBasis(ChunkStore *cs, const char *zBranch,
@@ -793,10 +748,7 @@ int chunkStoreAddTagFull(
   t->zEmail   = sqlite3_mprintf("%s", zEmail   ? zEmail   : "");
   t->zMessage = sqlite3_mprintf("%s", zMessage ? zMessage : "");
   if( !t->zTagger || !t->zEmail || !t->zMessage ){
-    sqlite3_free(t->zName);
-    sqlite3_free(t->zTagger);
-    sqlite3_free(t->zEmail);
-    sqlite3_free(t->zMessage);
+    csFreeTagEntry(t);
     memset(t, 0, sizeof(struct TagRef));
     return SQLITE_NOMEM;
   }
@@ -808,10 +760,7 @@ int chunkStoreAddTagFull(
 int chunkStoreDeleteTag(ChunkStore *cs, const char *zName){
   int i = findTagIdx(cs, zName);
   if( i<0 ) return SQLITE_NOTFOUND;
-  sqlite3_free(cs->refs.aTags[i].zName);
-  sqlite3_free(cs->refs.aTags[i].zTagger);
-  sqlite3_free(cs->refs.aTags[i].zEmail);
-  sqlite3_free(cs->refs.aTags[i].zMessage);
+  csFreeTagEntry(&cs->refs.aTags[i]);
   cs->refs.aTags[i] = cs->refs.aTags[cs->refs.nTags-1];
   cs->refs.nTags--;
   return SQLITE_OK;
@@ -843,15 +792,13 @@ int chunkStoreDeleteRemote(ChunkStore *cs, const char *zName){
   int i = findRemoteIdx(cs, zName);
   int j;
   if( i<0 ) return SQLITE_NOTFOUND;
-  sqlite3_free(cs->refs.aRemotes[i].zName);
-  sqlite3_free(cs->refs.aRemotes[i].zUrl);
+  csFreeRemoteEntry(&cs->refs.aRemotes[i]);
   cs->refs.aRemotes[i] = cs->refs.aRemotes[cs->refs.nRemotes-1];
   cs->refs.nRemotes--;
 
   for(j=cs->refs.nTracking-1; j>=0; j--){
     if( strcmp(cs->refs.aTracking[j].zRemote, zName)==0 ){
-      sqlite3_free(cs->refs.aTracking[j].zRemote);
-      sqlite3_free(cs->refs.aTracking[j].zBranch);
+      csFreeTrackingEntry(&cs->refs.aTracking[j]);
       cs->refs.aTracking[j] = cs->refs.aTracking[cs->refs.nTracking-1];
       cs->refs.nTracking--;
     }
@@ -873,8 +820,7 @@ int chunkStoreDeleteTracking(ChunkStore *cs, const char *zRemote,
                               const char *zBranch){
   int i = findTrackingIdx(cs, zRemote, zBranch);
   if( i<0 ) return SQLITE_NOTFOUND;
-  sqlite3_free(cs->refs.aTracking[i].zRemote);
-  sqlite3_free(cs->refs.aTracking[i].zBranch);
+  csFreeTrackingEntry(&cs->refs.aTracking[i]);
   cs->refs.aTracking[i] = cs->refs.aTracking[--cs->refs.nTracking];
   return SQLITE_OK;
 }
@@ -912,11 +858,28 @@ static int refsExplicitNamePad(const ChunkStore *cs, const char *zName){
   return strcmp(zName, zDef)==0;
 }
 
+static int refsAddSize(int *pSz, int inc){
+  if( *pSz > INT_MAX - inc ) return SQLITE_TOOBIG;
+  *pSz += inc;
+  return SQLITE_OK;
+}
+
+static u8 *refsWriteLenStr(u8 *p, const char *z, int nPad){
+  int n = z ? (int)strlen(z) : 0;
+  CS_WRITE_U32(p, n + nPad); p += 4;
+  if( n ){
+    memcpy(p, z, n);
+    p += n;
+  }
+  if( nPad ) *p++ = 0;
+  return p;
+}
+
 static int csSerializeRefsBlob(ChunkStore *cs, u8 **ppOut, int *pnOut){
   const char *def = cs->refs.zDefaultBranch ? cs->refs.zDefaultBranch : "main";
   int defLen = (int)strlen(def);
   int defPad = cs->refs.bDefaultExplicit ? 1 : 0;
-  int sz = 1 + 4 + defLen + defPad + 4 + 4 + 4 + 4;
+  int sz = 1 + 4 + defLen + defPad + 4*5;
   int i;
   u8 *buf, *bufCur;
 
@@ -927,115 +890,71 @@ static int csSerializeRefsBlob(ChunkStore *cs, u8 **ppOut, int *pnOut){
     int inc = 4 + (int)strlen(cs->refs.aBranches[i].zName)
             + refsExplicitNamePad(cs, cs->refs.aBranches[i].zName)
             + PROLLY_HASH_SIZE*2;
-    if( sz > INT_MAX - inc ){
-      return SQLITE_TOOBIG;
-    }
-    sz += inc;
+    if( refsAddSize(&sz, inc) ) return SQLITE_TOOBIG;
   }
   for(i=0; i<cs->refs.nTags; i++){
-    int taggerLen  = cs->refs.aTags[i].zTagger  ? (int)strlen(cs->refs.aTags[i].zTagger)  : 0;
-    int emailLen   = cs->refs.aTags[i].zEmail   ? (int)strlen(cs->refs.aTags[i].zEmail)   : 0;
-    int messageLen = cs->refs.aTags[i].zMessage ? (int)strlen(cs->refs.aTags[i].zMessage) : 0;
-    int inc = 4 + (int)strlen(cs->refs.aTags[i].zName) + PROLLY_HASH_SIZE
-            + 4 + taggerLen
-            + 4 + emailLen
+    const TagRef *t = &cs->refs.aTags[i];
+    int inc = 4 + (int)strlen(t->zName) + PROLLY_HASH_SIZE
+            + 4 + (t->zTagger  ? (int)strlen(t->zTagger)  : 0)
+            + 4 + (t->zEmail   ? (int)strlen(t->zEmail)   : 0)
             + 8
-            + 4 + messageLen;
-    if( sz > INT_MAX - inc ){
-      return SQLITE_TOOBIG;
-    }
-    sz += inc;
+            + 4 + (t->zMessage ? (int)strlen(t->zMessage) : 0);
+    if( refsAddSize(&sz, inc) ) return SQLITE_TOOBIG;
   }
   for(i=0; i<cs->refs.nRemotes; i++){
-    int inc = 4 + (int)strlen(cs->refs.aRemotes[i].zName) + 4 + (int)strlen(cs->refs.aRemotes[i].zUrl);
-    if( sz > INT_MAX - inc ){
-      return SQLITE_TOOBIG;
-    }
-    sz += inc;
+    int inc = 4 + (int)strlen(cs->refs.aRemotes[i].zName)
+            + 4 + (int)strlen(cs->refs.aRemotes[i].zUrl);
+    if( refsAddSize(&sz, inc) ) return SQLITE_TOOBIG;
   }
   for(i=0; i<cs->refs.nTracking; i++){
-    int inc = 4 + (int)strlen(cs->refs.aTracking[i].zRemote) + 4 + (int)strlen(cs->refs.aTracking[i].zBranch) + PROLLY_HASH_SIZE;
-    if( sz > INT_MAX - inc ){
-      return SQLITE_TOOBIG;
-    }
-    sz += inc;
+    int inc = 4 + (int)strlen(cs->refs.aTracking[i].zRemote)
+            + 4 + (int)strlen(cs->refs.aTracking[i].zBranch)
+            + PROLLY_HASH_SIZE;
+    if( refsAddSize(&sz, inc) ) return SQLITE_TOOBIG;
   }
-  sz += 4;
   for(i=0; i<cs->refs.nSequences; i++){
     int nameLen = cs->refs.aSequences[i].zTableName
                 ? (int)strlen(cs->refs.aSequences[i].zTableName) : 0;
-    int inc = 4 + nameLen + 8;
-    if( sz > INT_MAX - inc ){
-      return SQLITE_TOOBIG;
-    }
-    sz += inc;
+    if( refsAddSize(&sz, 4 + nameLen + 8) ) return SQLITE_TOOBIG;
   }
   buf = sqlite3_malloc(sz);
   if( !buf ) return SQLITE_NOMEM;
   bufCur = buf;
   *bufCur++ = 7;
-  CS_WRITE_U32(bufCur,defLen+defPad); bufCur+=4;
-  memcpy(bufCur, def, defLen); bufCur+=defLen;
-  if( defPad ) *bufCur++ = 0;
-  CS_WRITE_U32(bufCur,cs->refs.nBranches); bufCur+=4;
+  bufCur = refsWriteLenStr(bufCur, def, defPad);
+  CS_WRITE_U32(bufCur, cs->refs.nBranches); bufCur += 4;
   for(i=0; i<cs->refs.nBranches; i++){
-    int nameLen = (int)strlen(cs->refs.aBranches[i].zName);
-    int namePad = refsExplicitNamePad(cs, cs->refs.aBranches[i].zName);
-    CS_WRITE_U32(bufCur,nameLen+namePad); bufCur+=4;
-    memcpy(bufCur, cs->refs.aBranches[i].zName, nameLen); bufCur+=nameLen;
-    if( namePad ) *bufCur++ = 0;
-    memcpy(bufCur, cs->refs.aBranches[i].commitHash.data, PROLLY_HASH_SIZE); bufCur+=PROLLY_HASH_SIZE;
-    memcpy(bufCur, cs->refs.aBranches[i].workingSetHash.data, PROLLY_HASH_SIZE); bufCur+=PROLLY_HASH_SIZE;
+    const BranchRef *b = &cs->refs.aBranches[i];
+    bufCur = refsWriteLenStr(bufCur, b->zName, refsExplicitNamePad(cs, b->zName));
+    memcpy(bufCur, b->commitHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
+    memcpy(bufCur, b->workingSetHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
   }
-  CS_WRITE_U32(bufCur,cs->refs.nTags); bufCur+=4;
+  CS_WRITE_U32(bufCur, cs->refs.nTags); bufCur += 4;
   for(i=0; i<cs->refs.nTags; i++){
-    int nameLen    = (int)strlen(cs->refs.aTags[i].zName);
-    int taggerLen  = cs->refs.aTags[i].zTagger  ? (int)strlen(cs->refs.aTags[i].zTagger)  : 0;
-    int emailLen   = cs->refs.aTags[i].zEmail   ? (int)strlen(cs->refs.aTags[i].zEmail)   : 0;
-    int messageLen = cs->refs.aTags[i].zMessage ? (int)strlen(cs->refs.aTags[i].zMessage) : 0;
-    CS_WRITE_U32(bufCur,nameLen); bufCur+=4;
-    memcpy(bufCur, cs->refs.aTags[i].zName, nameLen); bufCur+=nameLen;
-    memcpy(bufCur, cs->refs.aTags[i].commitHash.data, PROLLY_HASH_SIZE); bufCur+=PROLLY_HASH_SIZE;
-    CS_WRITE_U32(bufCur,taggerLen); bufCur+=4;
-    if( taggerLen ) memcpy(bufCur, cs->refs.aTags[i].zTagger, taggerLen);
-    bufCur+=taggerLen;
-    CS_WRITE_U32(bufCur,emailLen); bufCur+=4;
-    if( emailLen ) memcpy(bufCur, cs->refs.aTags[i].zEmail, emailLen);
-    bufCur+=emailLen;
-    CS_WRITE_I64(bufCur,cs->refs.aTags[i].timestamp); bufCur+=8;
-    CS_WRITE_U32(bufCur,messageLen); bufCur+=4;
-    if( messageLen ) memcpy(bufCur, cs->refs.aTags[i].zMessage, messageLen);
-    bufCur+=messageLen;
+    const TagRef *t = &cs->refs.aTags[i];
+    bufCur = refsWriteLenStr(bufCur, t->zName, 0);
+    memcpy(bufCur, t->commitHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
+    bufCur = refsWriteLenStr(bufCur, t->zTagger, 0);
+    bufCur = refsWriteLenStr(bufCur, t->zEmail, 0);
+    CS_WRITE_I64(bufCur, t->timestamp); bufCur += 8;
+    bufCur = refsWriteLenStr(bufCur, t->zMessage, 0);
   }
-  CS_WRITE_U32(bufCur,cs->refs.nRemotes); bufCur+=4;
+  CS_WRITE_U32(bufCur, cs->refs.nRemotes); bufCur += 4;
   for(i=0; i<cs->refs.nRemotes; i++){
-    int nameLen = (int)strlen(cs->refs.aRemotes[i].zName);
-    int urlLen = (int)strlen(cs->refs.aRemotes[i].zUrl);
-    CS_WRITE_U32(bufCur,nameLen); bufCur+=4;
-    memcpy(bufCur, cs->refs.aRemotes[i].zName, nameLen); bufCur+=nameLen;
-    CS_WRITE_U32(bufCur,urlLen); bufCur+=4;
-    memcpy(bufCur, cs->refs.aRemotes[i].zUrl, urlLen); bufCur+=urlLen;
+    bufCur = refsWriteLenStr(bufCur, cs->refs.aRemotes[i].zName, 0);
+    bufCur = refsWriteLenStr(bufCur, cs->refs.aRemotes[i].zUrl, 0);
   }
-  CS_WRITE_U32(bufCur,cs->refs.nTracking); bufCur+=4;
+  CS_WRITE_U32(bufCur, cs->refs.nTracking); bufCur += 4;
   for(i=0; i<cs->refs.nTracking; i++){
-    int remoteLen = (int)strlen(cs->refs.aTracking[i].zRemote);
-    int branchLen = (int)strlen(cs->refs.aTracking[i].zBranch);
-    CS_WRITE_U32(bufCur,remoteLen); bufCur+=4;
-    memcpy(bufCur, cs->refs.aTracking[i].zRemote, remoteLen); bufCur+=remoteLen;
-    CS_WRITE_U32(bufCur,branchLen); bufCur+=4;
-    memcpy(bufCur, cs->refs.aTracking[i].zBranch, branchLen); bufCur+=branchLen;
-    memcpy(bufCur, cs->refs.aTracking[i].commitHash.data, PROLLY_HASH_SIZE); bufCur+=PROLLY_HASH_SIZE;
+    const TrackingBranch *tk = &cs->refs.aTracking[i];
+    bufCur = refsWriteLenStr(bufCur, tk->zRemote, 0);
+    bufCur = refsWriteLenStr(bufCur, tk->zBranch, 0);
+    memcpy(bufCur, tk->commitHash.data, PROLLY_HASH_SIZE); bufCur += PROLLY_HASH_SIZE;
   }
-  CS_WRITE_U32(bufCur,cs->refs.nSequences); bufCur+=4;
+  CS_WRITE_U32(bufCur, cs->refs.nSequences); bufCur += 4;
   for(i=0; i<cs->refs.nSequences; i++){
-    int nameLen = cs->refs.aSequences[i].zTableName
-                ? (int)strlen(cs->refs.aSequences[i].zTableName) : 0;
-    CS_WRITE_U32(bufCur,nameLen); bufCur+=4;
-    if( nameLen ){
-      memcpy(bufCur, cs->refs.aSequences[i].zTableName, nameLen);
-      bufCur+=nameLen;
-    }
-    CS_WRITE_I64(bufCur, cs->refs.aSequences[i].iSeq); bufCur+=8;
+    bufCur = refsWriteLenStr(bufCur, cs->refs.aSequences[i].zTableName, 0);
+    CS_WRITE_I64(bufCur, cs->refs.aSequences[i].iSeq); bufCur += 8;
   }
   assert( bufCur==buf+sz );
   *ppOut = buf;
@@ -1053,30 +972,55 @@ int chunkStoreSerializeRefs(ChunkStore *cs){
    && cs->refs.nTags==0
    && cs->refs.nRemotes==0
    && cs->refs.nTracking==0
-   && cs->refs.nSequences==0
+   && cs->refs.nSequences>=0 && cs->refs.nSequences<=4
    && !cs->refs.bDefaultExplicit
    && (!cs->refs.zDefaultBranch || strcmp(cs->refs.zDefaultBranch, "main")==0)
    && strcmp(cs->refs.aBranches[0].zName, "main")==0 ){
-    u8 aBuf[77];
-    u8 *p = aBuf;
-    *p++ = 7;
-    CS_WRITE_U32(p,4); p+=4;
-    memcpy(p, "main", 4); p+=4;
-    CS_WRITE_U32(p,1); p+=4;
-    CS_WRITE_U32(p,4); p+=4;
-    memcpy(p, "main", 4); p+=4;
-    memcpy(p, cs->refs.aBranches[0].commitHash.data, PROLLY_HASH_SIZE);
-    p += PROLLY_HASH_SIZE;
-    memcpy(p, cs->refs.aBranches[0].workingSetHash.data, PROLLY_HASH_SIZE);
-    p += PROLLY_HASH_SIZE;
-    CS_WRITE_U32(p,0); p+=4;
-    CS_WRITE_U32(p,0); p+=4;
-    CS_WRITE_U32(p,0); p+=4;
-    CS_WRITE_U32(p,0); p+=4;
-    assert( p==aBuf+sizeof(aBuf) );
-    rc = chunkStorePut(cs, aBuf, (int)sizeof(aBuf), &refsHash);
-    if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
-    return rc;
+    u8 aBuf[256];
+    int aNameLen[4];
+    int nSeq = cs->refs.nSequences;
+    int nTotal = 77;
+    int i;
+    for(i=0; i<nSeq; i++){
+      const char *zTbl = cs->refs.aSequences[i].zTableName;
+      size_t nLen = zTbl ? strlen(zTbl) : 0;
+      if( nLen>sizeof(aBuf) || nTotal + 12 + (int)nLen>(int)sizeof(aBuf) ){
+        nTotal = (int)sizeof(aBuf) + 1;
+        break;
+      }
+      aNameLen[i] = (int)nLen;
+      nTotal += 12 + (int)nLen;
+    }
+    if( nTotal<=(int)sizeof(aBuf) ){
+      u8 *p = aBuf;
+      *p++ = 7;
+      CS_WRITE_U32(p,4); p+=4;
+      memcpy(p, "main", 4); p+=4;
+      CS_WRITE_U32(p,1); p+=4;
+      CS_WRITE_U32(p,4); p+=4;
+      memcpy(p, "main", 4); p+=4;
+      memcpy(p, cs->refs.aBranches[0].commitHash.data, PROLLY_HASH_SIZE);
+      p += PROLLY_HASH_SIZE;
+      memcpy(p, cs->refs.aBranches[0].workingSetHash.data, PROLLY_HASH_SIZE);
+      p += PROLLY_HASH_SIZE;
+      CS_WRITE_U32(p,0); p+=4;
+      CS_WRITE_U32(p,0); p+=4;
+      CS_WRITE_U32(p,0); p+=4;
+      CS_WRITE_U32(p,(u32)nSeq); p+=4;
+      for(i=0; i<nSeq; i++){
+        int nLen = aNameLen[i];
+        CS_WRITE_U32(p,(u32)nLen); p+=4;
+        if( nLen ){
+          memcpy(p, cs->refs.aSequences[i].zTableName, (size_t)nLen);
+          p += nLen;
+        }
+        CS_WRITE_I64(p, cs->refs.aSequences[i].iSeq); p+=8;
+      }
+      assert( p==aBuf+nTotal );
+      rc = chunkStorePut(cs, aBuf, nTotal, &refsHash);
+      if( rc==SQLITE_OK ) memcpy(&cs->refs.refsHash, &refsHash, sizeof(ProllyHash));
+      return rc;
+    }
   }
 
   rc = csSerializeRefsBlob(cs, &buf, &sz);
@@ -1135,12 +1079,7 @@ int chunkStoreSnapshotRefs(ChunkStore *cs, ChunkStoreRefsSnapshot *pSnapshot){
   rc = csReplaceRefsStateFromBlob(cs, pRefs, nRefs, 0);
   sqlite3_free(pRefs);
   if( rc!=SQLITE_OK ){
-    csRestoreSavedRefsState(cs, &pSnapshot->state);
-    REFS_OWNED_CLEAR(pSnapshot->state);
-    cs->refs.refsHash = pSnapshot->refsHash;
-    cs->refs.committedRefsHash = pSnapshot->committedRefsHash;
-    cs->bRefsStale = 0;
-    memset(pSnapshot, 0, sizeof(*pSnapshot));
+    chunkStoreRestoreRefsSnapshot(cs, pSnapshot);
     return rc;
   }
   cs->refs.refsHash = pSnapshot->refsHash;

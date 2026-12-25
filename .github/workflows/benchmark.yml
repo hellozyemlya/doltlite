@@ -110,6 +110,27 @@ jobs:
             -- bash test/vc_perf_ceiling.sh "$GITHUB_WORKSPACE/build/doltlite"
         cat "$results/vc.md"
 
+    - name: Measure SQLite speedtest1 against PR base
+      if: ${{ !cancelled() }}
+      run: |
+        results="$RUNNER_TEMP/benchmark-results"
+        python3 test/speedtest1_compare_test.py
+        python3 test/benchmark_retry.py \
+          --suite speedtest1 \
+          --results-dir "$results" \
+          --max-attempts 3 \
+          --individual-ratio 1.25 \
+          --aggregate-ratio 1.15 \
+          --min-delta-us 10000 \
+          --individual-min-delta-us 10000 \
+          -- python3 test/speedtest1_compare.py \
+            --baseline "$GITHUB_WORKSPACE/benchmark-baseline/speedtest1_doltlite" \
+            --candidate "$GITHUB_WORKSPACE/build/speedtest1_doltlite" \
+            --runs 3 \
+            --baseline-label Base \
+            --candidate-label Cand
+        cat "$results/speedtest1.md"
+
     - name: Measure 100 MB file remotes against PR base
       if: ${{ !cancelled() }}
       run: |
@@ -194,6 +215,7 @@ jobs:
           --individual-min-delta-us 10000 \
           --fail-confirmed \
           -- python3 test/performance_hotspots.py \
+            --suite hotspots \
             --baseline "$GITHUB_WORKSPACE/benchmark-baseline/doltlite" \
             --candidate "$GITHUB_WORKSPACE/build/doltlite" \
             --stock "$GITHUB_WORKSPACE/build-hotspots-stock/sqlite3"
@@ -272,6 +294,103 @@ jobs:
         echo 'Deterministic engine counters regressed; the hotspot report lists them.' >&2
         exit 1
 
+  regressions:
+    name: performance-regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download paired optimized build
+      uses: actions/download-artifact@v4
+      with:
+        name: benchmark-build
+
+    - name: Extract paired optimized build
+      run: tar -xzf benchmark-build.tar.gz
+
+    - name: Build verified stock SQLite reference
+      run: bash test/build_stock_reference.sh --shell-only build-hotspots-stock build/doltlite
+
+    - name: Measure and gate performance regressions
+      id: regressions
+      run: |
+        python3 test/benchmark_retry.py \
+          --suite regressions \
+          --results-dir "$RUNNER_TEMP/regression-results" \
+          --max-attempts 3 \
+          --individual-ratio 1.25 \
+          --aggregate-ratio 1.15 \
+          --min-delta-us 10000 \
+          --individual-min-delta-us 10000 \
+          --fail-confirmed \
+          -- python3 test/performance_hotspots.py \
+            --suite regressions \
+            --baseline "$GITHUB_WORKSPACE/benchmark-baseline/doltlite" \
+            --candidate "$GITHUB_WORKSPACE/build/doltlite" \
+            --stock "$GITHUB_WORKSPACE/build-hotspots-stock/sqlite3"
+
+    - name: Publish regression measurements
+      if: always()
+      run: |
+        results="$RUNNER_TEMP/regression-results"
+        mkdir -p "$results"
+        {
+          echo '<!-- benchmark:regressions -->'
+          echo '**Gate:** ${{ steps.regressions.outcome }} · [CI run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})'
+          echo ''
+          if [ -s "$results/regressions.md" ]; then
+            cat "$results/regressions.md"
+          else
+            echo '## Performance regressions'
+            echo ''
+            echo 'No complete regression measurements were produced. See the CI run for details.'
+          fi
+        } > "$results/summary.md"
+        cat "$results/summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment PR with performance regressions
+      if: always()
+      continue-on-error: true
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const path = `${process.env.RUNNER_TEMP}/regression-results/summary.md`;
+          if (!fs.existsSync(path) || !context.issue.number) {
+            console.log('No report or PR context — skipping comment');
+            return;
+          }
+          const body = fs.readFileSync(path, 'utf8');
+          const marker = '<!-- benchmark:regressions -->';
+          const target = {
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+          };
+          const comments = await github.paginate(
+            github.rest.issues.listComments,
+            { ...target, issue_number: context.issue.number, per_page: 100 }
+          );
+          const existing = comments.find(comment => comment.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              ...target, comment_id: existing.id, body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              ...target, issue_number: context.issue.number, body,
+            });
+          }
+
+    - name: Upload regression measurements
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: performance-regressions
+        path: ${{ runner.temp }}/regression-results
+        retention-days: 14
+
   relative-report:
     name: relative-performance-gate
     # Still publish diagnostics when a producer fails, but do not turn a
@@ -281,6 +400,7 @@ jobs:
       - sysbench-relative
       - vc-relative
       - hotspots
+      - regressions
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -306,13 +426,14 @@ jobs:
         node .github/scripts/download-benchmark-results-test.js
         python3 test/benchmark_compare_test.py
         python3 test/benchmark_retry_test.py
+        python3 test/speedtest1_compare_test.py
         python3 test/release_performance_summary_test.py
 
     - name: Generate relative performance report
       id: report
       run: |
         report="$RUNNER_TEMP/benchmark-relative.md"
-        required="int textpk blobpk compositepk vc"
+        required="int textpk blobpk compositepk vc speedtest1"
         missing=""
         for suite in $required; do
           if [ ! -s "benchmark-results/$suite.tsv" ] ||
@@ -344,12 +465,14 @@ jobs:
             --input "blobpk=benchmark-results/blobpk.tsv" \
             --input "compositepk=benchmark-results/compositepk.tsv" \
             --input "vc=benchmark-results/vc.tsv" \
+            --input "speedtest1=benchmark-results/speedtest1.tsv" \
             --remote-results benchmark-results/remote/results.json --remote-gates \
             --attempt-history "int=benchmark-results/int-attempts.tsv" \
             --attempt-history "textpk=benchmark-results/textpk-attempts.tsv" \
             --attempt-history "blobpk=benchmark-results/blobpk-attempts.tsv" \
             --attempt-history "compositepk=benchmark-results/compositepk-attempts.tsv" \
             --attempt-history "vc=benchmark-results/vc-attempts.tsv" \
+            --attempt-history "speedtest1=benchmark-results/speedtest1-attempts.tsv" \
             --baseline-ref "$baseline" \
             --candidate-ref "$candidate" \
             --expected-baseline-ref "$expected_baseline" \
@@ -376,6 +499,10 @@ jobs:
         fi
         if [ "${{ needs.hotspots.result }}" != success ]; then
           printf '\n**FAILED:** performance hotspots; see the separate performance-hotspots job report.\n' >> "$report"
+          report_rc=1
+        fi
+        if [ "${{ needs.regressions.result }}" != success ]; then
+          printf '\n**FAILED:** performance regressions; see the separate performance-regressions job report.\n' >> "$report"
           report_rc=1
         fi
         cat "$report"

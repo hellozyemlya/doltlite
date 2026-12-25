@@ -62,6 +62,9 @@ struct TableEntry {
   ** numeric keys, and whether pending edits were part of that answer. The
   ** memos above can be dropped while such a plan is still cached. */
   u8 orderedPlanMask;
+  u8 bHasMaxInsertedRowid;
+  i64 iMaxInsertedRowid;
+  u32 flushEpoch;
   char *zName;
   struct ProllyMutMap *pPending;
 };

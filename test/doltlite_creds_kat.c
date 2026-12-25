@@ -8,6 +8,8 @@
 #ifdef _WIN32
 #include <direct.h>
 #else
+#include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -909,6 +911,283 @@ int main(int argc, char **argv) {
       free(subDir);
       free(notePath);
       free(bigPath);
+    }
+  }
+
+  /* #6161: doltliteCredsConfigSet symlink safety, no temp leak, OOM safety */
+  {
+    const char *dir = (argc > 1) ? argv[1] : NULL;
+    char *kid = doltliteCredsKid(c);
+    if (dir && kid) {
+      size_t baseLen = strlen(dir);
+      char *cfgDir = (char *)malloc(baseLen + 32);
+      char *cfgPath = (char *)malloc(baseLen + 48);
+      char *lockPath = (char *)malloc(baseLen + 48);
+      if (cfgDir && cfgPath && lockPath) {
+        int step, succeeded = 0, leaked = 0, leftoverTmp = 0;
+        snprintf(cfgDir, baseLen + 32, "%s/cfg_safety", dir);
+        snprintf(cfgPath, baseLen + 48, "%s/config", cfgDir);
+        snprintf(lockPath, baseLen + 48, "%s/config.lock", cfgDir);
+#ifdef _WIN32
+        _mkdir(cfgDir);
+#else
+        mkdir(cfgDir, 0700);
+#endif
+
+        /* OOM sweep on doltliteCredsConfigSet: zero leaks, zero temp files. */
+        for (step = 0; step < 64; step++) {
+          int liveBefore = sqlite3_alloc_stub_live;
+          int rc;
+          sqlite3_alloc_stub_fail_after = step;
+          rc = doltliteCredsConfigSet(cfgDir, "user.creds", kid, 0);
+          sqlite3_alloc_stub_fail_after = -1;
+          if (sqlite3_alloc_stub_live != liveBefore) leaked = 1;
+          if (rc == 0) {
+            succeeded = 1;
+            break;
+          }
+        }
+#ifndef _WIN32
+        {
+          DIR *d = opendir(cfgDir);
+          if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL) {
+              if (strncmp(e->d_name, "config.", 7) == 0 &&
+                  strcmp(e->d_name, "config.lock") != 0) {
+                leftoverTmp = 1;
+              }
+            }
+            closedir(d);
+          }
+        }
+#endif
+        check_bool("config set OOM sweep reaches success", succeeded);
+        check_bool("config set OOM sweep has zero memory leaks", !leaked);
+        check_bool("config set OOM sweep leaves no temp files", !leftoverTmp);
+
+#ifndef _WIN32
+        {
+          char *tmpLink = (char *)malloc(baseLen + 48);
+          char *target1 = (char *)malloc(baseLen + 48);
+          char *target2 = (char *)malloc(baseLen + 48);
+          char *dangling = (char *)malloc(baseLen + 48);
+          if (tmpLink && target1 && target2 && dangling) {
+            struct stat st;
+            FILE *tf;
+            char rbuf[64];
+            size_t rn;
+
+            snprintf(tmpLink, baseLen + 48, "%s/config.tmp", cfgDir);
+            snprintf(target1, baseLen + 48, "%s/symlink_target1", dir);
+            snprintf(target2, baseLen + 48, "%s/symlink_target2", dir);
+            snprintf(dangling, baseLen + 48, "%s/symlink_dangling", dir);
+
+            /* Pre-placed symlink at config.tmp must not be followed or chmod'd. */
+            check_bool("create target1 for config.tmp symlink test",
+                       writeBytes(target1, "sentinel\n", 9) &&
+                       chmod(target1, 0644) == 0);
+            remove(tmpLink);
+            check_bool("create config.tmp symlink",
+                       symlink(target1, tmpLink) == 0);
+            check_bool("config set succeeds with pre-placed config.tmp symlink",
+                       doltliteCredsConfigSet(cfgDir, "user.creds", "anonymous", 0) == 0);
+            rbuf[0] = '\0';
+            rn = 0;
+            tf = fopen(target1, "rb");
+            if (tf) {
+              rn = fread(rbuf, 1, sizeof(rbuf) - 1, tf);
+              rbuf[rn] = '\0';
+              fclose(tf);
+            }
+            check_bool("config.tmp symlink target contents preserved",
+                       rn == 9 && strcmp(rbuf, "sentinel\n") == 0);
+            check_bool("config.tmp symlink target mode preserved (0644)",
+                       stat(target1, &st) == 0 && (st.st_mode & 0777) == 0644);
+            check_bool("config.tmp symlink itself left untouched",
+                       lstat(tmpLink, &st) == 0 && S_ISLNK(st.st_mode));
+            remove(tmpLink);
+
+            /* Pre-placed symlink at config.lock must be rejected via O_NOFOLLOW. */
+            check_bool("create target2 for config.lock symlink test",
+                       writeBytes(target2, "lock-sentinel\n", 14) &&
+                       chmod(target2, 0644) == 0);
+            remove(lockPath);
+            check_bool("create config.lock symlink",
+                       symlink(target2, lockPath) == 0);
+            check_bool("config set rejects symlink at config.lock",
+                       doltliteCredsConfigSet(cfgDir, "user.creds", kid, 0) != 0);
+            rbuf[0] = '\0';
+            rn = 0;
+            tf = fopen(target2, "rb");
+            if (tf) {
+              rn = fread(rbuf, 1, sizeof(rbuf) - 1, tf);
+              rbuf[rn] = '\0';
+              fclose(tf);
+            }
+            check_bool("config.lock symlink target contents preserved",
+                       rn == 14 && strcmp(rbuf, "lock-sentinel\n") == 0);
+            check_bool("config.lock symlink target mode preserved (0644)",
+                       stat(target2, &st) == 0 && (st.st_mode & 0777) == 0644);
+
+            /* Dangling symlink at config.lock must also be rejected and not created. */
+            remove(lockPath);
+            remove(dangling);
+            check_bool("create dangling config.lock symlink",
+                       symlink(dangling, lockPath) == 0);
+            check_bool("config set rejects dangling symlink at config.lock",
+                       doltliteCredsConfigSet(cfgDir, "user.creds", kid, 0) != 0);
+            check_bool("dangling config.lock target not created",
+                       lstat(dangling, &st) != 0 && errno == ENOENT);
+
+            remove(lockPath);
+            remove(target1);
+            remove(target2);
+            remove(dangling);
+          }
+          free(tmpLink);
+          free(target1);
+          free(target2);
+          free(dangling);
+        }
+#endif
+
+        remove(cfgPath);
+        remove(lockPath);
+#ifdef _WIN32
+        _rmdir(cfgDir);
+#else
+        rmdir(cfgDir);
+#endif
+      }
+      free(cfgDir);
+      free(cfgPath);
+      free(lockPath);
+    }
+    sqlite3_free(kid);
+  }
+
+  {
+    static const struct {
+      const char *name;
+      const char *a;
+      const char *b;
+      int expectEqual;
+    } keyPairs[] = {
+      { "remote key normalizes scheme and host case",
+        "HTTPS://Example.COM/Org/Repo",
+        "https://example.com/Org/Repo", 1 },
+      { "remote key preserves path case",
+        "https://example.com/Org/Repo",
+        "https://example.com/org/repo", 0 },
+      { "remote key strips trailing slashes",
+        "https://example.com/repo///",
+        "https://example.com/repo", 1 },
+      { "remote key strips default https :443",
+        "https://example.com:443/repo",
+        "https://example.com/repo", 1 },
+      { "remote key strips leading-zero default https :0443",
+        "https://example.com:0443/repo",
+        "https://example.com/repo", 1 },
+      { "remote key strips multi-leading-zero default https :000443",
+        "HTTPS://EXAMPLE.COM:000443/repo/",
+        "https://example.com/repo", 1 },
+      { "remote key normalizes leading-zero non-default https port",
+        "https://example.com:08443/repo",
+        "https://example.com:8443/repo", 1 },
+      { "remote key keeps non-default https :80 distinct",
+        "https://example.com:080/repo",
+        "https://example.com:80/repo", 1 },
+      { "remote key does not strip :80 on https",
+        "https://example.com:80/repo",
+        "https://example.com/repo", 0 },
+      { "remote key strips default http :80",
+        "http://example.com:80/repo",
+        "http://example.com/repo", 1 },
+      { "remote key strips leading-zero default http :080",
+        "HTTP://EXAMPLE.COM:080/repo",
+        "http://example.com/repo", 1 },
+      { "remote key normalizes leading-zero non-default http port",
+        "http://example.com:08080/repo",
+        "http://example.com:8080/repo", 1 },
+      { "remote key does not strip :443 on http",
+        "http://example.com:443/repo",
+        "http://example.com/repo", 0 },
+      { "remote key normalizes IPv6 default :0443",
+        "https://[::1]:0443/repo",
+        "https://[::1]/repo", 1 },
+      { "remote key lowercases IPv6 hex and strips :0443",
+        "https://[2001:DB8::1]:0443/repo",
+        "https://[2001:db8::1]/repo", 1 },
+      { "remote key normalizes IPv6 non-default :08443",
+        "https://[2001:DB8::1]:08443/repo",
+        "https://[2001:db8::1]:8443/repo", 1 },
+      { "remote key allows @ in path",
+        "https://example.com:0443/@org/repo/",
+        "https://example.com/@org/repo", 1 },
+    };
+    static const struct {
+      const char *name;
+      const char *url;
+    } badUrls[] = {
+      { "remote key rejects NULL", NULL },
+      { "remote key rejects empty string", "" },
+      { "remote key rejects missing scheme", "example.com/repo" },
+      { "remote key rejects empty scheme", "://example.com/repo" },
+      { "remote key rejects userinfo @ in host",
+        "https://trusted.host@evil.example/repo" },
+      { "remote key rejects user:pass@ in host",
+        "https://user:pass@evil.example/repo" },
+      { "remote key rejects user:port@ in host",
+        "https://user:443@evil.example/repo" },
+      { "remote key rejects @ inside IPv6 brackets",
+        "https://[user@::1]/repo" },
+      { "remote key rejects port 0", "https://example.com:0/repo" },
+      { "remote key rejects port 00", "https://example.com:00/repo" },
+      { "remote key rejects port 65536", "https://example.com:65536/repo" },
+      { "remote key rejects non-numeric port", "https://example.com:abc/repo" },
+      { "remote key rejects trailing port junk", "https://example.com:443x/repo" },
+      { "remote key rejects empty port", "https://example.com:/repo" },
+      { "remote key rejects empty host", "https:///repo" },
+      { "remote key rejects empty host with port", "https://:443/repo" },
+      { "remote key rejects unclosed IPv6 bracket", "https://[::1/repo" },
+      { "remote key rejects empty IPv6 brackets", "https://[]/repo" },
+      { "remote key rejects junk after IPv6 bracket", "https://[::1]junk/repo" },
+      { "remote key rejects stray bracket in host", "https://foo[1]/repo" },
+      { "remote key rejects query string", "https://example.com/repo?q=1" },
+      { "remote key rejects fragment", "https://example.com/repo#frag" },
+    };
+    size_t k;
+    for (k = 0; k < sizeof(keyPairs) / sizeof(keyPairs[0]); k++) {
+      char *ka = doltliteCredsRemoteKey(keyPairs[k].a);
+      char *kb = doltliteCredsRemoteKey(keyPairs[k].b);
+      int eq = (ka != NULL && kb != NULL && strcmp(ka, kb) == 0);
+      check_bool(keyPairs[k].name,
+                 ka != NULL && kb != NULL &&
+                 (keyPairs[k].expectEqual ? eq : !eq));
+      sqlite3_free(ka);
+      sqlite3_free(kb);
+    }
+    for (k = 0; k < sizeof(badUrls) / sizeof(badUrls[0]); k++) {
+      char *key = doltliteCredsRemoteKey(badUrls[k].url);
+      check_bool(badUrls[k].name, key == NULL);
+      sqlite3_free(key);
+    }
+    {
+      const char *dir = (argc > 1) ? argv[1] : NULL;
+      DoltliteCreds *resolved = NULL;
+      char *source = NULL;
+      char *error = NULL;
+      int rc = doltliteCredsResolve(dir, NULL,
+                                    "https://trusted.host@evil.example/repo",
+                                    &resolved, &source, &error);
+      check_bool("resolve with userinfo URL returns non-OOM error",
+                 rc == DOLTLITE_CREDS_ERROR && resolved == NULL &&
+                 error != NULL && strstr(error, "out of memory") == NULL &&
+                 strstr(error, "invalid remote URL") != NULL);
+      doltliteCredsFree(resolved);
+      sqlite3_free(source);
+      sqlite3_free(error);
     }
   }
 

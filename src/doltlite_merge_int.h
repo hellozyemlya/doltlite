@@ -14,6 +14,7 @@
 #include "prolly_cache.h"
 #include "doltlite_record.h"
 #include "doltlite_internal.h"
+#include "doltlite_merge_api.h"
 #include "sortkey.h"
 
 #include <string.h>
@@ -51,6 +52,17 @@ struct ParsedColumn {
 
 typedef DoltliteConflictTable MergeConflictTable;
 
+#define MERGE_SCHEMA_CONFLICT_NONTRIGGER 0x01
+#define MERGE_SCHEMA_CONFLICT_TRIGGER    0x02
+
+typedef struct MergeLiftedIndex MergeLiftedIndex;
+struct MergeLiftedIndex {
+  int isTheirs;
+  SchemaEntry se;
+  int hasEnt;
+  struct TableEntry ent;
+};
+
 #define SCHEMA_MERGE_DEFAULT 0
 #define SCHEMA_MERGE_OURS    1
 #define SCHEMA_MERGE_THEIRS  2
@@ -67,8 +79,9 @@ struct IndexMergePatch {
   ProllyHash mergedRoot;
 };
 
-typedef struct MergePass1Ctx MergePass1Ctx;
-struct MergePass1Ctx {
+typedef struct MergeCatalogCtx MergeCatalogCtx;
+typedef MergeCatalogCtx MergePass1Ctx;
+struct MergeCatalogCtx {
   sqlite3 *db;
   struct TableEntry *aAnc; int nAnc;
   struct TableEntry *aOurs; int nOurs;
@@ -77,6 +90,7 @@ struct MergePass1Ctx {
   SchemaEntry *aOursSchema; int nOursSchema;
   SchemaEntry *aTheirsSchema; int nTheirsSchema;
   struct TableEntry *aMerged; int *pnMerged;
+  Pgno *piNextMerged;
   MergeConflictTable **ppConflictTables; int *pnConflictTables;
   int *pTotalConflicts;
   char **pzErrMsg;
@@ -84,6 +98,7 @@ struct MergePass1Ctx {
   const ProllyHash *pCatOurs;
   const ProllyHash *pCatTheirs;
   SchemaMergeAction **ppSchemaActions; int *pnSchemaActions;
+  SchemaRootpageRemap **ppaRemap; int *pnRemap;
   int bDisjointSchemaChanges;
   int bPreferOurMaster;
   /* Branch merge, not revert/cherry-pick/rebase. Dolt merge refusals
@@ -95,7 +110,7 @@ struct MergePass1Ctx {
   int nPatchesAlloc;
 };
 
-int mergePass1RunChecks(MergePass1Ctx *c);
+int mergePass1RunChecks(MergeCatalogCtx *c);
 int mergeShadowHasVtabSchemaConflict(
   sqlite3 *db,
   SchemaEntry *aSchema,
@@ -104,45 +119,19 @@ int mergeShadowHasVtabSchemaConflict(
   int nConflictTables,
   const char *zShadow
 );
-int mergeNoteAuxSchemaConflicts(MergePass1Ctx *c);
-int mergeNoteRedefinedIndex(MergePass1Ctx *c, const char *zIndex);
+int mergeNoteAuxSchemaConflicts(MergeCatalogCtx *c);
+int mergeNoteRedefinedIndex(MergeCatalogCtx *c, const char *zIndex);
 int mergeTriggerIsInsteadOf(const char *zSql);
 int mergeTriggerTargetSurvives(
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
+  MergeCatalogCtx *c,
   const char *zTblName,
   const char *zTriggerSql
 );
-int rebuildDisjointSchemaRows(
-  sqlite3 *db,
-  struct TableEntry *aMerged, int nMerged,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  MergeConflictTable *aConflictTables, int nConflictTables,
-  SchemaRootpageRemap *aRemap, int nRemap,
-  const ProllyHash *pOurCatalog, const ProllyHash *pTheirCatalog,
-  SchemaMergeAction *aActions, int nActions,
-  char ***pazReindex, int *pnReindex
-);
+int rebuildDisjointSchemaRows(MergeCatalogCtx *c);
 int mergeIndexOverDivergentAdd(
   SchemaEntry *aAnc, int nAnc, SchemaEntry *aNew, int nNew,
   SchemaEntry *aOther, int nOther, int iFrom, char **pzCol, int *pbMixed);
-int mergePreNormalizeRenamedDependents(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  SchemaMergeAction **ppActions, int *pnActions,
-  int bTableRenames,
-  char **pzErrMsg
-);
+int mergePreNormalizeRenamedDependents(MergeCatalogCtx *c);
 
 /* One side column: its stored field (-1 for VIRTUAL), the ancestor slot
 ** holding its name (-1 if none), and whether ADD COLUMN would fill it
@@ -225,6 +214,25 @@ int mergeSchemaReusesColumnSlots(
 
 int mergePass1CheckRenameReusingColumnName(MergePass1Ctx *c);
 
+typedef struct RecField RecField;
+struct RecField { u64 st; int off; int len; };
+
+typedef struct MergeDefaultFields MergeDefaultFields;
+struct MergeDefaultFields {
+  u8 *pRec;
+  int nRec;
+  RecField *aFields;
+  int nFields;
+};
+
+int mergeDefaultRecordInitFromColInfo(
+  const DoltliteColInfo *ci, u8 **ppRec, int *pnRec
+);
+int mergeDefaultFieldsInitFromColInfo(
+  const DoltliteColInfo *ci, MergeDefaultFields *pOut
+);
+void mergeDefaultFieldsFree(MergeDefaultFields *p);
+
 int mergeRowEditsColumn(
   sqlite3 *db,
   const ProllyHash *pAncRoot,
@@ -233,6 +241,8 @@ int mergeRowEditsColumn(
   u8 otherFlags,
   int iAncField,
   int iOtherField,
+  const MergeDefaultFields *pAncDef,
+  const MergeDefaultFields *pOtherDef,
   int bNonNullOnly,
   int *pbEdited
 );
@@ -275,6 +285,7 @@ struct MergeRowPolicy {
   int nDeleteCompareFields;
   int *aiDeleteCompareFields;
   int bSchemaIsTheirs;
+  int bPreservesBaseFields;
   int nDropFields;
   int *aiDropFields;
   int nUnknownBaseFields;
@@ -382,61 +393,12 @@ int schemaInstallDeferredClauses(
   sqlite3 *db, const char *zTable, char **azClauses, int nClauses
 );
 
-/* Table-level FOREIGN KEY text collected while composing a merge. */
-typedef struct DlFk DlFk;
-struct DlFk {
-  char *zName;
-  char *zRaw;
-  char *zCols;
-};
-
-int dlColsContain(const char *zCols, const char *zName);
-int dlCoresMatch(const char *zA, const char *zB, int bStripUnique);
+int schemaPrimaryKeySame(Table *pA, Table *pB);
 int schemaAddedTablesEquivalent(const SchemaEntry *pA, const SchemaEntry *pB);
 int schemaUniqueSideChoice(
   const char *zAnc, const char *zOurs, const char *zTheirs, int *pChoice
 );
-int dlNeutralSame(const char *zA, const char *zB, int *pb);
-int dlMergedNames(
-  ParsedColumn *aAnc, int nAnc,
-  ParsedColumn *aWin, int nWin,
-  ParsedColumn *aOth, int nOth,
-  char ***paz, int *pn
-);
-int dlUnionCols(
-  ParsedColumn *a, int na, ParsedColumn *b, int nb, ParsedColumn *c, int nc,
-  ParsedColumn **pp, int *pn
-);
-int dlRefClass(
-  const char *zCols, char **azMerged, int nMerged,
-  ParsedColumn *aWin, int nWin
-);
-int dlCutSpan(char **pzSql, const char *hit, const char *end);
-int dlCutRaw(char **pzSql, const char *zRaw);
-const char *dlFindClause(const char *zSql, const char *zRaw);
-int dlRewriteColumns(
-  const char *zSql, char **azName, char **azDef, int nRep,
-  char **pzOut, int *pChanged
-);
-int dlDeferRaw(
-  SchemaMergeAction *a, int n, const char *zTable, const char *zRaw
-);
-void dlFksFree(DlFk *a, int n);
-int dlCollectFks(const char *zSql, DlFk **pp, int *pn);
-int dlFkSame(const DlFk *a, const DlFk *b);
-int dlFkCorresponds(const DlFk *a, const DlFk *b);
-void dlFreeNames(char **az, int n);
-int dlPushRaw(char ***paz, int *pn, int *pAlloc, const char *z);
-void dlFreeRaws(char **az, int n);
-int mergePromoteMasterSchemaConflicts(
-  struct TableEntry *aAnc, int nAnc,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  MergeConflictTable **ppConflictTables,
-  int *pnConflictTables,
-  int *pTotalConflicts
-);
+int mergePromoteMasterSchemaConflicts(MergeCatalogCtx *c);
 
 void freeConflictRows(DoltliteConflictRow *aRows, int nRows);
 void freeAddedColumns(char **azCols, int nCols);
@@ -496,6 +458,12 @@ int hasSchemaConflictObject(
   const char *zObject
 );
 
+int hasTriggerSchemaConflict(
+  MergeConflictTable *aConflictTables,
+  int nConflictTables,
+  const char *zTrigger
+);
+
 int hasSchemaConflictTable(
   MergeConflictTable *aConflictTables,
   int nConflictTables,
@@ -506,6 +474,27 @@ int hasAnySchemaConflict(
   MergeConflictTable *aConflictTables,
   int nConflictTables
 );
+
+int mergePreLiftIndexOverAddedColumn(
+  struct TableEntry *aOurs, int *pnOurs,
+  struct TableEntry *aTheirs, int *pnTheirs,
+  SchemaEntry *aAncSchema, int nAncSchema,
+  SchemaEntry *aOursSchema, int *pnOursSchema,
+  SchemaEntry *aTheirsSchema, int *pnTheirsSchema,
+  SchemaMergeAction **ppActions, int *pnActions,
+  MergeLiftedIndex **paLifted, int *pnLifted
+);
+
+int mergeReconcileLiftedIndexes(
+  MergeLiftedIndex *aLifted, int nLifted,
+  struct TableEntry **paOurs, int *pnOurs,
+  SchemaEntry **paOursSchema, int *pnOursSchema,
+  struct TableEntry *aMerged, int *pnMerged,
+  MergeConflictTable **ppConflictTables, int *pnConflictTables,
+  SchemaMergeAction **ppActions, int *pnActions
+);
+
+void mergeFreeLiftedIndexes(MergeLiftedIndex *aLifted, int nLifted);
 
 int mergePreDetectDualIndexOverlap(
   SchemaEntry *aAnc, int nAnc,
@@ -591,12 +580,41 @@ int mergeColDefaultsLoad(const char *zSql, const char *zTable,
                          int bTrackKnown, MergeColDefaults *pOut);
 int mergeColBackfillKnown(sqlite3 *db, Table *pTab, int iCol, int *pbKnown);
 int doltliteColumnIsVirtual(const Table *pTab, int iCol);
-int doltliteColumnDefaultSerialValue(sqlite3 *db, Table *pTab, int iCol,
-                                     DoltliteSerialValue *pOut, u8 **ppKeep);
-int doltliteBindColumnDefault(sqlite3 *db, sqlite3_stmt *pStmt, int iParam,
-                              Table *pTab, int iCol);
+int doltliteTableRecordField(Table *pTab, int iCol);
+int doltliteExtractTableColumnValue(
+  sqlite3 *db,
+  Table *pTab,
+  const u8 *pRec, int nRec,
+  const DoltliteRecordInfo *pInfo,
+  int iCol,
+  int iPKey,
+  int bHasRowid,
+  i64 intKey,
+  int bUseStoredIpk,
+  sqlite3_stmt *pVirtStmt,
+  DoltliteSerialValue *pOut,
+  u8 **ppOwned
+);
+int doltliteSerialValueFromSqliteValue(
+  sqlite3_value *pVal,
+  u8 aff,
+  int bCopyBytes,
+  DoltliteSerialValue *pOut,
+  u8 **ppOwned
+);
 int doltlitePrepareIndexExpr(sqlite3 *db, Table *pTab, Expr *pExpr,
                               int iGenerated, sqlite3_stmt **ppStmt);
+int doltliteBindRecordToExprStmt(
+  sqlite3 *db,
+  sqlite3_stmt *pStmt,
+  Table *pTab,
+  const u8 *pRec, int nRec,
+  const DoltliteRecordInfo *pInfo,
+  const DoltliteColInfo *pCols,
+  int iPKey,
+  int bBindRowid,
+  i64 intKey
+);
 int doltlitePartialIndexWhereSql(sqlite3 *db, Index *pIdx, char **pzWhere);
 int doltlitePartialIndexMatchesRecord(sqlite3 *db, Index *pIdx,
                                       const char *zWhere,
@@ -671,48 +689,8 @@ int mergeScheduleChangedDerivedShadows(sqlite3 *db,
     const MergeConflictTable *aConflictTables, int nConflictTables,
     char ***pazRebuild, int *pnRebuild, char **pzRefuse);
 
-int mergeCatalogPass1(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  struct TableEntry *aMerged, int *pnMerged,
-  MergeConflictTable **ppConflictTables, int *pnConflictTables,
-  int *pTotalConflicts,
-  char **pzErrMsg,
-  const ProllyHash *pCatAnc,
-  const ProllyHash *pCatOurs,
-  const ProllyHash *pCatTheirs,
-  SchemaMergeAction **ppSchemaActions, int *pnSchemaActions,
-  int bDisjointSchemaChanges,
-  int bPreferOurMaster,
-  int bBranchMerge,
-  char ***pazReindex, int *pnReindex
-);
-
-int mergeCatalogPass2(
-  sqlite3 *db,
-  struct TableEntry *aAnc, int nAnc,
-  struct TableEntry *aOurs, int nOurs,
-  struct TableEntry *aTheirs, int nTheirs,
-  SchemaEntry *aAncSchema, int nAncSchema,
-  SchemaEntry *aOursSchema, int nOursSchema,
-  SchemaEntry *aTheirsSchema, int nTheirsSchema,
-  struct TableEntry *aMerged, int *pnMerged,
-  Pgno *piNextMerged,
-  int bDisjointSchemaChanges,
-  int bBranchMerge,
-  MergeConflictTable *aConflictTables,
-  int nConflictTables,
-  SchemaRootpageRemap **ppaRemap,
-  int *pnRemap,
-  char ***pazReindex,
-  int *pnReindex,
-  char **pzErrMsg
-);
+int mergeCatalogPass1(MergeCatalogCtx *c);
+int mergeCatalogPass2(MergeCatalogCtx *c);
 
 /* Cells where the merge bases of a virtual merge base conflicted. The base
 ** keeps the older value there, so a merge against it must treat each such
@@ -724,9 +702,12 @@ struct VirtualBaseMerge {
   VirtualBaseCells *pCollect;
   int bRefuse;
 };
-VirtualBaseCells *doltliteVirtualBaseCellsNew(void);
 void doltliteVirtualBaseCellsFree(VirtualBaseCells *p);
-int doltliteVirtualBaseCellsAdd(VirtualBaseCells **ppDst, VirtualBaseCells *pSrc);
+int mergeRefVirtualBase(
+  sqlite3 *db, const ProllyHash *pLeft, const ProllyHash *pRight,
+  int depth, ProllyHash *pBase, VirtualBaseCells **ppCells, char **pzErr
+);
+int doltliteVirtualBaseMergeChecks(sqlite3 *db, const char *zTable);
 int doltliteVirtualBaseMergeTouches(sqlite3 *db, const char *zTable);
 
 typedef struct VbRow VbRow;
@@ -745,18 +726,41 @@ int mergeVbCollect(
   int bWholeRow, const int *aiField, int nField
 );
 int mergeVbBind(
-  sqlite3 *db, const char *zTable, int bSchemaChanged,
+  sqlite3 *db, const char *zTable, int bPreservesBaseFields,
   VbTable **ppCheck, VirtualBaseCells **ppCollect
 );
 int mergeVbOneSided(const ThreeWayChange *p, MergeVbSides *pSides);
 int mergeWithKeyRecords(sqlite3*, const char *zTable, int bDropPolicy,
-                        const ThreeWayChange*, ThreeWayDiffCallback, void*);
+                        int bVbCheck, const ThreeWayChange*,
+                        ThreeWayDiffCallback, void*);
 void mergeVbConflictChange(
   const ThreeWayChange *p, const MergeVbSides *pSides, ThreeWayChange *pOut
 );
 
+#define MERGE_WALK_RAW           0
+#define MERGE_WALK_PARSE_LENIENT 1
+#define MERGE_WALK_PARSE_STRICT  2
+
+typedef int (*MergeSharedRowCb)(
+  const u8 *pAncVal, int nAncVal, const DoltliteRecordInfo *pAncInfo,
+  const u8 *pSideVal, int nSideVal, const DoltliteRecordInfo *pSideInfo,
+  void *pCtx
+);
+int mergeWalkSharedRows(
+  sqlite3 *db,
+  const ProllyHash *pAncRoot,
+  const ProllyHash *pSideRoot,
+  u8 ancFlags,
+  u8 sideFlags,
+  int parseMode,
+  MergeSharedRowCb xRow,
+  void *pCtx
+);
+
 int mergeSqlNamesColumn(const char *zSql, const char *zType,
                         const char *zColumn);
+int mergeSqlNamesTable(const char *zSql, const char *zType,
+                       const char *zTable);
 int mergeTextsEqualModuloRenames(
   const char *zAnc, const char *zSide, char **azPairs, int nPairs
 );
@@ -764,5 +768,113 @@ char *mergeRewriteInverse(
   const char *zSql, const char *zType, char **az, int n
 );
 char *mergeRewriteIdent(const char *zSql, const char *zOld, const char *zNew);
+
+static SQLITE_INLINE int doltliteMergeNextSqlToken(
+  const char **pp,
+  int *pType
+){
+  int n;
+  *pType = 0;
+  while( **pp ){
+    n = sqlite3GetToken((const u8*)*pp, pType);
+    if( n<=0 ) return 0;
+    if( *pType!=TK_SPACE && *pType!=TK_COMMENT ) return n;
+    *pp += n;
+  }
+  return 0;
+}
+
+char *doltliteQualifyCreateObjectMain(const char *zSql, int wantTok);
+int doltliteMergeRejectActiveOpState(
+  sqlite3_context *ctx,
+  const char *zVerb,
+  int bRebaseStyleMessages
+);
+int doltliteMergeRejectLifecycleArgs(
+  sqlite3_context *ctx,
+  int isAbort,
+  int isContinue,
+  int hasOtherArgs,
+  const char *zOtherErr
+);
+
+void doltliteAbortInternalTxn(sqlite3 *db, int *pRc);
+
+#define DOLTLITE_POST_MERGE_WRAP_TXN              0x01
+#define DOLTLITE_POST_MERGE_IGNORE_MISSING_INDEX  0x02
+#define DOLTLITE_POST_MERGE_ANALYZE               0x04
+#define DOLTLITE_POST_MERGE_REINDEX_BEFORE_SCHEMA 0x08
+
+int doltliteApplyPostMergeCatalogActions(
+  sqlite3 *db,
+  const ProllyHash *pAncCat,
+  const ProllyHash *pTheirCat,
+  ProllyHash *pCatalogHash,
+  SchemaMergeAction *aSchemaActions,
+  int nSchemaActions,
+  char **azReindex,
+  int nReindex,
+  char **azRebuildVtabs,
+  int nRebuildVtabs,
+  int flags,
+  char **pzErr
+);
+
+typedef struct DoltliteCatSchema DoltliteCatSchema;
+struct DoltliteCatSchema {
+  struct TableEntry *aCat;
+  int nCat;
+  SchemaEntry *aSchema;
+  int nSchema;
+};
+int doltliteLoadCatalogAndSchema(
+  sqlite3 *db,
+  const ProllyHash *pHash,
+  int bUnfiltered,
+  DoltliteCatSchema *pOut
+);
+void doltliteFreeCatalogAndSchema(DoltliteCatSchema *p);
+
+int doltliteAbortLockedResetAndPersist(
+  sqlite3 *db,
+  const ProllyHash *pExpectedHead,
+  const ProllyHash *pCleanWorkingSet,
+  const ProllyHash *pRestoreCatalog,
+  const ProllyHash *pStaged,
+  const ProllyHash *pViolations,
+  const ProllyHash *pRewindHead,
+  const ProllyHash *pRewindHeadCatalog
+);
+
+typedef struct MergePostActions MergePostActions;
+struct MergePostActions {
+  SchemaMergeAction *aSchema; int nSchema;
+  char **azReindex; int nReindex;
+  char **azRebuild; int nRebuild;
+};
+void mergePostActionsClear(MergePostActions *p);
+
+int mergeSplitWorkingCatalog(
+  sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pTrackedBase,
+  int bIgnoreListed, ProllyHash *pTracked, ProllyHash *pIgnored, char **pzErr
+);
+int mergeStagedDiffersFromWorking(
+  sqlite3 *db, const ProllyHash *pStaged, const ProllyHash *pWorking,
+  struct TableEntry *aTables, int nTables, const char **pzDiff
+);
+int mergeFindLocalTables(
+  sqlite3 *db, const ProllyHash *pHead, const ProllyHash *pWorking,
+  const ProllyHash *pTheirHead, struct TableEntry **paLocal, int *pnLocal,
+  int bRefuse, char **pzErr
+);
+int mergeCopyLocalTables(
+  sqlite3 *db, const ProllyHash *pSource, const ProllyHash *pTarget,
+  struct TableEntry *aLocal, int nLocal, ProllyHash *pOut, char **pzErr
+);
+int mergeOverlayWorking(
+  sqlite3 *db, const ProllyHash *pBase, const ProllyHash *pIgnored,
+  const ProllyHash *pLocalCatalog, struct TableEntry *aLocal, int nLocal,
+  int bSwitch, ProllyHash *pWorking, char **pzErr
+);
 
 #endif /* DOLTLITE_MERGE_INT_H */
