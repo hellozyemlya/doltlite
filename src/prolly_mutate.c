@@ -323,10 +323,11 @@ streaming_cleanup:
 }
 
 /* Same boundary as the chunker: split at CHUNK_MAX, or CHUNK_MIN if Weibull
-** fires. One entry cannot split. Seeded by node level. */
+** fires. An internal node keeps two entries at least; a leaf may be one row.
+** Seeded by node level. */
 static int chunkBoundary(int nItems, i64 nBytes, i64 thisSize,
                          const u8 *pKey, int nKey, u8 level){
-  if( nItems<=1 ) return 0;
+  if( nItems<=1 && level>0 ) return 0;
   if( nBytes >= PROLLY_CHUNK_MAX ) return 1;
   if( nBytes >= PROLLY_CHUNK_MIN ){
     u32 h = prollyXXH32(pKey, nKey, (u32)level);

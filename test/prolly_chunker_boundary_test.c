@@ -1901,6 +1901,197 @@ static void test_mutate_corrupt_validation(void){
   remove(path);
 }
 
+#define LARGE_ROWS 300
+
+typedef struct LeafSet LeafSet;
+struct LeafSet {
+  ProllyHash a[LARGE_ROWS*2];
+  int n;
+  int nRow;
+};
+
+static int collectLeaves(ChunkStore *pStore, const ProllyHash *pHash,
+                         LeafSet *pSet){
+  ProllyNode node;
+  u8 *pData = 0;
+  int nData = 0;
+  int i;
+  int rc = chunkStoreGet(pStore, pHash, &pData, &nData);
+  if( rc==SQLITE_OK ) rc = prollyNodeParse(&node, pData, nData);
+  if( rc==SQLITE_OK && node.level==0 ){
+    if( pSet->n>=LARGE_ROWS*2 ) rc = SQLITE_FULL;
+    else pSet->a[pSet->n++] = *pHash;
+    pSet->nRow += node.nItems;
+  }else if( rc==SQLITE_OK ){
+    for(i=0; i<(int)node.nItems && rc==SQLITE_OK; i++){
+      ProllyHash child;
+      prollyNodeChildHash(&node, i, &child);
+      rc = collectLeaves(pStore, &child, pSet);
+    }
+  }
+  sqlite3_free(pData);
+  return rc;
+}
+
+static int newLeaves(const LeafSet *pOld, const LeafSet *pNew){
+  int i, j, n = 0;
+  for(i=0; i<pNew->n; i++){
+    for(j=0; j<pOld->n; j++){
+      if( memcmp(&pOld->a[j], &pNew->a[i], sizeof(ProllyHash))==0 ) break;
+    }
+    if( j==pOld->n ) n++;
+  }
+  return n;
+}
+
+/* The rows 2, 4, ... and, if iExtra, that one among them. */
+static int buildLargeRows(ChunkStore *pStore, u8 *pVal, int nVal, i64 iExtra,
+                          ProllyHash *pRoot){
+  ProllyChunker ch;
+  i64 k;
+  int rc;
+  prollyChunkerInit(&ch, pStore, PROLLY_NODE_INTKEY|PROLLY_NODE_SUBTREE_COUNTS);
+  rc = SQLITE_OK;
+  for(k=1; k<=LARGE_ROWS*2 && rc==SQLITE_OK; k++){
+    u8 key[8];
+    if( (k&1) && k!=iExtra ) continue;
+    prollyEncodeIntKey(k, key);
+    memcpy(pVal, key, 8);
+    rc = prollyChunkerAdd(&ch, key, 8, pVal, nVal);
+  }
+  if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+  if( rc==SQLITE_OK ) prollyChunkerGetRoot(&ch, pRoot);
+  prollyChunkerFree(&ch);
+  return rc;
+}
+
+/* The same rows two to a leaf, as every version before one-row leaves wrote
+** rows this large. */
+static int buildPairedRows(ChunkStore *pStore, u8 *pVal, int nVal,
+                           ProllyHash *pRoot){
+  ProllyChunker ch;
+  i64 k;
+  int rc = SQLITE_OK;
+  prollyChunkerInit(&ch, pStore, PROLLY_NODE_INTKEY|PROLLY_NODE_SUBTREE_COUNTS);
+  for(k=2; k<=LARGE_ROWS*2 && rc==SQLITE_OK; k+=4){
+    ProllyNodeBuilder b;
+    ProllyHash hash;
+    u8 *pData = 0;
+    int nData = 0;
+    u8 key[8];
+    i64 j;
+    prollyNodeBuilderInit(&b, 0, PROLLY_NODE_INTKEY|PROLLY_NODE_SUBTREE_COUNTS);
+    for(j=k; j<=k+2 && rc==SQLITE_OK; j+=2){
+      prollyEncodeIntKey(j, key);
+      memcpy(pVal, key, 8);
+      rc = prollyNodeBuilderAdd(&b, key, 8, pVal, nVal);
+    }
+    if( rc==SQLITE_OK ) rc = prollyNodeBuilderFinish(&b, &pData, &nData);
+    if( rc==SQLITE_OK ) rc = chunkStorePut(pStore, pData, nData, &hash);
+    if( rc==SQLITE_OK ){
+      rc = prollyChunkerAddAtLevelWithCount(&ch, 1, key, 8, hash.data,
+                                            PROLLY_HASH_SIZE, 2);
+    }
+    sqlite3_free(pData);
+    prollyNodeBuilderFree(&b);
+  }
+  if( rc==SQLITE_OK ) rc = prollyChunkerFinish(&ch);
+  if( rc==SQLITE_OK ) prollyChunkerGetRoot(&ch, pRoot);
+  prollyChunkerFree(&ch);
+  return rc;
+}
+
+static int editLargeRow(ChunkStore *pStore, ProllyCache *pCache,
+                        const ProllyHash *pRoot, i64 k, u8 *pVal, int nVal,
+                        ProllyHash *pOut){
+  ProllyMutMap edits;
+  ProllyMutator mut;
+  u8 key[8];
+  int rc = prollyMutMapInit(&edits, 1);
+  if( rc!=SQLITE_OK ) return rc;
+  prollyEncodeIntKey(k, key);
+  if( pVal ){
+    memcpy(pVal, key, 8);
+    rc = prollyMutMapInsert(&edits, 0, 0, k, pVal, nVal);
+  }else{
+    rc = prollyMutMapDelete(&edits, 0, 0, k);
+  }
+  memset(&mut, 0, sizeof(mut));
+  mut.pStore = pStore;
+  mut.pCache = pCache;
+  mut.oldRoot = *pRoot;
+  mut.pEdits = &edits;
+  mut.flags = PROLLY_NODE_INTKEY|PROLLY_NODE_SUBTREE_COUNTS;
+  if( rc==SQLITE_OK ) rc = prollyMutateFlush(&mut);
+  if( rc==SQLITE_OK ) *pOut = mut.newRoot;
+  prollyMutMapFree(&edits);
+  return rc;
+}
+
+/* A row put among large ones rewrites the leaves beside it, not every leaf
+** after it, and gives the tree the rows give when built at once. */
+static void test_large_row_edits(void){
+  static const int aSize[] = {600, 3000, 5000, 9000, 18000, 70000};
+  static const i64 aKey[] = {1, 301, LARGE_ROWS*2-1};
+  int iSize, iKey, bPaired;
+  for(iSize=0; iSize<ArraySize(aSize); iSize++){
+    int nVal = aSize[iSize];
+    u8 *pVal = sqlite3_malloc(nVal);
+    ChunkStore cs;
+    ProllyCache cache;
+    int rc;
+    if( !pVal ){ check("large rows: value", 0); return; }
+    memset(pVal, 'x', nVal);
+    memset(&cs, 0, sizeof(cs));
+    rc = chunkStoreOpen(&cs, sqlite3_vfs_find(0), ":memory:",
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                        | SQLITE_OPEN_MAIN_DB);
+    check("large rows: open", rc==SQLITE_OK);
+    if( rc==SQLITE_OK ) rc = prollyCacheInit(&cache, 4*1024*1024);
+    if( rc!=SQLITE_OK ){ sqlite3_free(pVal); return; }
+    for(bPaired=0; bPaired<=(nVal>=PROLLY_CHUNK_MAX); bPaired++){
+      for(iKey=0; iKey<ArraySize(aKey); iKey++){
+        ProllyHash root, fresh, added, removed;
+        LeafSet before, after;
+        char zName[80];
+        memset(&before, 0, sizeof(before));
+        memset(&after, 0, sizeof(after));
+        sqlite3_snprintf(sizeof(zName), zName, "large rows: %d bytes, key %d%s",
+                         nVal, (int)aKey[iKey], bPaired ? ", paired" : "");
+        rc = bPaired ? buildPairedRows(&cs, pVal, nVal, &root)
+                     : buildLargeRows(&cs, pVal, nVal, 0, &root);
+        if( rc==SQLITE_OK ) rc = buildLargeRows(&cs, pVal, nVal, aKey[iKey], &fresh);
+        if( rc==SQLITE_OK ){
+          rc = editLargeRow(&cs, &cache, &root, aKey[iKey], pVal, nVal, &added);
+        }
+        if( rc==SQLITE_OK ) rc = collectLeaves(&cs, &root, &before);
+        if( rc==SQLITE_OK ) rc = collectLeaves(&cs, &added, &after);
+        check(zName, rc==SQLITE_OK);
+        if( rc!=SQLITE_OK ) continue;
+        check(zName, before.nRow==LARGE_ROWS && after.nRow==LARGE_ROWS+1);
+        if( newLeaves(&before, &after)>12 ){
+          fprintf(stderr, "%s: %d of %d leaves are new\n", zName,
+                  newLeaves(&before, &after), after.n);
+          check(zName, 0);
+        }
+        if( bPaired ) continue;
+        if( memcmp(&added, &fresh, sizeof(ProllyHash))!=0 ){
+          fprintf(stderr, "%s: not the tree of the same rows\n", zName);
+          check(zName, 0);
+        }
+        rc = editLargeRow(&cs, &cache, &added, aKey[iKey], 0, 0, &removed);
+        if( rc!=SQLITE_OK || memcmp(&removed, &root, sizeof(ProllyHash))!=0 ){
+          fprintf(stderr, "%s: a delete did not give the first tree\n", zName);
+          check(zName, 0);
+        }
+      }
+    }
+    prollyCacheFree(&cache);
+    chunkStoreClose(&cs);
+    sqlite3_free(pVal);
+  }
+}
+
 int main(void){
   sqlite3_initialize();
   printf("Prolly chunker boundary golden tests\n");
@@ -1919,6 +2110,7 @@ int main(void){
   test_sparse_canonical_root();
   test_append_history();
   test_mutate_corrupt_validation();
+  test_large_row_edits();
 
   printf("\n%d passed, %d failed\n", nPass, nFail);
   return nFail>0 ? 1 : 0;

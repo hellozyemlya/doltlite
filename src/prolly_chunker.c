@@ -317,8 +317,10 @@ static int addToLevel(ProllyChunker *ch, int level,
   thisSize = PROLLY_NODE_ENTRY_BYTES(level, nKey, nValLogical);
   pLevel->nBytes += thisSize;
 
-  /* One oversize entry cannot split; flushing it would propagate SQLITE_FULL. */
-  if( pLevel->nItems>1 && pLevel->nBytes >= PROLLY_CHUNK_MIN ){
+  /* An internal node of one entry would propagate levels up to SQLITE_FULL. A
+  ** leaf of one row may end: held to two, rows near PROLLY_CHUNK_MAX pair up,
+  ** and an insert shifts the pairing of every row after it. */
+  if( (level==0 || pLevel->nItems>1) && pLevel->nBytes >= PROLLY_CHUNK_MIN ){
     int atBoundary;
     if( pLevel->nBytes >= PROLLY_CHUNK_MAX ){
       atBoundary = 1;
