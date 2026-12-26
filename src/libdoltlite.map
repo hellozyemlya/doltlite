@@ -16,6 +16,7 @@
     doltliteServe*;
     doltlite_dump_sql;
     doltlite_export_sqlite;
+    doltlite_gc_hook;
     doltlite_init_lazy;
     doltlite_set_chunk_source;
   local:

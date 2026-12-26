@@ -908,10 +908,16 @@ static int gcPrecopyClaim(ChunkStore *cs, GcPrecopy *p){
 static int gcCopyChunk(ChunkStore*, GcMarks*, int, GcFileWriter*, GcSlots*,
                        i64*);
 
-static int gcPrecopyWrite(ChunkStore *cs, GcPrecopy *p){
+/* The copy is synced each time so much of it is written: one sync of it all
+** would keep the disk from the writers that go on meanwhile. */
+#define GC_PRECOPY_SYNC (16*1024*1024)
+
+static int gcPrecopyWrite(sqlite3 *db, ChunkStore *cs, GcPrecopy *p){
   sqlite3_vfs *pVfs = chunkFileGetVfs(&cs->file);
   GcFileWriter w;
   i64 iPos = CHUNK_MANIFEST_SIZE;
+  i64 iSynced = 0;
+  int syncFlags = cs->fullFsync ? SQLITE_SYNC_FULL : SQLITE_SYNC_NORMAL;
   int k;
   int rc;
   memset(&w, 0, sizeof(w));
@@ -926,11 +932,22 @@ static int gcPrecopyWrite(ChunkStore *cs, GcPrecopy *p){
   }
   for(k=0; rc==SQLITE_OK && k<p->pre.nOrder; k++){
     i64 i;
+    if( sqlite3_is_interrupted(db) ){
+      rc = SQLITE_INTERRUPT;
+      break;
+    }
     rc = gcSlotsGet(&p->pre.order, k, &i);
     if( rc==SQLITE_OK ) rc = gcCopyChunk(cs, &p->pre, (int)i, &w, &p->aOff, &iPos);
+    if( rc==SQLITE_OK && w.iOff-iSynced>=GC_PRECOPY_SYNC ){
+      rc = sqlite3OsSync(p->pFile, syncFlags);
+      iSynced = w.iOff;
+    }
   }
   if( rc==SQLITE_OK ) rc = gcWriterFlush(&w);
   sqlite3_free(w.aBuf);
+  /* Synced here, with no lock held, so the locked pass syncs only what it
+  ** adds. */
+  if( rc==SQLITE_OK ) rc = sqlite3OsSync(p->pFile, syncFlags);
   p->iEnd = iPos;
   return rc;
 }
@@ -1646,10 +1663,38 @@ static int gcRun(
   return rc;
 }
 
-/* Runs between the concurrent collection's passes, with no graph lock
-** held, so a test can write against the first pass's marks. */
-void (*doltliteGcBetweenPasses)(void*) = 0;
-void *doltliteGcBetweenPassesArg = 0;
+/* The connection's doltlite_gc_hook(), kept as its client data. */
+#define GC_HOOK_NAME "doltlite_gc_hook"
+typedef struct GcHook GcHook;
+struct GcHook {
+  int (SQLITE_CALLBACK *xHook)(void*, int, int);
+  void *pArg;
+};
+
+int doltlite_gc_hook(
+  sqlite3 *db,
+  int (SQLITE_CALLBACK *xHook)(void*, int, int),
+  void *pArg
+){
+  GcHook *p = 0;
+#ifdef SQLITE_ENABLE_API_ARMOR
+  if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
+#endif
+  if( xHook ){
+    p = sqlite3_malloc(sizeof(*p));
+    if( !p ) return SQLITE_NOMEM;
+    p->xHook = xHook;
+    p->pArg = pArg;
+  }
+  return sqlite3_set_clientdata(db, GC_HOOK_NAME, p, p ? sqlite3_free : 0);
+}
+
+/* Tells the hook. SQLITE_ABORT when it refuses to go on. */
+static int gcCallHook(sqlite3 *db, int eMoment, int rcFirst){
+  GcHook *p = (GcHook*)sqlite3_get_clientdata(db, GC_HOOK_NAME);
+  if( !p || p->xHook(p->pArg, eMoment, rcFirst)==0 ) return SQLITE_OK;
+  return SQLITE_ABORT;
+}
 
 /* The concurrent collection's first pass: marks what the refs reach at
 ** one moment, holding the graph lock only to take that moment. Writers go
@@ -1657,7 +1702,6 @@ void *doltliteGcBetweenPassesArg = 0;
 ** stops at every chunk this one marked. Reads here go through this
 ** connection's own index of the file as it was, and a peer's sweep that
 ** replaces the file leaves this connection's handle on the old one. */
-
 static int gcPremark(sqlite3 *db, ChunkStore *cs, GcPrecopy *pc){
   GcMarkTrace trace;
   u32 reloadGen;
@@ -1685,12 +1729,42 @@ static int gcPremark(sqlite3 *db, ChunkStore *cs, GcPrecopy *pc){
     return rc;
   }
   chunkStoreUnlock(cs);
+  rc = gcCallHook(db, DOLTLITE_GC_STARTED, SQLITE_OK);
   if( rc==SQLITE_OK ) rc = gcMarkReachable(db, cs, &pc->pre, &trace);
   if( rc==SQLITE_OK && pc->pre.keepAll ) rc = SQLITE_NOTFOUND;
-  if( rc==SQLITE_OK ) rc = gcPrecopyWrite(cs, pc);
+  if( rc==SQLITE_OK ) rc = gcPrecopyWrite(db, cs, pc);
   if( rc!=SQLITE_OK ) gcPrecopyDiscard(pc, chunkFileGetVfs(&cs->file));
   pc->bReady = rc==SQLITE_OK;
   return rc;
+}
+
+/* Whether a first pass that ended with rc ends the collection too: it was
+** stopped, or has no room for its copy, so a stop-the-world one would go on
+** against the caller's will, or fail as well with every writer waiting. */
+static int gcFirstPassIsFinal(int rc){
+  int ePrimary = rc & 0xff;
+  return ePrimary==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM
+      || ePrimary==SQLITE_INTERRUPT || ePrimary==SQLITE_ABORT
+      || ePrimary==SQLITE_FULL;
+}
+
+/* Ends a collection before its locked pass. The copy's lock sidecar goes
+** only under the graph lock; when a writer has that, it stays, empty and
+** unlocked, for the next collection to take. */
+static void gcPrecopyAbandon(sqlite3 *db, ChunkStore *cs, GcPrecopy *p){
+  sqlite3_vfs *pVfs = chunkFileGetVfs(&cs->file);
+  u32 reloadGen = cs->reloadGen;
+  int bRefreshed = 0;
+  gcPrecopyDiscard(p, pVfs);
+  if( p->lock && doltliteGcLockAndRefresh(db, cs, 0, &bRefreshed)==SQLITE_OK ){
+    if( bRefreshed || cs->reloadGen!=reloadGen ){
+      doltliteInvalidateStoreWorkingState(db, cs);
+    }
+    gcPrecopyRelease(p, pVfs);
+    chunkStoreUnlock(cs);
+  }
+  gcPrecopyFree(p, pVfs);
+  doltliteNoteSessionMissedDiskTip(db);
 }
 
 static void doltliteGcFunc(
@@ -1743,14 +1817,15 @@ static void doltliteGcFunc(
   if( bConcurrent && db->nVdbeActive<=1 && sqlite3_get_autocommit(db)
    && cs->lockDepth==0 ){
     rc = gcPremark(db, cs, &pre);
-    if( rc==SQLITE_NOMEM || rc==SQLITE_IOERR_NOMEM ){
-      gcPrecopyFree(&pre, chunkFileGetVfs(&cs->file));
-      sqlite3_result_error_nomem(context);
-      return;
-    }
     bPre = rc==SQLITE_OK;
-    if( bPre && doltliteGcBetweenPasses ){
-      doltliteGcBetweenPasses(doltliteGcBetweenPassesArg);
+    if( !gcFirstPassIsFinal(rc) ){
+      rc = gcCallHook(db, DOLTLITE_GC_LOCKING, rc);
+      if( rc==SQLITE_OK && sqlite3_is_interrupted(db) ) rc = SQLITE_INTERRUPT;
+    }
+    if( gcFirstPassIsFinal(rc) ){
+      gcPrecopyAbandon(db, cs, &pre);
+      gcResultError(context, rc, "gc was stopped");
+      return;
     }
   }
   rc = gcRun(db, cs, &nKept, &nRemoved, &zPhase, zPhaseBuf,

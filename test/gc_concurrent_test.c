@@ -9,8 +9,22 @@
 #include "sqlite3.h"
 #include "lib/test_tmpdir.h"
 
-extern void (*doltliteGcBetweenPasses)(void*);
-extern void *doltliteGcBetweenPassesArg;
+/* What runs between the passes, with no lock held: on the hook's LOCKING,
+** when the first pass did its work. */
+static void (*xBetween)(void*) = 0;
+static void *pBetweenArg = 0;
+static int betweenHook(void *pArg, int eMoment, int rc){
+  (void)pArg;
+  if( eMoment==DOLTLITE_GC_LOCKING && rc==SQLITE_OK && xBetween ){
+    xBetween(pBetweenArg);
+  }
+  return 0;
+}
+static void setBetween(sqlite3 *db, void (*x)(void*), void *pArg){
+  xBetween = x;
+  pBetweenArg = pArg;
+  doltlite_gc_hook(db, x ? betweenHook : 0, 0);
+}
 
 static int nPass = 0;
 static int nFail = 0;
@@ -149,11 +163,9 @@ static void test_revived_commit_survives(void){
   memset(&b, 0, sizeof(b));
   b.zPath = zPath;
   b.zSql = zSql;
-  doltliteGcBetweenPasses = runBetween;
-  doltliteGcBetweenPassesArg = &b;
+  setBetween(db, runBetween, &b);
   zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
-  doltliteGcBetweenPasses = 0;
-  doltliteGcBetweenPassesArg = 0;
+  setBetween(db, 0, 0);
   check("revive_between_ran", b.nCalls==1 && b.rc==SQLITE_OK);
   check("revive_gc_ok", strstr(zRes, "chunks kept")!=0);
   sqlite3_close(db);
@@ -206,10 +218,9 @@ static void test_dropped_between_kept_then_collected(void){
   memset(&b, 0, sizeof(b));
   b.zPath = zPath;
   b.zSql = "SELECT dolt_branch('-D','gone')";
-  doltliteGcBetweenPasses = runBetween;
-  doltliteGcBetweenPassesArg = &b;
+  setBetween(db, runBetween, &b);
   zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
-  doltliteGcBetweenPasses = 0;
+  setBetween(db, 0, 0);
   check("drop_between_ran", b.nCalls==1 && b.rc==SQLITE_OK);
   check("drop_gc_ok", strstr(zRes, "chunks kept")!=0);
   zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
@@ -283,7 +294,7 @@ static void test_killed_between_passes_leftover_reused(void){
   if( pid==0 ){
     sqlite3 *child = 0;
     sqlite3_open(zPath, &child);
-    doltliteGcBetweenPasses = exitBetween;
+    setBetween(child, exitBetween, 0);
     queryScalarText(child, "SELECT dolt_gc('--concurrent')");
     _exit(0);
   }
@@ -364,11 +375,9 @@ static void test_second_gc_between_passes(void){
     memset(&b, 0, sizeof(b));
     b.zPath = zPath;
     b.zSql = azSql[i];
-    doltliteGcBetweenPasses = runBetween;
-    doltliteGcBetweenPassesArg = &b;
+    setBetween(db, runBetween, &b);
     zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
-    doltliteGcBetweenPasses = 0;
-    doltliteGcBetweenPassesArg = 0;
+    setBetween(db, 0, 0);
     check("twice_inner_gc_ok", b.nCalls==1 && b.rc==SQLITE_OK);
     check("twice_outer_gc_ok", strstr(zRes, "chunks kept")!=0);
     check("twice_rows", queryInt(db, "SELECT count(*) FROM t")==1000);
@@ -462,11 +471,9 @@ static void test_other_process_between_passes(void){
   peer.toChild = toChild[1];
   peer.fromChild = fromChild[0];
   sqlite3_busy_timeout(db, 10000);
-  doltliteGcBetweenPasses = signalPeer;
-  doltliteGcBetweenPassesArg = &peer;
+  setBetween(db, signalPeer, &peer);
   zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
-  doltliteGcBetweenPasses = 0;
-  doltliteGcBetweenPassesArg = 0;
+  setBetween(db, 0, 0);
   waitpid(pid, &status, 0);
   close(toChild[0]); close(toChild[1]); close(fromChild[0]); close(fromChild[1]);
   check("proc_child_ok", peer.nCalls==1 && peer.ok
@@ -696,11 +703,9 @@ static void test_randomized_changes_between_passes(void){
     for(i=0; i<8; i++) modelOp(&m);
 
     if( sqlite3_open(zPath, &db)!=SQLITE_OK ){ ok = 0; goto next; }
-    doltliteGcBetweenPasses = modelBetween;
-    doltliteGcBetweenPassesArg = &m;
+    setBetween(db, modelBetween, &m);
     zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
-    doltliteGcBetweenPasses = 0;
-    doltliteGcBetweenPassesArg = 0;
+    setBetween(db, 0, 0);
     if( strstr(zRes, "chunks kept")==0 ){
       fprintf(stderr, "model iter %d: concurrent gc: %s\n", iter, zRes);
       ok = 0;
@@ -737,6 +742,123 @@ static void test_randomized_changes_between_passes(void){
   check("model_ops_applied", nOps>nIter*4);
 }
 
+/* The hook's moments, in order, and what it answers to each. */
+typedef struct Watch Watch;
+struct Watch {
+  sqlite3 *db;
+  const char *zPath;
+  int aMoment[8];
+  int aRc[8];
+  int nCalls;
+  int eRefuse;
+  int eInterrupt;
+  int bWriterWent;
+};
+
+static int watchHook(void *pArg, int eMoment, int rc){
+  Watch *p = (Watch*)pArg;
+  if( p->nCalls<8 ){
+    p->aMoment[p->nCalls] = eMoment;
+    p->aRc[p->nCalls] = rc;
+  }
+  p->nCalls++;
+  if( p->zPath ){
+    sqlite3 *peer = 0;
+    p->bWriterWent += sqlite3_open(p->zPath, &peer)==SQLITE_OK
+        && execSql(peer, "INSERT INTO t VALUES(hex(randomblob(8)), x'01')")==SQLITE_OK;
+    sqlite3_close(peer);
+  }
+  if( eMoment==p->eInterrupt ) sqlite3_interrupt(p->db);
+  return eMoment==p->eRefuse;
+}
+
+static void test_hook(void){
+  char zPath[512];
+  sqlite3 *db = 0;
+  Watch w;
+  const char *zRes;
+  int e, nRow;
+  long szBefore;
+  sqlite3_snprintf(sizeof(zPath), zPath, "%s/gc_concurrent_hook.db",
+                   DOLTLITE_TEST_TMPDIR);
+  removeDbFiles(zPath);
+  check("hook_open", sqlite3_open(zPath, &db)==SQLITE_OK);
+  execSql(db, "CREATE TABLE t(k TEXT PRIMARY KEY, v BLOB)");
+  fill(db, "t", 1000, "main");
+  execSql(db, "SELECT dolt_commit('-Am','base')");
+  fill(db, "t", 1000, "junk");
+  execSql(db, "SELECT dolt_commit('-Am','junk')");
+  execSql(db, "SELECT dolt_reset('--hard','HEAD~1')");
+
+  memset(&w, 0, sizeof(w));
+  w.db = db;
+  check("hook_set", doltlite_gc_hook(db, watchHook, &w)==SQLITE_OK);
+  queryScalarText(db, "SELECT count(*) FROM t");
+  check("hook_not_for_others", w.nCalls==0);
+
+  /* Refused or interrupted at either moment: nothing changes, nothing stays. */
+  for(e=0; e<4; e++){
+    int bStarted = e%2==0;
+    char zName[64];
+    szBefore = fileSize(zPath);
+    memset(&w, 0, sizeof(w));
+    w.db = db;
+    if( e<2 ) w.eRefuse = bStarted ? DOLTLITE_GC_STARTED : DOLTLITE_GC_LOCKING;
+    else w.eInterrupt = bStarted ? DOLTLITE_GC_STARTED : DOLTLITE_GC_LOCKING;
+    zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+    sqlite3_snprintf(sizeof(zName), zName, "hook_stopped_%d", e);
+    check(zName, strstr(zRes, "chunks kept")==0
+          && sqlite3_errcode(db)==(e<2 ? SQLITE_ABORT : SQLITE_INTERRUPT)
+          && w.nCalls==(bStarted ? 1 : 2));
+    sqlite3_snprintf(sizeof(zName), zName, "hook_stopped_clean_%d", e);
+    check(zName, countLeftovers("gc_concurrent_hook.db")==0
+          && fileSize(zPath)==szBefore
+          && queryInt(db, "SELECT count(*) FROM t")==1000 && isOk(db));
+  }
+
+  /* A writer goes on at both moments, and what it wrote is kept. */
+  memset(&w, 0, sizeof(w));
+  w.db = db;
+  w.zPath = zPath;
+  zRes = queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+  check("hook_gc_ok", strstr(zRes, "chunks kept")!=0);
+  check("hook_order", w.nCalls==2 && w.aMoment[0]==DOLTLITE_GC_STARTED
+        && w.aMoment[1]==DOLTLITE_GC_LOCKING && w.aRc[1]==SQLITE_OK);
+  check("hook_writer_went", w.bWriterWent==2);
+  nRow = queryInt(db, "SELECT count(*) FROM t");
+  check("hook_rows", nRow==1002 && isOk(db));
+  check("hook_no_tmp_files", countLeftovers("gc_concurrent_hook.db")==0);
+
+  /* A start that finds a writer with the lock says so, and calls no STARTED. */
+  {
+    sqlite3 *peer = 0;
+    sqlite3_open(zPath, &peer);
+    execSql(peer, "BEGIN; INSERT INTO t VALUES('peer', x'01')");
+    memset(&w, 0, sizeof(w));
+    w.db = db;
+    w.eRefuse = DOLTLITE_GC_LOCKING;
+    queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+    check("hook_busy_start", w.nCalls==1 && w.aMoment[0]==DOLTLITE_GC_LOCKING
+          && (w.aRc[0]&0xff)==SQLITE_BUSY && sqlite3_errcode(db)==SQLITE_ABORT);
+    execSql(peer, "COMMIT");
+    sqlite3_close(peer);
+  }
+
+  memset(&w, 0, sizeof(w));
+  zRes = queryScalarText(db, "SELECT dolt_gc()");
+#ifdef DOLTLITE_GC_CONCURRENT_DEFAULT
+  check("hook_for_default", w.nCalls==2 && strstr(zRes, "chunks kept")!=0);
+#else
+  check("hook_not_for_plain", w.nCalls==0 && strstr(zRes, "chunks kept")!=0);
+#endif
+  doltlite_gc_hook(db, 0, 0);
+  w.nCalls = 0;
+  queryScalarText(db, "SELECT dolt_gc('--concurrent')");
+  check("hook_taken_away", w.nCalls==0);
+  sqlite3_close(db);
+  removeDbFiles(zPath);
+}
+
 int main(void){
   printf("=== Concurrent GC Tests ===\n\n");
   test_revived_commit_survives();
@@ -747,6 +869,7 @@ int main(void){
   test_second_gc_between_passes();
   test_other_process_between_passes();
   test_randomized_changes_between_passes();
+  test_hook();
   printf("\ngc_concurrent_test: %d passed, %d failed\n", nPass, nFail);
   return nFail ? 1 : 0;
 }

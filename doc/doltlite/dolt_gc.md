@@ -64,9 +64,20 @@ The copy is `<db>-gc-ctmp`, guarded by `.<db>-gc-ctmp-lock`, both removed
 when it finishes. A copy left by a crash is reused by the next concurrent
 collection. A second concurrent collection that finds the copy taken, or a
 first pass that fails or cannot account for every chunk, falls back to the
-stop-the-world collection. With a statement or transaction open on the
+stop-the-world collection. One interrupted before the final pass, or without
+room for its copy, ends there instead, with the database as it was. The copy
+is synced as it's written, so the final pass syncs only what it adds, and
+writers don't wait for one large sync. With a statement or transaction open on the
 connection it refuses exactly as `dolt_gc()` does. Any other option is
 `dolt_gc: unknown option`.
+
+A program that queues its own writers registers
+`doltlite_gc_hook(db, xHook, pArg)` on the collecting connection. It's told
+when the first pass has its starting point (`DOLTLITE_GC_STARTED`: writers
+may go on) and before the final pass takes the lock (`DOLTLITE_GC_LOCKING`,
+with the first pass's result: other than `SQLITE_OK`, a stop-the-world
+collection follows). It may block, and a nonzero answer ends the collection
+with `SQLITE_ABORT`.
 
 Building with `-DDOLTLITE_GC_CONCURRENT_DEFAULT` makes `dolt_gc()` concurrent;
 `test/run_gc_concurrent_variant.sh <build-dir>` runs every suite that calls

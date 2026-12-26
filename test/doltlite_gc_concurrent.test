@@ -103,6 +103,50 @@ do_test copy-fault-falls-back {
   sqlite3 db test.db
   set res
 } {1 1 1 ok {} {}}
+
+# Stopped while it copies, or with no room for the copy, it ends there: no
+# stop-the-world collection follows, and nothing is left or changed.
+set ctmp_what {}
+proc gc_ctmp_end_vfs {method filename args} {
+  if {$::ctmp_what ne {} && $method eq "xWrite"
+   && [file tail $filename] eq "test.db-gc-ctmp"} {
+    set what $::ctmp_what
+    set ::ctmp_what {}
+    if {$what eq "full"} {gcctmpvfs fullerr 1 0} else {sqlite3_interrupt db}
+  }
+  return SQLITE_OK
+}
+foreach {what msg} {
+  full {database or disk is full}
+  stop {gc was stopped}
+} {
+  do_test copy-ended.$what {
+    catch {db close}
+    forcedelete test.db
+    gcctmpvfs script gc_ctmp_end_vfs
+    sqlite3 db test.db -vfs gcctmpvfs
+    db eval {
+      CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+      WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<4000)
+      INSERT INTO t SELECT x, randomblob(1000) FROM c;
+      SELECT dolt_commit('-Am', 'base');
+      UPDATE t SET v=randomblob(1000);
+      SELECT dolt_commit('-am', 'garbage');
+      SELECT dolt_reset('--hard', 'HEAD~1');
+    }
+    set size [file size test.db]
+    set ::ctmp_what $what
+    set rc [catch {db eval {SELECT dolt_gc('--concurrent')}} got]
+    set res [list $rc [string equal $got $msg] $::ctmp_what \
+         [expr {[file size test.db]==$size}] [db one {SELECT count(*) FROM t}] \
+         [db one {PRAGMA integrity_check}] [gc_concurrent_leftovers] \
+         [glob -nocomplain -types hidden .test.db-gc-*] \
+         [string match {*chunks kept} [db one {SELECT dolt_gc('--concurrent')}]]]
+    db close
+    sqlite3 db test.db
+    set res
+  } {1 1 {} 1 4000 ok {} {} 1}
+}
 gcctmpvfs delete
 
 # A cherry-pick or revert left pending survives the collection: the first

@@ -11349,6 +11349,39 @@ SQLITE_API int SQLITE_APICALL doltlite_export_sqlite(
 );
 
 /*
+** CAPI3REF: Watch a concurrent garbage collection
+**
+** Registers xHook on the connection, for each concurrent dolt_gc() it runs,
+** in place of the one before; NULL takes it away. A program with a
+** line of its own for its writers holds it through the moments the
+** collection needs the database to itself, and lets it go in between.
+** xHook(pArg, eMoment, rc) is called on the collecting thread with no lock
+** held, and may block:
+**
+** <ul>
+** <li> DOLTLITE_GC_STARTED: the collection has its starting point. Writers
+** may go on while it marks and copies. Not called when it couldn't start.
+** <li> DOLTLITE_GC_LOCKING: it is about to take the write lock, until it
+** ends. rc is SQLITE_OK when only what changed since the start is left; any
+** other code is how the first pass failed, and all the work is done under
+** the lock instead.
+** </ul>
+**
+** A nonzero answer ends the collection with SQLITE_ABORT and the database as
+** it was. A collection interrupted before its locked pass (sqlite3_interrupt)
+** or without room for its copy ends too, and LOCKING isn't called.
+** xHook must not use the connection. A stop-the-world dolt_gc() calls nothing.
+*/
+#define DOLTLITE_GC_STARTED  1
+#define DOLTLITE_GC_LOCKING  2
+
+SQLITE_API int SQLITE_APICALL doltlite_gc_hook(
+  sqlite3 *db,
+  int (SQLITE_CALLBACK *xHook)(void *pArg, int eMoment, int rc),
+  void *pArg
+);
+
+/*
 ** CAPI3REF: Serialize a database
 **
 ** The sqlite3_serialize(D,S,P,F) interface returns a pointer to

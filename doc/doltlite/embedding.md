@@ -16,7 +16,8 @@ must outlive their registrations.
 Loadable extensions use `doltliteext.h` (rebranded `sqlite3ext.h`, shipped in
 the amalgamation zip). The shared library exports only `sqlite3_*`,
 `doltliteServe*` (`doltlite_remotesrv.h`), `doltlite_set_chunk_source`, and
-`doltlite_init_lazy`, `doltlite_dump_sql`, and `doltlite_export_sqlite`;
+`doltlite_init_lazy`, `doltlite_dump_sql`, `doltlite_export_sqlite`, and
+`doltlite_gc_hook`;
 prolly/chunk-store internals, other `doltlite*` symbols,
 and vendored crypto are hidden. The static archive is unfiltered for tests and
 tooling.
